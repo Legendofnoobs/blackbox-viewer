@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "test": "../extension/node_modules/.bin/esbuild src/__tests__/syntax.test.ts --bundle --platform=node --format=cjs --outfile=dist/syntax.test.cjs && node --test dist/syntax.test.cjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
