@@ -87,6 +87,10 @@ const btnCopyCurl = document.getElementById('btn-copy-curl')!;
 const btnMcpToggle = document.getElementById('btn-mcp-toggle')!;
 const mcpStatusDesc = document.getElementById('mcp-status-desc')!;
 const btnCopyMcp = document.getElementById('btn-copy-mcp')!;
+const btnPalette = document.getElementById('btn-palette')!;
+const paletteBackdrop = document.getElementById('palette-backdrop')!;
+const paletteInput = document.getElementById('palette-input') as HTMLInputElement;
+const paletteList = document.getElementById('palette-list')!;
 const btnRescan = document.getElementById('btn-rescan')!;
 
 const toast = document.getElementById('toast')!;
@@ -1320,6 +1324,163 @@ editorPortalRoot.addEventListener('click', (e) => {
   }
 });
 
+interface PaletteItem {
+  label: string;
+  meta: string;
+  run: () => void;
+}
+
+let paletteItems: PaletteItem[] = [];
+let paletteIndex = 0;
+
+function buildPaletteItems(query: string): PaletteItem[] {
+  const q = query.trim().toLowerCase();
+  const base: PaletteItem[] = [
+    { label: 'Fit all files in view', meta: '0', run: () => canvas.fitToView() },
+    { label: 'Rescan workspace', meta: 'Action', run: () => triggerRescan() },
+    { label: 'Layout: Flow layers', meta: 'Layout', run: () => switchLayout('flow') },
+    { label: 'Layout: Groups by folder', meta: 'Layout', run: () => switchLayout('groups') },
+    { label: 'Layout: Auto islands', meta: 'Layout', run: () => switchLayout('auto') },
+    { label: 'Toggle dependency edges', meta: 'Overlay', run: () => toggleCheckbox(toggleEdges) },
+    { label: 'Toggle churn heatmap', meta: 'Overlay', run: () => toggleCheckbox(toggleHeatmap) },
+    { label: 'Toggle fold all cards', meta: 'Overlay', run: () => toggleCheckbox(toggleFold) },
+    { label: 'Toggle scroll card on wheel', meta: 'Overlay', run: () => toggleCheckbox(toggleCardScroll) },
+    { label: 'Toggle configs & tests', meta: 'Filter', run: () => toggleCheckbox(toggleHidden) },
+    { label: 'Filter: Modified files', meta: 'Filter', run: () => setFilterState('changed') },
+    { label: 'Filter: Errors', meta: 'Filter', run: () => setFilterState('errors') },
+    { label: 'Filter: Cycles', meta: 'Filter', run: () => setFilterState('cycles') },
+    { label: 'Filter: Backwards edges', meta: 'Filter', run: () => setFilterState('backwards') },
+    { label: 'Reset filters', meta: 'Filter', run: () => setFilterState('none', null) },
+    {
+      label: runtimeRunning ? 'Stop live runtime listener' : 'Start live runtime listener',
+      meta: 'Runtime',
+      run: () => vscode.postMessage({ type: 'runtime:toggle', enabled: !runtimeRunning }),
+    },
+    {
+      label: mcpRunning ? 'Stop MCP server' : 'Start MCP server',
+      meta: 'AI / MCP',
+      run: () => vscode.postMessage({ type: 'mcp:toggle', enabled: !mcpRunning }),
+    },
+  ];
+  for (const f of savedFlows) {
+    base.push({
+      label: `Run flow: ${f.name}`,
+      meta: f.mode === 'blast' ? 'Blast' : 'Trace',
+      run: () =>
+        vscode.postMessage({
+          type: f.mode === 'blast' ? 'blast:request' : 'trace:request',
+          fromPath: f.fromPath,
+          includeHidden: toggleHidden.checked,
+        }),
+    });
+  }
+  for (const n of currentNodes) {
+    base.push({
+      label: n.file.relativePath,
+      meta: n.file.category,
+      run: () => {
+        canvas.setSelectedPath(n.file.relativePath);
+        canvas.focusNode(n.file.relativePath);
+      },
+    });
+  }
+  if (!q) {
+    return base.slice(0, 40);
+  }
+  return base.filter((item) => item.label.toLowerCase().includes(q) || item.meta.toLowerCase().includes(q)).slice(0, 40);
+}
+
+function toggleCheckbox(el: HTMLInputElement): void {
+  el.checked = !el.checked;
+  el.dispatchEvent(new Event('change'));
+}
+
+function switchLayout(mode: LayoutMode): void {
+  layoutButtons.forEach((b) => b.classList.toggle('active', b.dataset.layout === mode));
+  canvas.setLayoutMode(mode);
+}
+
+function renderPaletteList(): void {
+  paletteList.innerHTML = '';
+  if (paletteItems.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'palette-meta';
+    empty.style.padding = '12px';
+    empty.textContent = 'No matching commands or files';
+    paletteList.appendChild(empty);
+    return;
+  }
+  paletteItems.forEach((item, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = idx === paletteIndex ? 'palette-item active' : 'palette-item';
+    btn.setAttribute('role', 'option');
+    const lbl = document.createElement('span');
+    lbl.textContent = item.label;
+    const meta = document.createElement('span');
+    meta.className = 'palette-meta';
+    meta.textContent = item.meta;
+    btn.append(lbl, meta);
+    btn.addEventListener('click', () => {
+      closePalette();
+      item.run();
+    });
+    paletteList.appendChild(btn);
+  });
+}
+
+function openPalette(): void {
+  closeAllPopovers();
+  closeNodeMenu(true);
+  paletteInput.value = '';
+  paletteIndex = 0;
+  paletteItems = buildPaletteItems('');
+  renderPaletteList();
+  paletteBackdrop.classList.remove('hidden');
+  window.setTimeout(() => paletteInput.focus(), 10);
+}
+
+function closePalette(): void {
+  paletteBackdrop.classList.add('hidden');
+}
+
+btnPalette.addEventListener('click', openPalette);
+paletteBackdrop.addEventListener('click', (e) => {
+  if (e.target === paletteBackdrop) {
+    closePalette();
+  }
+});
+paletteInput.addEventListener('input', () => {
+  paletteIndex = 0;
+  paletteItems = buildPaletteItems(paletteInput.value);
+  renderPaletteList();
+});
+paletteInput.addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    if (paletteItems.length > 0) {
+      paletteIndex = (paletteIndex + 1) % paletteItems.length;
+      renderPaletteList();
+    }
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (paletteItems.length > 0) {
+      paletteIndex = (paletteIndex - 1 + paletteItems.length) % paletteItems.length;
+      renderPaletteList();
+    }
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    const chosen = paletteItems[paletteIndex];
+    if (chosen) {
+      closePalette();
+      chosen.run();
+    }
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closePalette();
+  }
+});
+
 // Unified layered keyboard shortcuts
 window.addEventListener('keydown', (e) => {
   const target = e.target as HTMLElement | null;
@@ -1327,6 +1488,16 @@ window.addEventListener('keydown', (e) => {
     target?.tagName === 'INPUT' ||
     target?.tagName === 'TEXTAREA' ||
     target?.isContentEditable;
+
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    if (paletteBackdrop.classList.contains('hidden')) {
+      openPalette();
+    } else {
+      closePalette();
+    }
+    return;
+  }
 
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f' && !editors.isOpen()) {
     e.preventDefault();
@@ -1336,7 +1507,9 @@ window.addEventListener('keydown', (e) => {
   }
 
   if (e.key === 'Escape') {
-    if (!promptBackdrop.classList.contains('hidden')) {
+    if (!paletteBackdrop.classList.contains('hidden')) {
+      closePalette();
+    } else if (!promptBackdrop.classList.contains('hidden')) {
       closeInlinePrompt(null);
     } else if (menuOpen) {
       closeNodeMenu(true);
