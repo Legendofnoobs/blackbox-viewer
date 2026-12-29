@@ -201,7 +201,9 @@ fn classify_file(relative_path: &str, name: &str, language: Language) -> (FileCa
     let name_lower = name.to_lowercase();
 
     // Generated files
-    if name_lower.ends_with(".d.ts")
+    if rel_lower.contains("/bindings/")
+        || rel_lower.starts_with("bindings/")
+        || name_lower.ends_with(".d.ts")
         || name_lower.ends_with(".pb.go")
         || name_lower.ends_with("_pb2.py")
         || name_lower.ends_with(".generated.ts")
