@@ -11,7 +11,7 @@ import {
   type LayoutNode,
 } from './layout';
 import { tokenizeLine } from './syntax';
-import { drawLanguageIcon } from './fileIcons';
+import { drawLanguageIcon, preloadSymbolIcons } from './fileIcons';
 import type { MinimapState } from './minimap';
 import type {
   ChangedLine,
@@ -172,13 +172,16 @@ export class BlackboxCanvas {
       return;
     }
 
-    await this.app.init({
-      resizeTo: this.host,
-      backgroundAlpha: 0,
-      antialias: true,
-      autoDensity: true,
-      resolution: Math.min(window.devicePixelRatio || 1, 2),
-    });
+    await Promise.all([
+      preloadSymbolIcons(),
+      this.app.init({
+        resizeTo: this.host,
+        backgroundAlpha: 0,
+        antialias: true,
+        autoDensity: true,
+        resolution: Math.min(window.devicePixelRatio || 1, 2),
+      }),
+    ]);
 
     this.host.appendChild(this.app.canvas);
     this.world.addChild(
