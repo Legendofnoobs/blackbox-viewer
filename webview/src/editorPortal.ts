@@ -20,9 +20,12 @@ interface ActiveEditor {
   relativePath: string;
   el: HTMLElement;
   badgeEl: HTMLElement;
+  dirtyDotEl: HTMLElement;
   view: EditorView;
   suppressEmit: boolean;
+  isDirty: boolean;
   debounceTimer: number | null;
+  pendingDoc: string | null;
 }
 
 const cardTheme = EditorView.theme(
@@ -110,7 +113,13 @@ export class EditorPortal {
 
     const title = document.createElement('span');
     title.className = 'fe-title';
-    title.textContent = payload.relativePath.split('/').pop() ?? payload.relativePath;
+    const dirtyDotEl = document.createElement('span');
+    dirtyDotEl.className = 'fe-dirty hidden';
+    dirtyDotEl.textContent = '●';
+    dirtyDotEl.title = 'Unsaved changes';
+    const titleText = document.createElement('span');
+    titleText.textContent = payload.relativePath.split('/').pop() ?? payload.relativePath;
+    title.append(dirtyDotEl, titleText);
     title.title = payload.relativePath;
 
     const actions = document.createElement('div');
@@ -120,12 +129,18 @@ export class EditorPortal {
     traceBtn.className = 'fe-trace-btn';
     traceBtn.textContent = 'Trace ↗';
     traceBtn.title = 'Trace full-stack request flow from this file';
-    traceBtn.addEventListener('click', () => this.callbacks.onTrace(payload.relativePath));
+    traceBtn.addEventListener('click', () => {
+      this.flushPendingEdit();
+      this.callbacks.onTrace(payload.relativePath);
+    });
 
     const saveBtn = document.createElement('button');
     saveBtn.textContent = 'Save';
     saveBtn.title = 'Save file (Cmd/Ctrl+S)';
-    saveBtn.addEventListener('click', () => this.callbacks.onSave(payload.relativePath));
+    saveBtn.addEventListener('click', () => {
+      this.flushPendingEdit();
+      this.callbacks.onSave(payload.relativePath);
+    });
 
     const tabBtn = document.createElement('button');
     tabBtn.textContent = 'Tab ↗';
@@ -151,8 +166,11 @@ export class EditorPortal {
       relativePath: payload.relativePath,
       el,
       badgeEl,
+      dirtyDotEl,
       suppressEmit: false,
+      isDirty: false,
       debounceTimer: null,
+      pendingDoc: null,
     };
 
     const view = new EditorView({
@@ -167,6 +185,7 @@ export class EditorPortal {
             {
               key: 'Mod-s',
               run: () => {
+                this.flushPendingEdit();
                 this.callbacks.onSave(payload.relativePath);
                 return true;
               },
@@ -183,11 +202,16 @@ export class EditorPortal {
             if (!update.docChanged || editorRef.suppressEmit) {
               return;
             }
+            editorRef.isDirty = true;
+            dirtyDotEl.classList.remove('hidden');
+            const nextDoc = update.state.doc.toString();
+            editorRef.pendingDoc = nextDoc;
             if (editorRef.debounceTimer !== null) {
               window.clearTimeout(editorRef.debounceTimer);
             }
-            const nextDoc = update.state.doc.toString();
             editorRef.debounceTimer = window.setTimeout(() => {
+              editorRef.debounceTimer = null;
+              editorRef.pendingDoc = null;
               this.callbacks.onEdit(payload.relativePath, nextDoc);
             }, 180);
           }),
@@ -240,10 +264,42 @@ export class EditorPortal {
     }, 3500);
   }
 
+  public markSaved(relativePath: string): void {
+    if (!this.active || this.active.relativePath !== relativePath) {
+      return;
+    }
+    this.active.isDirty = false;
+    this.active.dirtyDotEl.classList.add('hidden');
+    this.active.badgeEl.textContent = 'Saved';
+    this.active.badgeEl.classList.remove('hidden');
+    window.setTimeout(() => {
+      if (this.active?.badgeEl.textContent === 'Saved') {
+        this.active.badgeEl.classList.add('hidden');
+      }
+    }, 1800);
+  }
+
+  public flushPendingEdit(): void {
+    if (!this.active) {
+      return;
+    }
+    if (this.active.debounceTimer !== null) {
+      window.clearTimeout(this.active.debounceTimer);
+      this.active.debounceTimer = null;
+    }
+    if (this.active.pendingDoc !== null) {
+      const doc = this.active.pendingDoc;
+      const rel = this.active.relativePath;
+      this.active.pendingDoc = null;
+      this.callbacks.onEdit(rel, doc);
+    }
+  }
+
   public close(): void {
     if (!this.active) {
       return;
     }
+    this.flushPendingEdit();
     const closingPath = this.active.relativePath;
     this.destroyActive();
     this.callbacks.onClose(closingPath);
@@ -255,6 +311,7 @@ export class EditorPortal {
     }
     if (this.active.debounceTimer !== null) {
       window.clearTimeout(this.active.debounceTimer);
+      this.active.debounceTimer = null;
     }
     this.active.view.destroy();
     this.active.el.remove();
@@ -267,14 +324,26 @@ export class EditorPortal {
     if (current === nextContent) {
       return;
     }
+    // Compute minimal prefix/suffix patch to preserve cursor, selection & undo history
+    const minLen = Math.min(current.length, nextContent.length);
+    let start = 0;
+    while (start < minLen && current.charCodeAt(start) === nextContent.charCodeAt(start)) {
+      start++;
+    }
+    let oldEnd = current.length;
+    let newEnd = nextContent.length;
+    while (
+      oldEnd > start &&
+      newEnd > start &&
+      current.charCodeAt(oldEnd - 1) === nextContent.charCodeAt(newEnd - 1)
+    ) {
+      oldEnd--;
+      newEnd--;
+    }
     editor.suppressEmit = true;
     try {
-      const sel = editor.view.state.selection.main;
-      const clampedAnchor = Math.min(sel.anchor, nextContent.length);
-      const clampedHead = Math.min(sel.head, nextContent.length);
       editor.view.dispatch({
-        changes: { from: 0, to: current.length, insert: nextContent },
-        selection: { anchor: clampedAnchor, head: clampedHead },
+        changes: { from: start, to: oldEnd, insert: nextContent.slice(start, newEnd) },
       });
     } finally {
       editor.suppressEmit = false;

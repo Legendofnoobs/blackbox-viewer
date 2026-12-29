@@ -33,6 +33,8 @@ export class BlackboxWebviewPanel {
   private readonly metadataStore: WorkspaceMetadataStore;
   private readonly runtimeServer: RuntimeTelemetryServer;
   private currentRoot: string;
+  private initialGraphReady = false;
+  private pendingTraceUri: vscode.Uri | undefined;
 
   public static createOrShow(
     context: vscode.ExtensionContext,
@@ -106,6 +108,10 @@ export class BlackboxWebviewPanel {
   }
 
   public async traceFileByUri(uri: vscode.Uri): Promise<void> {
+    if (!this.initialGraphReady) {
+      this.pendingTraceUri = uri;
+      return;
+    }
     if (!this.currentRoot) {
       this.currentRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '';
     }
@@ -139,12 +145,22 @@ export class BlackboxWebviewPanel {
         const includeHidden = vscode.workspace
           .getConfiguration('blackbox')
           .get<boolean>('includeHiddenByDefault', false);
+        this.panel.webview.postMessage({
+          type: 'config:sync',
+          payload: { includeHidden },
+        });
         await this.pingAndScan(includeHidden);
         this.diagnosticsBridge.pushSnapshot();
         this.panel.webview.postMessage({
           type: 'workspace:metadata',
           payload: this.metadataStore.load(),
         });
+        this.initialGraphReady = true;
+        if (this.pendingTraceUri) {
+          const queued = this.pendingTraceUri;
+          this.pendingTraceUri = undefined;
+          await this.traceFileByUri(queued);
+        }
         break;
       }
       case 'repo:rescan': {
@@ -166,14 +182,7 @@ export class BlackboxWebviewPanel {
         break;
       }
       case 'file:preload': {
-        if (!this.currentRoot) {
-          return;
-        }
-        const target = path.join(this.currentRoot, msg.relativePath);
-        vscode.workspace.openTextDocument(vscode.Uri.file(target)).then(
-          () => {},
-          () => {}
-        );
+        // Intentionally no-op: aggressive hover preloading floods VS Code language servers
         break;
       }
       case 'file:openInPlace': {
@@ -223,6 +232,10 @@ export class BlackboxWebviewPanel {
           return;
         }
         await this.documentSync.saveFile(msg.relativePath);
+        this.panel.webview.postMessage({
+          type: 'file:saved',
+          payload: { relativePath: msg.relativePath },
+        });
         break;
       }
       case 'trace:request': {
@@ -298,10 +311,11 @@ export class BlackboxWebviewPanel {
               payload: { running: true, port },
             });
           } else {
+            const port = this.runtimeServer.getPort();
             this.runtimeServer.stop();
             this.panel.webview.postMessage({
               type: 'runtime:status',
-              payload: { running: false, port: 4319 },
+              payload: { running: false, port },
             });
           }
         } catch (err) {

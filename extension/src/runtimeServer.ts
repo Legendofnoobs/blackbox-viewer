@@ -19,6 +19,7 @@ const DEFAULT_PORT = 4319;
 export class RuntimeTelemetryServer implements vscode.Disposable {
   private server: http.Server | undefined;
   private running = false;
+  private boundPort = DEFAULT_PORT;
 
   constructor(private readonly onEvent: (event: RuntimeRequestEvent) => void) {}
 
@@ -26,53 +27,68 @@ export class RuntimeTelemetryServer implements vscode.Disposable {
     return this.running;
   }
 
-  public start(port: number = DEFAULT_PORT): Promise<number> {
+  public getPort(): number {
+    return this.boundPort;
+  }
+
+  public start(preferredPort: number = DEFAULT_PORT): Promise<number> {
     if (this.server && this.running) {
-      return Promise.resolve(port);
+      return Promise.resolve(this.boundPort);
     }
 
-    return new Promise((resolve, reject) => {
-      const server = http.createServer((req, res) => {
-        if (req.method !== 'POST') {
-          res.writeHead(405).end();
-          return;
-        }
-        let body = '';
-        req.on('data', (chunk: Buffer) => {
-          body += chunk.toString('utf8');
-          if (body.length > 256 * 1024) {
-            req.destroy();
+    const tryListen = (port: number, remaining: number): Promise<number> =>
+      new Promise((resolve, reject) => {
+        const server = http.createServer((req, res) => {
+          if (req.method !== 'POST') {
+            res.writeHead(405).end();
+            return;
+          }
+          let body = '';
+          req.on('data', (chunk: Buffer) => {
+            body += chunk.toString('utf8');
+            if (body.length > 256 * 1024) {
+              req.destroy();
+            }
+          });
+          req.on('end', () => {
+            try {
+              const parsed = JSON.parse(body || '{}');
+              if (req.url?.startsWith('/v1/traces')) {
+                const events = parseOtlpTraces(parsed);
+                for (const ev of events) {
+                  this.onEvent(ev);
+                }
+              } else {
+                const ev = parseSimpleEvent(parsed);
+                if (ev) {
+                  this.onEvent(ev);
+                }
+              }
+              res.writeHead(202, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ ok: true }));
+            } catch {
+              res.writeHead(400).end(JSON.stringify({ error: 'invalid json' }));
+            }
+          });
+        });
+
+        server.once('error', (err: NodeJS.ErrnoException) => {
+          server.close();
+          if (err.code === 'EADDRINUSE' && remaining > 0) {
+            tryListen(port + 1, remaining - 1).then(resolve, reject);
+          } else {
+            reject(err);
           }
         });
-        req.on('end', () => {
-          try {
-            const parsed = JSON.parse(body || '{}');
-            if (req.url?.startsWith('/v1/traces')) {
-              const events = parseOtlpTraces(parsed);
-              for (const ev of events) {
-                this.onEvent(ev);
-              }
-            } else {
-              const ev = parseSimpleEvent(parsed);
-              if (ev) {
-                this.onEvent(ev);
-              }
-            }
-            res.writeHead(202, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ ok: true }));
-          } catch {
-            res.writeHead(400).end(JSON.stringify({ error: 'invalid json' }));
-          }
+        server.listen(port, '127.0.0.1', () => {
+          this.server = server;
+          this.running = true;
+          this.boundPort = port;
+          resolve(port);
         });
       });
 
-      server.on('error', reject);
-      server.listen(port, '127.0.0.1', () => {
-        this.server = server;
-        this.running = true;
-        resolve(port);
-      });
-    });
+    return tryListen(preferredPort, 10);
   }
 
   public stop(): void {

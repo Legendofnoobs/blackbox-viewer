@@ -51,13 +51,62 @@ const btnLiveTrace = document.getElementById('btn-live-trace')!;
 const btnFit = document.getElementById('btn-fit')!;
 const btnRescan = document.getElementById('btn-rescan')!;
 const toast = document.getElementById('toast')!;
+const promptBackdrop = document.getElementById('prompt-backdrop')!;
+const promptTitle = document.getElementById('prompt-title')!;
+const promptInput = document.getElementById('prompt-input') as HTMLInputElement;
+const promptOk = document.getElementById('prompt-ok')!;
+const promptCancel = document.getElementById('prompt-cancel')!;
 
-let latestEditedPath: string | null = null;
+let livePillTargetPath: string | null = null;
 let savedFlows: SavedFlow[] = [];
 let notesMap: Record<string, string> = {};
 let runtimeRunning = false;
 let currentRoutes: HttpEndpoint[] = [];
 let currentEdges: GraphEdge[] = [];
+let activePromptResolve: ((value: string | null) => void) | null = null;
+let toastTimer: number | null = null;
+
+function askInlinePrompt(title: string, initialValue = ''): Promise<string | null> {
+  if (activePromptResolve) {
+    activePromptResolve(null);
+    activePromptResolve = null;
+  }
+  promptTitle.textContent = title;
+  promptInput.value = initialValue;
+  promptBackdrop.classList.remove('hidden');
+  window.setTimeout(() => {
+    promptInput.focus();
+    promptInput.select();
+  }, 10);
+
+  return new Promise((resolve) => {
+    activePromptResolve = resolve;
+  });
+}
+
+function closeInlinePrompt(result: string | null): void {
+  promptBackdrop.classList.add('hidden');
+  const resolve = activePromptResolve;
+  activePromptResolve = null;
+  resolve?.(result);
+}
+
+promptOk.addEventListener('click', () => closeInlinePrompt(promptInput.value));
+promptCancel.addEventListener('click', () => closeInlinePrompt(null));
+promptBackdrop.addEventListener('click', (e) => {
+  if (e.target === promptBackdrop) {
+    closeInlinePrompt(null);
+  }
+});
+promptInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    closeInlinePrompt(promptInput.value);
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closeInlinePrompt(null);
+  }
+});
 
 const editors = new EditorPortal(editorPortalRoot, {
   onEdit: (relativePath, content) => {
@@ -83,10 +132,24 @@ const editors = new EditorPortal(editorPortalRoot, {
 });
 
 let transitionTimer: number | null = null;
+let transitionSafetyTimer: number | null = null;
+let isTransitioningToEditor = false;
 let hoveredActionPath: string | null = null;
 let menuOpen = false;
 let hideActionsTimer: number | null = null;
-const preloadedPaths = new Set<string>();
+
+function clearTransitionState(): void {
+  if (transitionTimer !== null) {
+    window.clearTimeout(transitionTimer);
+    transitionTimer = null;
+  }
+  if (transitionSafetyTimer !== null) {
+    window.clearTimeout(transitionSafetyTimer);
+    transitionSafetyTimer = null;
+  }
+  isTransitioningToEditor = false;
+  document.body.classList.remove('transitioning-to-editor');
+}
 
 function closeNodeMenu(hideTrigger = false): void {
   menuOpen = false;
@@ -97,16 +160,21 @@ function closeNodeMenu(hideTrigger = false): void {
 }
 
 function openNodeInNativeEditor(relativePath: string, line?: number): void {
-  if (transitionTimer !== null) {
-    window.clearTimeout(transitionTimer);
-  }
+  clearTransitionState();
   closeNodeMenu(true);
+  isTransitioningToEditor = true;
   canvas.expandToNode(relativePath);
   document.body.classList.add('transitioning-to-editor');
   transitionTimer = window.setTimeout(() => {
     vscode.postMessage({ type: 'file:openInPlace', relativePath, line });
     transitionTimer = null;
   }, 60);
+  // Safety fallback so a failed or side-by-side open never leaves the canvas blank
+  transitionSafetyTimer = window.setTimeout(() => {
+    document.body.classList.remove('transitioning-to-editor');
+    isTransitioningToEditor = false;
+    transitionSafetyTimer = null;
+  }, 600);
 }
 
 const minimap = new CanvasMinimap(minimapCanvas, (worldX, worldY) => {
@@ -129,11 +197,6 @@ const canvas = new BlackboxCanvas(canvasRoot, {
       nodeMenuTrigger.style.left = `${btnLeft}px`;
       nodeMenuTrigger.style.top = `${btnTop}px`;
       nodeMenuTrigger.classList.remove('hidden');
-    }
-
-    if (!preloadedPaths.has(relativePath)) {
-      preloadedPaths.add(relativePath);
-      vscode.postMessage({ type: 'file:preload', relativePath });
     }
   },
   onHoverLeave: () => {
@@ -257,10 +320,11 @@ naNote.addEventListener('click', (e) => {
   const existing = notesMap[hoveredActionPath] ?? '';
   const targetPath = hoveredActionPath;
   closeNodeMenu(true);
-  const next = window.prompt(`Note for ${targetPath}:`, existing);
-  if (next !== null) {
-    vscode.postMessage({ type: 'note:set', relativePath: targetPath, note: next });
-  }
+  askInlinePrompt(`Note for ${targetPath}`, existing).then((next) => {
+    if (next !== null) {
+      vscode.postMessage({ type: 'note:set', relativePath: targetPath, note: next });
+    }
+  });
 });
 
 naFold.addEventListener('click', (e) => {
@@ -291,7 +355,23 @@ naSplit.addEventListener('click', (e) => {
   closeNodeMenu(true);
 });
 
+function showInfoToast(message: string): void {
+  if (toastTimer !== null) {
+    window.clearTimeout(toastTimer);
+  }
+  toast.textContent = message;
+  toast.classList.remove('hidden');
+  toastTimer = window.setTimeout(() => {
+    toast.classList.add('hidden');
+    toastTimer = null;
+  }, 3200);
+}
+
 function showError(message: string): void {
+  if (toastTimer !== null) {
+    window.clearTimeout(toastTimer);
+    toastTimer = null;
+  }
   engineBadge.textContent = 'Error';
   engineBadge.className = 'badge badge-error';
   toast.textContent = message;
@@ -299,6 +379,10 @@ function showError(message: string): void {
 }
 
 function clearError(): void {
+  if (toastTimer !== null) {
+    window.clearTimeout(toastTimer);
+    toastTimer = null;
+  }
   toast.classList.add('hidden');
 }
 
@@ -307,6 +391,7 @@ function renderTraceBar(trace: TraceResult): void {
   if (trace.steps.length === 0) {
     traceBar.classList.add('hidden');
     canvas.clearTrace();
+    showInfoToast(`No outgoing flow found from ${trace.originPath.split('/').pop() ?? trace.originPath}.`);
     return;
   }
 
@@ -337,15 +422,16 @@ function renderTraceBar(trace: TraceResult): void {
   saveFlowBtn.textContent = '★ Save';
   saveFlowBtn.addEventListener('click', () => {
     const def = trace.originPath.split('/').pop() ?? 'Flow';
-    const name = window.prompt('Save flow bookmark as:', `${def} Flow`);
-    if (name?.trim()) {
-      vscode.postMessage({
-        type: 'flow:save',
-        name: name.trim(),
-        fromPath: trace.originPath,
-        mode: 'forward',
-      });
-    }
+    askInlinePrompt('Save flow bookmark as:', `${def} Flow`).then((name) => {
+      if (name?.trim()) {
+        vscode.postMessage({
+          type: 'flow:save',
+          name: name.trim(),
+          fromPath: trace.originPath,
+          mode: 'forward',
+        });
+      }
+    });
   });
   traceBar.appendChild(saveFlowBtn);
 
@@ -367,6 +453,7 @@ function renderBlastBar(blast: BlastRadiusResult): void {
   if (blast.steps.length === 0) {
     traceBar.classList.add('hidden');
     canvas.clearTrace();
+    showInfoToast(`No upstream callers found for ${blast.targetPath.split('/').pop() ?? blast.targetPath}.`);
     return;
   }
 
@@ -404,15 +491,16 @@ function renderBlastBar(blast: BlastRadiusResult): void {
   saveBlastBtn.textContent = '★ Save';
   saveBlastBtn.addEventListener('click', () => {
     const def = blast.targetPath.split('/').pop() ?? 'Impact';
-    const name = window.prompt('Save impact bookmark as:', `${def} Impact`);
-    if (name?.trim()) {
-      vscode.postMessage({
-        type: 'flow:save',
-        name: name.trim(),
-        fromPath: blast.targetPath,
-        mode: 'blast',
-      });
-    }
+    askInlinePrompt('Save impact bookmark as:', `${def} Impact`).then((name) => {
+      if (name?.trim()) {
+        vscode.postMessage({
+          type: 'flow:save',
+          name: name.trim(),
+          fromPath: blast.targetPath,
+          mode: 'blast',
+        });
+      }
+    });
   });
   traceBar.appendChild(saveBlastBtn);
 
@@ -530,12 +618,15 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
     }
     case 'live:edit': {
       const { relativePath, addedLines, removedLines, source, content, changedLines } = msg.payload;
-      latestEditedPath = relativePath;
+      livePillTargetPath = relativePath;
       canvas.markLiveEdit(relativePath, addedLines, removedLines, content, changedLines);
       editors.applyLiveEdit(msg.payload);
       const name = relativePath.split('/').pop() ?? relativePath;
       const tag = source === 'disk' ? 'AI' : 'LIVE';
-      livePill.textContent = `${tag}: ${name} (+${addedLines} -${removedLines})`;
+      livePill.textContent =
+        addedLines === 0 && removedLines === 0
+          ? `${tag}: ${name} (updated)`
+          : `${tag}: ${name} (+${addedLines} -${removedLines})`;
       livePill.classList.remove('hidden');
       break;
     }
@@ -571,17 +662,22 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       handleRuntimeRequest(msg.payload);
       break;
     }
+    case 'config:sync': {
+      toggleHidden.checked = msg.payload.includeHidden;
+      break;
+    }
+    case 'file:saved': {
+      editors.markSaved(msg.payload.relativePath);
+      break;
+    }
     case 'canvas:restoreCamera': {
-      if (transitionTimer !== null) {
-        window.clearTimeout(transitionTimer);
-        transitionTimer = null;
+      if (isTransitioningToEditor) {
+        clearTransitionState();
+        // Reveal canvas cleanly on the next frame while easing the camera back out
+        requestAnimationFrame(() => {
+          canvas.restoreCamera();
+        });
       }
-      editors.close();
-      // Reveal canvas cleanly on the next frame while easing the camera back out
-      requestAnimationFrame(() => {
-        document.body.classList.remove('transitioning-to-editor');
-        canvas.restoreCamera();
-      });
       break;
     }
     case 'engine:error': {
@@ -592,10 +688,10 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
 });
 
 livePill.addEventListener('click', () => {
-  if (!latestEditedPath) {
+  if (!livePillTargetPath) {
     return;
   }
-  openNodeInNativeEditor(latestEditedPath);
+  openNodeInNativeEditor(livePillTargetPath);
 });
 
 editorPortalRoot.addEventListener('click', (e) => {
@@ -664,9 +760,13 @@ function handleRuntimeRequest(ev: RuntimeRequestEvent): void {
   livePill.classList.remove('hidden');
 
   if (pathSet.size > 0) {
+    const firstMatchedRoute = matchedRoutes[0]?.filePath ?? null;
+    if (firstMatchedRoute) {
+      livePillTargetPath = firstMatchedRoute;
+    }
     canvas.setTracedPaths(Array.from(pathSet), ev.status >= 400 ? 'blast' : 'forward');
     for (const p of pathSet) {
-      canvas.markLiveEdit(p, ev.status, ev.durationMs);
+      canvas.markRuntimeHit(p, ev.status, ev.durationMs);
     }
   }
 }

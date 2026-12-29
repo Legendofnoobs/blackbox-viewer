@@ -239,6 +239,10 @@ button:hover {
 }
 
 .fe-title {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
   font-size: 13px;
   font-weight: 600;
@@ -247,6 +251,12 @@ button:hover {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.fe-dirty {
+  color: #fbbf24;
+  font-size: 10px;
+  line-height: 1;
 }
 
 .fe-badge {
@@ -617,4 +627,67 @@ button:hover {
   color: #34d399;
   border-color: rgba(16, 185, 129, 0.5);
   background: rgba(16, 185, 129, 0.14);
+}
+
+.prompt-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(7, 7, 9, 0.68);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 40;
+}
+
+.prompt-dialog {
+  width: min(420px, calc(100vw - 32px));
+  padding: 16px;
+  border-radius: 10px;
+  background: #141419;
+  border: 1px solid #30303a;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.7);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.prompt-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #e4e4e7;
+  word-break: break-word;
+}
+
+.prompt-input {
+  width: 100%;
+  background: #0d0d11;
+  color: #f4f4f5;
+  border: 1px solid #343440;
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+}
+
+.prompt-input:focus {
+  outline: 2px solid #38bdf8;
+  outline-offset: 1px;
+  border-color: transparent;
+}
+
+.prompt-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.prompt-ok {
+  background: rgba(56, 189, 248, 0.18);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #7dd3fc;
+}
+
+.prompt-ok:hover {
+  background: rgba(56, 189, 248, 0.28);
 }

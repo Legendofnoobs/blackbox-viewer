@@ -73,6 +73,16 @@
     </header>
 
     <div id="explode-modal" class="explode-modal hidden"></div>
+    <div id="prompt-backdrop" class="prompt-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="prompt-title">
+      <div class="prompt-dialog">
+        <div id="prompt-title" class="prompt-title">Input</div>
+        <input id="prompt-input" class="prompt-input" type="text" autocomplete="off" />
+        <div class="prompt-actions">
+          <button id="prompt-cancel" type="button">Cancel</button>
+          <button id="prompt-ok" type="button" class="prompt-ok">Save</button>
+        </div>
+      </div>
+    </div>
     <canvas id="minimap" class="minimap" title="Click or drag to navigate"></canvas>
     <div id="edge-pill" class="edge-pill hidden"></div>
     <div id="trace-bar" class="trace-bar hidden"></div>
