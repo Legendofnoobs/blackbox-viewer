@@ -9,6 +9,7 @@
     <div id="canvas-root"></div>
     <div id="node-actions" class="node-actions hidden">
       <button id="na-trace" type="button" title="Trace full-stack request flow">Trace ↗</button>
+      <button id="na-fold" type="button" title="Toggle outline signature fold">{ }</button>
       <button id="na-focus" type="button" title="Isolate direct callers &amp; callees">Focus</button>
       <button id="na-split" type="button" title="Open side-by-side next to canvas">Split</button>
     </div>
@@ -35,6 +36,10 @@
           <button type="button" data-layout="auto" title="Connected dependency islands">Auto</button>
         </div>
         <label class="toggle">
+          <input id="toggle-fold" type="checkbox" />
+          <span>Fold</span>
+        </label>
+        <label class="toggle">
           <input id="toggle-edges" type="checkbox" checked />
           <span>Edges</span>
         </label>
@@ -49,6 +54,7 @@
       </div>
     </header>
 
+    <canvas id="minimap" class="minimap" title="Click or drag to navigate"></canvas>
     <div id="edge-pill" class="edge-pill hidden"></div>
     <div id="trace-bar" class="trace-bar hidden"></div>
     <div id="toast" class="toast hidden"></div>

@@ -35,7 +35,7 @@ export const CARD_HEADER_HEIGHT = 40;
 export const CARD_FOOTER_HEIGHT = 26;
 export const CARD_PAD_Y = 12;
 export const CARD_LINE_HEIGHT = 14;
-export const MAX_PREVIEW_LINES = 68;
+export const MAX_PREVIEW_LINES = 42;
 
 const COLUMN_GAP_X = 116;
 const ROW_GAP_Y = 42;

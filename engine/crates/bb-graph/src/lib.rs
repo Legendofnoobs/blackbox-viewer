@@ -32,7 +32,7 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
             let full_path = root_path.join(&file.relative_path);
             let parsed = parse_file(&full_path, file.language).unwrap_or_default();
             let route_info = extract_file_routes(&root_path, &file);
-            let preview_lines = read_preview_lines(&full_path, 80, 120);
+            let preview_lines = read_preview_lines(&full_path, 400, 140);
             (file, parsed, route_info.client_calls, route_info.backend_routes, preview_lines)
         })
         .collect();

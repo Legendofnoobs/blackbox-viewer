@@ -439,3 +439,18 @@ button:hover {
   border-color: rgba(245, 158, 11, 0.55);
   background: rgba(28, 20, 10, 0.94);
 }
+
+.minimap {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  width: 210px;
+  height: 136px;
+  border-radius: 10px;
+  background: rgba(13, 13, 17, 0.88);
+  border: 1px solid #26262e;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(10px);
+  cursor: crosshair;
+  z-index: 14;
+}
