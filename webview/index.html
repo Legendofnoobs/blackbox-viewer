@@ -85,9 +85,9 @@
         </div>
 
         <div class="layout-switch" role="group" aria-label="Canvas layout mode">
-          <button type="button" data-layout="flow" class="active" title="Left-to-right architectural layers">Flow</button>
+          <button type="button" data-layout="auto" class="active" title="Connected dependency islands">Auto</button>
+          <button type="button" data-layout="flow" title="Left-to-right architectural layers">Flow</button>
           <button type="button" data-layout="groups" title="Grouped by app / folder">Groups</button>
-          <button type="button" data-layout="auto" title="Connected dependency islands">Auto</button>
           <button type="button" data-layout="treemap" title="Area-weighted by file size">Map</button>
         </div>
 
@@ -240,7 +240,26 @@
           <input id="setting-lenses" type="checkbox" />
         </label>
         <label class="switch-row">
-          <span>Scroll card on wheel</span>
+          <span>Lines per node</span>
+          <select id="setting-line-limit" class="root-select">
+            <option value="all" selected>All lines</option>
+            <option value="30">30 lines</option>
+            <option value="60">60 lines</option>
+            <option value="100">100 lines</option>
+            <option value="150">150 lines</option>
+            <option value="250">250 lines</option>
+            <option value="custom">Custom…</option>
+          </select>
+        </label>
+        <label id="setting-line-limit-custom-row" class="switch-row hidden">
+          <span>Custom line count</span>
+          <input id="setting-line-limit-custom" type="number" class="root-select setting-number" min="10" max="5000" step="10" value="60" />
+        </label>
+        <div id="setting-line-limit-hint" class="setting-hint hidden">
+          Hold <kbd>Shift</kbd> + scroll on a node to scroll through hidden lines.
+        </div>
+        <label class="switch-row">
+          <span>Scroll card without Shift</span>
           <input id="setting-card-scroll" type="checkbox" />
         </label>
         <label class="switch-row">
@@ -266,26 +285,33 @@
       <span id="lod-badge" class="lod" title="Current level of detail tier">MESO</span>
       <span id="spatial-breadcrumb" class="spatial-breadcrumb hidden" title="Current viewport location"></span>
       <button id="btn-settings-dock" type="button" class="dock-btn help-btn" aria-label="Settings" title="Settings">⚙</button>
-      <div class="popover-anchor">
-        <button id="btn-help" type="button" class="dock-btn help-btn" aria-expanded="false" aria-label="Shortcuts and legend" title="Shortcuts &amp; legend">?</button>
-        <div id="help-popover" class="popover-panel popover-up hidden" role="dialog" aria-label="Shortcuts and legend">
+      <button id="btn-help" type="button" class="dock-btn help-btn" aria-haspopup="dialog" aria-label="Shortcuts and legend" title="Shortcuts &amp; legend">?</button>
+    </div>
+
+    <div id="help-backdrop" class="prompt-backdrop hidden" role="dialog" aria-modal="true" aria-label="Shortcuts and legend">
+      <div class="palette-dialog help-dialog">
+        <div class="help-dialog-header">
+          <div class="help-dialog-title">Shortcuts &amp; Legend</div>
+          <button id="help-close" type="button" class="insp-close" aria-label="Close shortcuts">×</button>
+        </div>
+        <div class="help-dialog-body">
           <div class="popover-section">
             <div class="popover-title">Controls</div>
             <div class="help-grid">
-              <span>Pan canvas</span><kbd>Arrows</kbd> or <kbd>Drag</kbd>
-              <span>Pan faster</span><kbd>Shift + Arrows</kbd>
-              <span>Next / prev file</span><kbd>Tab</kbd> / <kbd>Shift+Tab</kbd>
-              <span>Open selected file</span><kbd>Enter</kbd>
-              <span>Quick peek</span><kbd>Space</kbd>
-              <span>Trace / Blast / Exports</span><kbd>T</kbd> / <kbd>B</kbd> / <kbd>E</kbd>
-              <span>Fold / Focus neighbors</span><kbd>F</kbd> / <kbd>N</kbd>
-              <span>Scroll card</span><kbd>Shift + Wheel</kbd>
-              <span>Search</span><kbd>Cmd/Ctrl+F</kbd> or <kbd>/</kbd>
-              <span>Cycle matches</span><kbd>Enter</kbd> / <kbd>Shift+Enter</kbd>
-              <span>Fit to view</span><kbd>0</kbd>
-              <span>Zoom</span><kbd>+</kbd> / <kbd>−</kbd>
-              <span>Close / clear</span><kbd>Esc</kbd>
-              <span>Return to canvas</span><kbd>Cmd/Ctrl+Alt+B</kbd>
+              <span>Pan canvas</span><span class="help-keys"><kbd>Arrows</kbd> or <kbd>Drag</kbd></span>
+              <span>Pan faster</span><span class="help-keys"><kbd>Shift + Arrows</kbd></span>
+              <span>Next / prev file</span><span class="help-keys"><kbd>Tab</kbd> / <kbd>Shift+Tab</kbd></span>
+              <span>Open selected file</span><span class="help-keys"><kbd>Enter</kbd></span>
+              <span>Quick peek</span><span class="help-keys"><kbd>Space</kbd></span>
+              <span>Trace / Blast / Exports</span><span class="help-keys"><kbd>T</kbd> / <kbd>B</kbd> / <kbd>E</kbd></span>
+              <span>Fold / Focus neighbors</span><span class="help-keys"><kbd>F</kbd> / <kbd>N</kbd></span>
+              <span>Scroll card</span><span class="help-keys"><kbd>Shift + Wheel</kbd></span>
+              <span>Search</span><span class="help-keys"><kbd>Cmd/Ctrl+F</kbd> or <kbd>/</kbd></span>
+              <span>Cycle matches</span><span class="help-keys"><kbd>Enter</kbd> / <kbd>Shift+Enter</kbd></span>
+              <span>Fit to view</span><span class="help-keys"><kbd>0</kbd></span>
+              <span>Zoom</span><span class="help-keys"><kbd>+</kbd> / <kbd>−</kbd></span>
+              <span>Close / clear</span><span class="help-keys"><kbd>Esc</kbd></span>
+              <span>Return to canvas</span><span class="help-keys"><kbd>Cmd/Ctrl+Alt+B</kbd></span>
             </div>
           </div>
           <div class="popover-sep"></div>

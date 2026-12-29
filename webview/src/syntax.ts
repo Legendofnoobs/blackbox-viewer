@@ -1,17 +1,10 @@
 import type { Language } from './types';
+import { getCanvasPalette, type ThemeMode } from './canvasTheme';
 
 export interface SyntaxToken {
   text: string;
   color: string;
 }
-
-const COLOR_DEFAULT = '#c4c4cc';
-const COLOR_KEYWORD = '#e06c75';
-const COLOR_STRING = '#d8a679';
-const COLOR_COMMENT = '#6b6b76';
-const COLOR_TYPE = '#d4c59e';
-const COLOR_NUMBER = '#c69f6f';
-const COLOR_FN = '#9ccfd8';
 
 const JS_KEYWORDS = new Set([
   'import', 'export', 'from', 'as', 'default',
@@ -87,20 +80,20 @@ const TOKEN_RE_SQL =
 export function tokenizeLine(
   line: string,
   language: Language | boolean = 'typeScript',
-  theme: 'dark' | 'light' = 'dark'
+  theme: ThemeMode = 'dark'
 ): SyntaxToken[] {
   if (!line) {
     return [];
   }
 
-  const isLight = theme === 'light';
-  const cDefault = isLight ? '#27272a' : COLOR_DEFAULT;
-  const cKeyword = isLight ? '#b91c1c' : COLOR_KEYWORD;
-  const cString = isLight ? '#9a3412' : COLOR_STRING;
-  const cComment = isLight ? '#71717a' : COLOR_COMMENT;
-  const cType = isLight ? '#7c2d12' : COLOR_TYPE;
-  const cNumber = isLight ? '#92400e' : COLOR_NUMBER;
-  const cFn = isLight ? '#0369a1' : COLOR_FN;
+  const s = getCanvasPalette(theme).syntax;
+  const cDefault = s.default;
+  const cKeyword = s.keyword;
+  const cString = s.string;
+  const cComment = s.comment;
+  const cType = s.type;
+  const cNumber = s.number;
+  const cFn = s.fn;
 
   const lang: Language =
     typeof language === 'boolean' ? (language ? 'python' : 'typeScript') : language;

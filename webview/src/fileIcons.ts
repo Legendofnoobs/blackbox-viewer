@@ -1,4 +1,5 @@
 import type { Language } from './types';
+import type { ThemeMode } from './canvasTheme';
 
 import tsSvg from './assets/symbols/ts.svg?raw';
 import reactTsSvg from './assets/symbols/react-ts.svg?raw';
@@ -36,30 +37,49 @@ const RAW_ICONS: Record<string, string> = {
   document: documentSvg,
 };
 
-const ICON_IMAGES = new Map<string, HTMLImageElement>();
+const ICON_IMAGES_LIGHT = new Map<string, HTMLImageElement>();
+const ICON_IMAGES_DARK = new Map<string, HTMLImageElement>();
 let preloadPromise: Promise<void> | null = null;
+
+function adjustSvgForDark(svg: string): string {
+  return svg
+    .replace(/#2563EB/gi, '#60A5FA')
+    .replace(/#71717A/gi, '#A1A1AA')
+    .replace(/#64748B/gi, '#94A3B8');
+}
+
+function loadSvgImage(svg: string, target: Map<string, HTMLImageElement>, key: string): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      target.set(key, img);
+      resolve();
+    };
+    img.onerror = () => resolve();
+    img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  });
+}
 
 /**
  * Preloads the bundled MIT-licensed Symbols VS Code icon theme SVGs
- * (github.com/miguelsolorio/vscode-symbols) as crisp Image bitmaps for HiDPI canvas rendering.
+ * (github.com/miguelsolorio/vscode-symbols) as crisp Image bitmaps for HiDPI canvas rendering,
+ * with lifted dark-mode contrast for dark-blue and muted-slate glyphs.
  */
 export function preloadSymbolIcons(): Promise<void> {
   if (preloadPromise) {
     return preloadPromise;
   }
 
-  const tasks = Object.entries(RAW_ICONS).map(
-    ([key, svg]) =>
-      new Promise<void>((resolve) => {
-        const img = new Image();
-        img.onload = () => {
-          ICON_IMAGES.set(key, img);
-          resolve();
-        };
-        img.onerror = () => resolve();
-        img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
-      })
-  );
+  const tasks: Promise<void>[] = [];
+  for (const [key, svg] of Object.entries(RAW_ICONS)) {
+    tasks.push(loadSvgImage(svg, ICON_IMAGES_LIGHT, key));
+    const darkSvg = adjustSvgForDark(svg);
+    if (darkSvg !== svg) {
+      tasks.push(loadSvgImage(darkSvg, ICON_IMAGES_DARK, key));
+    } else {
+      tasks.push(loadSvgImage(svg, ICON_IMAGES_DARK, key));
+    }
+  }
 
   preloadPromise = Promise.all(tasks).then(() => undefined);
   return preloadPromise;
@@ -111,9 +131,11 @@ export function drawLanguageIcon(
   language: Language,
   x: number,
   y: number,
-  size: number
+  size: number,
+  theme: ThemeMode = 'dark'
 ): void {
-  const img = ICON_IMAGES.get(resolveIconKey(language)) ?? ICON_IMAGES.get('document');
+  const map = theme === 'light' ? ICON_IMAGES_LIGHT : ICON_IMAGES_DARK;
+  const img = map.get(resolveIconKey(language)) ?? map.get('document');
   if (img && img.complete && img.naturalWidth > 0) {
     ctx.drawImage(img, x, y, size, size);
   }

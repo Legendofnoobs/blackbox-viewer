@@ -98,6 +98,10 @@ const btnOpenSettings = document.getElementById('btn-open-settings')!;
 const settingMaxZoom = document.getElementById('setting-max-zoom') as HTMLInputElement;
 const maxZoomVal = document.getElementById('max-zoom-val')!;
 const settingLenses = document.getElementById('setting-lenses') as HTMLInputElement;
+const settingLineLimit = document.getElementById('setting-line-limit') as HTMLSelectElement;
+const settingLineLimitCustomRow = document.getElementById('setting-line-limit-custom-row')!;
+const settingLineLimitCustom = document.getElementById('setting-line-limit-custom') as HTMLInputElement;
+const settingLineLimitHint = document.getElementById('setting-line-limit-hint')!;
 const settingCardScroll = document.getElementById('setting-card-scroll') as HTMLInputElement;
 const hiddenToggleLabel = document.getElementById('hidden-toggle-label')!;
 const quickFilterChips = document.getElementById('quick-filter-chips')!;
@@ -141,7 +145,8 @@ const zoomLabel = document.getElementById('zoom-label')!;
 const btnFit = document.getElementById('btn-fit')!;
 const lodBadge = document.getElementById('lod-badge')!;
 const btnHelp = document.getElementById('btn-help')!;
-const helpPopover = document.getElementById('help-popover')!;
+const helpBackdrop = document.getElementById('help-backdrop')!;
+const helpClose = document.getElementById('help-close')!;
 
 const minimapWrap = document.getElementById('minimap-wrap')!;
 const minimapCanvas = document.getElementById('minimap') as HTMLCanvasElement;
@@ -675,7 +680,6 @@ toastClose.addEventListener('click', clearToast);
 const popoverPairs: { btn: HTMLElement; panel: HTMLElement }[] = [
   { btn: btnViewPopover, panel: viewPopover },
   { btn: btnLivePopover, panel: livePopover },
-  { btn: btnHelp, panel: helpPopover },
 ];
 
 function closeAllPopovers(): void {
@@ -842,11 +846,14 @@ const canvas = new BlackboxCanvas(canvasRoot, {
     edgePill.textContent = pill.label;
     edgePill.style.left = `${pill.x}px`;
     edgePill.style.top = `${pill.y}px`;
-    edgePill.classList.toggle('route-pill', pill.isRoute);
+    edgePill.classList.toggle('route-pill', pill.variant === 'route');
+    edgePill.classList.toggle('warning-pill', pill.variant === 'warning');
+    edgePill.classList.toggle('error-pill', pill.variant === 'error');
     edgePill.classList.remove('hidden');
   },
-      onZoomChange: (zoom, tier: ZoomTier) => {
-    zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
+    onZoomChange: (zoom, tier: ZoomTier) => {
+    const pct = zoom * 100;
+    zoomLabel.textContent = pct < 10 ? `${Math.round(pct * 10) / 10}%` : `${Math.round(pct)}%`;
     lodBadge.textContent = tier.charAt(0) + tier.slice(1).toLowerCase();
     const crumb = tier === 'MICRO' ? canvas.getBreadcrumbForViewport() : null;
     if (crumb) {
@@ -1438,7 +1445,7 @@ function renderExplodeModal(res: ExplodeResult): void {
 
   if (res.symbols.length === 0) {
     const empty = document.createElement('div');
-    empty.style.color = '#71717a';
+    empty.style.color = 'var(--text-muted)';
     empty.style.fontSize = '12.5px';
     empty.textContent = 'No exports extracted for this file.';
     body.appendChild(empty);
@@ -2078,6 +2085,31 @@ function closePalette(): void {
   paletteBackdrop.classList.add('hidden');
 }
 
+function openHelp(): void {
+  closeAllPopovers();
+  closeNodeMenu(true);
+  helpBackdrop.classList.remove('hidden');
+}
+
+function closeHelp(): void {
+  helpBackdrop.classList.add('hidden');
+}
+
+btnHelp.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (helpBackdrop.classList.contains('hidden')) {
+    openHelp();
+  } else {
+    closeHelp();
+  }
+});
+helpClose.addEventListener('click', closeHelp);
+helpBackdrop.addEventListener('click', (e) => {
+  if (e.target === helpBackdrop) {
+    closeHelp();
+  }
+});
+
 btnPalette.addEventListener('click', openPalette);
 paletteBackdrop.addEventListener('click', (e) => {
   if (e.target === paletteBackdrop) {
@@ -2144,6 +2176,8 @@ window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (!paletteBackdrop.classList.contains('hidden')) {
       closePalette();
+    } else if (!helpBackdrop.classList.contains('hidden')) {
+      closeHelp();
     } else if (!settingsBackdrop.classList.contains('hidden')) {
       settingsBackdrop.classList.add('hidden');
     } else if (!promptBackdrop.classList.contains('hidden')) {
@@ -2172,12 +2206,16 @@ window.addEventListener('keydown', (e) => {
       updateSearchUI();
     } else if (selectedInspectPath) {
       canvas.setSelectedPath(null);
+      canvas.restoreCamera();
+    } else if (canvas.hasSavedCamera()) {
+      canvas.restoreCamera();
     }
     return;
   }
 
   const anyModalOpen =
     !paletteBackdrop.classList.contains('hidden') ||
+    !helpBackdrop.classList.contains('hidden') ||
     !settingsBackdrop.classList.contains('hidden') ||
     !promptBackdrop.classList.contains('hidden') ||
     !diffModal.classList.contains('hidden') ||
@@ -2341,6 +2379,7 @@ function openSettingsModal(): void {
   closeAllPopovers();
   settingFollowAi.checked = followAi;
   settingFollowEditor.checked = followEditor;
+  closeHelp();
   settingsBackdrop.classList.remove('hidden');
 }
 
@@ -2374,6 +2413,57 @@ settingTheme.addEventListener('change', () => {
 settingLenses.addEventListener('change', () => {
   canvas.setShowLenses(settingLenses.checked);
   saveUiState({ showLenses: settingLenses.checked });
+});
+
+const PRESET_LINE_LIMITS = new Set([30, 60, 100, 150, 250]);
+
+function syncLineLimitUi(limit: number | null, preferCustom = false): void {
+  if (limit === null) {
+    settingLineLimit.value = 'all';
+    settingLineLimitCustomRow.classList.add('hidden');
+    settingLineLimitHint.classList.add('hidden');
+    return;
+  }
+  const clamped = Math.max(10, Math.min(5000, Math.round(limit)));
+  if (!preferCustom && PRESET_LINE_LIMITS.has(clamped)) {
+    settingLineLimit.value = String(clamped);
+    settingLineLimitCustomRow.classList.add('hidden');
+  } else {
+    settingLineLimit.value = 'custom';
+    settingLineLimitCustom.value = String(clamped);
+    settingLineLimitCustomRow.classList.remove('hidden');
+  }
+  settingLineLimitHint.classList.remove('hidden');
+}
+
+settingLineLimit.addEventListener('change', () => {
+  const raw = settingLineLimit.value;
+  if (raw === 'all') {
+    syncLineLimitUi(null);
+    canvas.setMaxCardLines(null);
+    saveUiState({ maxCardLines: null });
+    return;
+  }
+  if (raw === 'custom') {
+    const val = Math.max(10, Math.min(5000, Math.round(Number(settingLineLimitCustom.value) || 60)));
+    syncLineLimitUi(val, true);
+    canvas.setMaxCardLines(val);
+    saveUiState({ maxCardLines: val });
+    settingLineLimitCustom.focus();
+    settingLineLimitCustom.select();
+    return;
+  }
+  const val = Math.max(10, Math.min(5000, Math.round(Number(raw) || 60)));
+  syncLineLimitUi(val);
+  canvas.setMaxCardLines(val);
+  saveUiState({ maxCardLines: val });
+});
+
+settingLineLimitCustom.addEventListener('change', () => {
+  const val = Math.max(10, Math.min(5000, Math.round(Number(settingLineLimitCustom.value) || 60)));
+  settingLineLimitCustom.value = String(val);
+  canvas.setMaxCardLines(val);
+  saveUiState({ maxCardLines: val });
 });
 
 settingCardScroll.addEventListener('change', () => {
@@ -2418,6 +2508,7 @@ document.querySelectorAll<HTMLButtonElement>('[data-guide-target]').forEach((btn
   btn.addEventListener('click', () => {
     const id = btn.dataset.guideTarget;
     closeAllPopovers();
+    closeHelp();
     if (!id) {
       return;
     }
@@ -2578,6 +2669,12 @@ if (typeof persistedState.showLenses === 'boolean') {
 if (typeof persistedState.scrollCardWithoutShift === 'boolean') {
   settingCardScroll.checked = persistedState.scrollCardWithoutShift;
   canvas.setScrollCardWithoutShift(persistedState.scrollCardWithoutShift);
+}
+if (typeof persistedState.maxCardLines === 'number' && persistedState.maxCardLines > 0) {
+  syncLineLimitUi(persistedState.maxCardLines);
+  canvas.setMaxCardLines(persistedState.maxCardLines);
+} else {
+  syncLineLimitUi(null);
 }
 if (typeof persistedState.edgeMode === 'string') {
   const em = persistedState.edgeMode as EdgeMode;
