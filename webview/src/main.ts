@@ -57,6 +57,7 @@ const inspHistory = document.getElementById('insp-history')!;
 const inspBody = document.getElementById('insp-body')!;
 
 const engineDot = document.getElementById('engine-dot')!;
+const rootSelect = document.getElementById('root-select') as HTMLSelectElement;
 const healthPills = document.getElementById('health-pills')!;
 const livePillWrap = document.getElementById('live-pill-wrap')!;
 const livePill = document.getElementById('live-pill')!;
@@ -76,6 +77,14 @@ const toggleHeatmap = document.getElementById('toggle-heatmap') as HTMLInputElem
 const heatmapLegend = document.getElementById('heatmap-legend')!;
 const toggleHidden = document.getElementById('toggle-hidden') as HTMLInputElement;
 const toggleCardScroll = document.getElementById('toggle-card-scroll') as HTMLInputElement;
+const toggleLenses = document.getElementById('toggle-lenses') as HTMLInputElement;
+const settingsBackdrop = document.getElementById('settings-backdrop')!;
+const settingsClose = document.getElementById('settings-close')!;
+const btnOpenSettings = document.getElementById('btn-open-settings')!;
+const settingMaxZoom = document.getElementById('setting-max-zoom') as HTMLInputElement;
+const maxZoomVal = document.getElementById('max-zoom-val')!;
+const settingLenses = document.getElementById('setting-lenses') as HTMLInputElement;
+const settingCardScroll = document.getElementById('setting-card-scroll') as HTMLInputElement;
 const hiddenToggleLabel = document.getElementById('hidden-toggle-label')!;
 const quickFilterChips = document.getElementById('quick-filter-chips')!;
 const languageFilterChips = document.getElementById('language-filter-chips')!;
@@ -1356,6 +1365,19 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       renderDiffModal(msg.payload);
       break;
     }
+    case 'workspace:roots': {
+      const { roots, activeRoot } = msg.payload;
+      rootSelect.innerHTML = '';
+      for (const r of roots) {
+        const opt = document.createElement('option');
+        opt.value = r.path;
+        opt.textContent = r.name;
+        opt.selected = r.path === activeRoot;
+        rootSelect.appendChild(opt);
+      }
+      rootSelect.classList.toggle('hidden', roots.length <= 1);
+      break;
+    }
     case 'config:sync': {
       toggleHidden.checked = msg.payload.includeHidden;
       break;
@@ -1451,6 +1473,8 @@ function buildPaletteItems(query: string): PaletteItem[] {
     { label: 'Toggle churn heatmap', meta: 'Overlay', run: () => toggleCheckbox(toggleHeatmap) },
     { label: 'Toggle fold all cards', meta: 'Overlay', run: () => toggleCheckbox(toggleFold) },
     { label: 'Toggle scroll card on wheel', meta: 'Overlay', run: () => toggleCheckbox(toggleCardScroll) },
+    { label: 'Toggle symbol outlines (lenses)', meta: 'Overlay', run: () => toggleCheckbox(toggleLenses) },
+    { label: 'Open settings', meta: 'Prefs', run: () => openSettingsModal() },
     { label: 'Toggle configs & tests', meta: 'Filter', run: () => toggleCheckbox(toggleHidden) },
     { label: 'Filter: Modified files', meta: 'Filter', run: () => setFilterState('changed') },
     { label: 'Filter: Errors', meta: 'Filter', run: () => setFilterState('errors') },
@@ -1615,6 +1639,8 @@ window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (!paletteBackdrop.classList.contains('hidden')) {
       closePalette();
+    } else if (!settingsBackdrop.classList.contains('hidden')) {
+      settingsBackdrop.classList.add('hidden');
     } else if (!promptBackdrop.classList.contains('hidden')) {
       closeInlinePrompt(null);
     } else if (menuOpen) {
@@ -1746,6 +1772,65 @@ toggleEdges.addEventListener('change', () => {
 
 toggleCardScroll.addEventListener('change', () => {
   canvas.setScrollCardWithoutShift(toggleCardScroll.checked);
+  settingCardScroll.checked = toggleCardScroll.checked;
+});
+
+toggleLenses.addEventListener('change', () => {
+  canvas.setShowLenses(toggleLenses.checked);
+  settingLenses.checked = toggleLenses.checked;
+});
+
+function openSettingsModal(): void {
+  closeAllPopovers();
+  settingLenses.checked = toggleLenses.checked;
+  settingCardScroll.checked = toggleCardScroll.checked;
+  settingsBackdrop.classList.remove('hidden');
+}
+
+btnOpenSettings.addEventListener('click', openSettingsModal);
+settingsClose.addEventListener('click', () => settingsBackdrop.classList.add('hidden'));
+settingsBackdrop.addEventListener('click', (e) => {
+  if (e.target === settingsBackdrop) {
+    settingsBackdrop.classList.add('hidden');
+  }
+});
+
+settingMaxZoom.addEventListener('input', () => {
+  const val = Number(settingMaxZoom.value);
+  maxZoomVal.textContent = `${val.toFixed(1)}x`;
+  canvas.setMaxZoom(val);
+});
+
+settingLenses.addEventListener('change', () => {
+  toggleLenses.checked = settingLenses.checked;
+  canvas.setShowLenses(settingLenses.checked);
+});
+
+settingCardScroll.addEventListener('change', () => {
+  toggleCardScroll.checked = settingCardScroll.checked;
+  canvas.setScrollCardWithoutShift(settingCardScroll.checked);
+});
+
+rootSelect.addEventListener('change', () => {
+  vscode.postMessage({ type: 'workspace:selectRoot', rootPath: rootSelect.value });
+});
+
+// Interactive Guide: clicking a guide item opens/highlights the real control
+document.querySelectorAll<HTMLButtonElement>('[data-guide-target]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const id = btn.dataset.guideTarget;
+    closeAllPopovers();
+    if (!id) {
+      return;
+    }
+    const target = document.getElementById(id);
+    if (!target) {
+      return;
+    }
+    target.focus();
+    target.classList.add('guide-highlight');
+    window.setTimeout(() => target.classList.remove('guide-highlight'), 1800);
+  });
 });
 
 function triggerRescan(): void {

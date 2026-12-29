@@ -269,6 +269,7 @@ export type HostMessage =
   | { type: 'canvas:focusFile'; payload: { relativePath: string } }
   | { type: 'git:commitsResult'; payload: { relativePath: string | null; commits: GitCommitSummary[] } }
   | { type: 'git:diffResult'; payload: GitDiffResult }
+  | { type: 'workspace:roots'; payload: { roots: { name: string; path: string }[]; activeRoot: string } }
   | { type: 'config:sync'; payload: { includeHidden: boolean } }
   | { type: 'file:saved'; payload: { relativePath: string } }
   | { type: 'graph:stale'; payload: { reason: 'create' | 'delete'; relativePath: string } }
