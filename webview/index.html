@@ -75,7 +75,7 @@
           <input
             id="search-input"
             type="search"
-            placeholder="Search"
+            placeholder="Search (/)"
             autocomplete="off"
             aria-label="Search files or exports"
           />
@@ -97,11 +97,13 @@
           </button>
           <div id="view-popover" class="popover-panel hidden" role="dialog" aria-label="View and Filters">
             <div class="popover-section">
-              <div class="popover-title">Overlays</div>
-              <label class="switch-row">
-                <span>Dependency Edges</span>
-                <input id="toggle-edges" type="checkbox" checked />
-              </label>
+              <div class="popover-title">Dependency Edges</div>
+              <div class="seg-control" id="edge-mode-switch" role="group" aria-label="Edge display mode">
+                <button type="button" data-edge-mode="always" class="active">Always</button>
+                <button type="button" data-edge-mode="focus">Focus</button>
+                <button type="button" data-edge-mode="off">Off</button>
+              </div>
+              <input id="toggle-edges" type="checkbox" checked class="hidden" aria-hidden="true" />
               <label class="switch-row">
                 <span>Fold All Cards</span>
                 <input id="toggle-fold" type="checkbox" />
@@ -119,14 +121,6 @@
               <label class="switch-row">
                 <span id="hidden-toggle-label">Configs &amp; Tests</span>
                 <input id="toggle-hidden" type="checkbox" />
-              </label>
-              <label class="switch-row" title="When on, plain mouse wheel scrolls inside the hovered card instead of requiring Shift">
-                <span>Scroll card on wheel</span>
-                <input id="toggle-card-scroll" type="checkbox" />
-              </label>
-              <label class="switch-row" title="Show nested scope brackets along the left edge of code cards">
-                <span>Symbol outlines (lenses)</span>
-                <input id="toggle-lenses" type="checkbox" />
               </label>
             </div>
 
@@ -156,8 +150,8 @@
         </div>
 
         <div class="popover-anchor">
-          <button id="btn-live-popover" type="button" class="btn-runtime" aria-expanded="false" aria-haspopup="true" title="Live HTTP / OTLP request tracing">
-            Live: Off
+          <button id="btn-live-popover" type="button" class="btn-runtime" aria-expanded="false" aria-haspopup="true" title="Runtime HTTP / OTLP listener and MCP AI server">
+            Servers
           </button>
           <div id="live-popover" class="popover-panel popover-narrow hidden" role="dialog" aria-label="Live Runtime Tracing">
             <div class="popover-section">
@@ -184,7 +178,7 @@
           </div>
         </div>
 
-        <button id="btn-palette" type="button" class="hud-btn" title="Command palette (Cmd/Ctrl+K)">Commands</button>
+        <button id="btn-palette" type="button" class="hud-btn" title="Command palette (Cmd/Ctrl+K)">⌘K</button>
         <button id="btn-rescan" type="button" class="hud-btn" title="Rescan workspace">Rescan</button>
       </div>
     </header>
@@ -226,12 +220,36 @@
           <input id="setting-max-zoom" type="range" min="1.5" max="5" step="0.5" value="3.5" />
         </label>
         <label class="switch-row">
+          <span>Navigation</span>
+          <select id="setting-nav-mode" class="root-select">
+            <option value="auto">Auto</option>
+            <option value="trackpad">Trackpad</option>
+            <option value="mouse">Mouse</option>
+          </select>
+        </label>
+        <label class="switch-row">
+          <span>Theme</span>
+          <select id="setting-theme" class="root-select">
+            <option value="dark">Dark</option>
+            <option value="light">Light</option>
+            <option value="vscode">Match VS Code</option>
+          </select>
+        </label>
+        <label class="switch-row">
           <span>Symbol outlines (lenses)</span>
           <input id="setting-lenses" type="checkbox" />
         </label>
         <label class="switch-row">
           <span>Scroll card on wheel</span>
           <input id="setting-card-scroll" type="checkbox" />
+        </label>
+        <label class="switch-row">
+          <span>Follow AI edits</span>
+          <input id="setting-follow-ai" type="checkbox" />
+        </label>
+        <label class="switch-row">
+          <span>Follow active editor</span>
+          <input id="setting-follow-editor" type="checkbox" />
         </label>
       </div>
     </div>
@@ -246,6 +264,8 @@
       </div>
       <button id="btn-fit" type="button" class="dock-btn" title="Fit all files in view (0)">Fit</button>
       <span id="lod-badge" class="lod" title="Current level of detail tier">MESO</span>
+      <span id="spatial-breadcrumb" class="spatial-breadcrumb hidden" title="Current viewport location"></span>
+      <button id="btn-settings-dock" type="button" class="dock-btn help-btn" aria-label="Settings" title="Settings">⚙</button>
       <div class="popover-anchor">
         <button id="btn-help" type="button" class="dock-btn help-btn" aria-expanded="false" aria-label="Shortcuts and legend" title="Shortcuts &amp; legend">?</button>
         <div id="help-popover" class="popover-panel popover-up hidden" role="dialog" aria-label="Shortcuts and legend">
@@ -284,7 +304,9 @@
             <div class="popover-title">Signals</div>
             <div class="legend-list">
               <span><i class="leg-dot" style="background:#38bdf8"></i>Forward trace</span>
-              <span><i class="leg-dot" style="background:#e07a47"></i>Blast radius</span>
+              <span><i class="leg-dot" style="background:#a78bfa"></i>Incoming caller</span>
+              <span><i class="leg-dot" style="background:#e07a47"></i>Blast / reverse</span>
+              <span><i class="leg-dot" style="background:#f43f5e"></i>Cycle</span>
               <span><i class="leg-dot" style="background:#e5484d"></i>Error</span>
               <span><i class="leg-dot" style="background:#e5a93b"></i>HTTP route</span>
               <span><i class="leg-dot" style="background:#4cc38a"></i>Live edit</span>

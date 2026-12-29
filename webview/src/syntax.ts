@@ -36,6 +36,23 @@ const RS_KEYWORDS = new Set([
   'async', 'await', 'move', 'ref', 'unsafe', 'extern', 'true', 'false',
 ]);
 
+const GO_KEYWORDS = new Set([
+  'package', 'import', 'func', 'var', 'const', 'type', 'struct', 'interface', 'map', 'chan',
+  'return', 'if', 'else', 'for', 'range', 'switch', 'case', 'default', 'break', 'continue',
+  'go', 'defer', 'select', 'fallthrough', 'nil', 'true', 'false',
+]);
+
+const SQL_KEYWORDS = new Set([
+  'SELECT', 'FROM', 'WHERE', 'JOIN', 'LEFT', 'RIGHT', 'INNER', 'OUTER', 'ON', 'AS',
+  'INSERT', 'INTO', 'VALUES', 'UPDATE', 'SET', 'DELETE', 'CREATE', 'TABLE', 'INDEX',
+  'DROP', 'ALTER', 'ADD', 'PRIMARY', 'KEY', 'FOREIGN', 'REFERENCES', 'NOT', 'NULL',
+  'AND', 'OR', 'ORDER', 'BY', 'GROUP', 'HAVING', 'LIMIT', 'OFFSET', 'DISTINCT',
+  'select', 'from', 'where', 'join', 'left', 'right', 'inner', 'outer', 'on', 'as',
+  'insert', 'into', 'values', 'update', 'set', 'delete', 'create', 'table', 'index',
+  'drop', 'alter', 'add', 'primary', 'key', 'foreign', 'references', 'not', 'null',
+  'and', 'or', 'order', 'by', 'group', 'having', 'limit', 'offset', 'distinct',
+]);
+
 const TOKEN_RE =
   /(\/\/.*$|\/\*.*?\*\/|#.*$)|('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)|(\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
 
@@ -51,6 +68,9 @@ export function tokenizeLine(line: string, language: Language | boolean = 'typeS
     typeof language === 'boolean' ? (language ? 'python' : 'typeScript') : language;
   const isPython = lang === 'python';
   const isRust = lang === 'rust';
+  const isGo = lang === 'go';
+  const isSql = lang === 'sql';
+  const isConfig = lang === 'json' || lang === 'yaml' || lang === 'toml';
   const isCode =
     lang === 'typeScript' ||
     lang === 'tsx' ||
@@ -60,13 +80,31 @@ export function tokenizeLine(line: string, language: Language | boolean = 'typeS
     lang === 'rust' ||
     lang === 'go' ||
     lang === 'java' ||
-    lang === 'cSharp';
+    lang === 'cSharp' ||
+    isSql;
+
+  if (isConfig) {
+    const trimmed = line.trimStart();
+    if (trimmed.startsWith('#')) {
+      return [{ text: line, color: COLOR_COMMENT }];
+    }
+    const kv = line.match(/^(\s*)("?[A-Za-z0-9_.\-/]+"?)(\s*[:=]\s*)(.*)$/);
+    if (kv) {
+      return [
+        { text: kv[1], color: COLOR_DEFAULT },
+        { text: kv[2], color: COLOR_FN },
+        { text: kv[3], color: COLOR_DEFAULT },
+        { text: kv[4], color: COLOR_STRING },
+      ];
+    }
+    return [{ text: line, color: COLOR_DEFAULT }];
+  }
 
   if (!isCode) {
     return [{ text: line, color: COLOR_DEFAULT }];
   }
 
-  const keywords = isPython ? PY_KEYWORDS : isRust ? RS_KEYWORDS : JS_KEYWORDS;
+  const keywords = isPython ? PY_KEYWORDS : isRust ? RS_KEYWORDS : isGo ? GO_KEYWORDS : isSql ? SQL_KEYWORDS : JS_KEYWORDS;
   const trimmed = line.trimStart();
 
   if (

@@ -4,10 +4,13 @@ import {
   CARD_HEADER_HEIGHT,
   CARD_LINE_HEIGHT,
   CARD_PAD_Y,
+  CARD_SUMMARY_HEIGHT,
+  CARD_WRAP_CHARS,
   MAX_PREVIEW_LINES,
   computeGraphLayout,
   wrapCodeLine,
   type CanvasLayout,
+  type FoldState,
   type LayoutMode,
   type LayoutNode,
 } from './layout';
@@ -24,6 +27,8 @@ import type {
 } from './types';
 
 export type ZoomTier = 'MACRO' | 'MESO' | 'MICRO';
+export type EdgeMode = 'always' | 'focus' | 'off';
+export type NavMode = 'auto' | 'trackpad' | 'mouse';
 export type QuickFilter = 'none' | 'changed' | 'errors' | 'cycles' | 'backwards' | 'routes' | 'unused';
 
 export interface ScreenRect {
@@ -60,6 +65,9 @@ interface NodeView {
   macroTexture: Texture;
   rasterScale: number;
   showingMacro: boolean;
+  codeTop: number;
+  visualRowLines: number[];
+  sourceLineToVisualRow: Map<number, number>;
 }
 
 interface ActivePulse {
@@ -154,6 +162,10 @@ export class BlackboxCanvas {
   private zoom = 1;
   private currentTier: ZoomTier = 'MESO';
   private showEdges = true;
+  private edgeMode: EdgeMode = 'always';
+  private navMode: NavMode = 'auto';
+  private pulseLayerDirty = false;
+  private movedCards = false;
   private hoveredPath: string | null = null;
   private hoveredLine: number | null = null;
   private selectedPath: string | null = null;
@@ -231,7 +243,21 @@ export class BlackboxCanvas {
     this.mounted = true;
   }
 
-  public setGraph(nodes: GraphNode[], edges: GraphEdge[], routes: HttpEndpoint[] = []): void {
+  private currentFoldState(): FoldState {
+    return { globalFold: this.globalFold, foldedPaths: this.foldedPaths };
+  }
+
+  public hasSavedCamera(): boolean {
+    return this.savedCamera !== null;
+  }
+
+  public setGraph(
+    nodes: GraphNode[],
+    edges: GraphEdge[],
+    routes: HttpEndpoint[] = [],
+    options?: { preserveCamera?: boolean }
+  ): void {
+    const preserve = options?.preserveCamera === true && this.layout !== null;
     this.rawNodes = nodes;
     this.rawEdges = edges;
     this.routesByFile.clear();
@@ -243,17 +269,37 @@ export class BlackboxCanvas {
         this.routesByFile.set(r.filePath, [r]);
       }
     }
-    this.layout = computeGraphLayout(nodes, edges, this.layoutMode);
+    this.layout = computeGraphLayout(
+      nodes,
+      edges,
+      this.layoutMode,
+      this.collapsedFolders,
+      this.currentFoldState()
+    );
     this.hoveredPath = null;
-    this.focusedNeighborPath = null;
-    this.renderScene();
-    this.fitToView();
+    this.hoveredLine = null;
+    this.hoverLineLayer.clear();
+    if (preserve) {
+      if (this.selectedPath && !this.layout.nodeByPath.has(this.selectedPath)) {
+        this.selectedPath = null;
+        this.callbacks.onSelectFile?.(null);
+      }
+      if (this.focusedNeighborPath && !this.layout.nodeByPath.has(this.focusedNeighborPath)) {
+        this.focusedNeighborPath = null;
+      }
+      this.renderScene();
+    } else {
+      this.focusedNeighborPath = null;
+      this.renderScene();
+      this.fitToView();
+    }
   }
 
   public setLayoutMode(mode: LayoutMode): void {
     if (this.layoutMode === mode) {
       return;
     }
+    const prevMode = this.layoutMode;
     this.layoutMode = mode;
     if (this.rawNodes.length === 0) {
       return;
@@ -262,11 +308,12 @@ export class BlackboxCanvas {
       this.rawNodes,
       this.rawEdges,
       mode,
-      this.collapsedFolders
+      this.collapsedFolders,
+      this.currentFoldState()
     );
     this.hoverLineLayer.clear();
     this.hoveredLine = null;
-    if (this.collapsedFolders.size > 0) {
+    if (this.collapsedFolders.size > 0 || mode === 'treemap' || prevMode === 'treemap') {
       this.renderScene();
     } else {
       this.renderSections();
@@ -275,6 +322,8 @@ export class BlackboxCanvas {
         if (updated) {
           nv.node = updated;
           nv.container.position.set(updated.x, updated.y);
+          nv.sprite.width = updated.width;
+          nv.sprite.height = updated.height;
         }
       }
       this.applyHighlightState();
@@ -296,7 +345,8 @@ export class BlackboxCanvas {
       this.rawNodes,
       this.rawEdges,
       this.layoutMode,
-      this.collapsedFolders
+      this.collapsedFolders,
+      this.currentFoldState()
     );
     this.hoverLineLayer.clear();
     this.hoveredLine = null;
@@ -368,8 +418,114 @@ export class BlackboxCanvas {
   }
 
   public setShowEdges(show: boolean): void {
+    this.edgeMode = show ? 'always' : 'off';
     this.showEdges = show;
     this.redrawEdges();
+  }
+
+  public setNavMode(mode: NavMode): void {
+    this.navMode = mode;
+  }
+
+  public getBreadcrumbForViewport(): string | null {
+    if (!this.layout || this.layout.nodes.length === 0) {
+      return null;
+    }
+    const target = this.selectedPath
+      ? this.layout.nodeByPath.get(this.selectedPath)
+      : (() => {
+          const viewW = this.host.clientWidth || 800;
+          const viewH = this.host.clientHeight || 600;
+          const cx = (viewW / 2 - this.world.position.x) / this.zoom;
+          const cy = (viewH / 2 - this.world.position.y) / this.zoom;
+          let best: LayoutNode | undefined;
+          let bestDist = Infinity;
+          for (const n of this.layout!.nodes) {
+            const d = Math.hypot(n.x + n.width / 2 - cx, n.y + n.height / 2 - cy);
+            if (d < bestDist) {
+              bestDist = d;
+              best = n;
+            }
+          }
+          return best;
+        })();
+    if (!target) {
+      return null;
+    }
+    const modeLabel =
+      this.layoutMode === 'flow'
+        ? 'Flow'
+        : this.layoutMode === 'groups'
+          ? 'Groups'
+          : this.layoutMode === 'auto'
+            ? 'Auto'
+            : 'Map';
+    const dir = target.data.file.directory ? `${target.data.file.directory} › ` : '';
+    return `${modeLabel} › ${dir}${target.data.file.name}`;
+  }
+
+  public setEdgeMode(mode: EdgeMode): void {
+    this.edgeMode = mode;
+    this.showEdges = mode !== 'off';
+    this.redrawEdges();
+  }
+
+  public hasMovedCards(): boolean {
+    return this.movedCards;
+  }
+
+  public exportCanvasAsPng(): string | null {
+    if (!this.mounted) {
+      return null;
+    }
+    try {
+      this.app.renderer.render(this.app.stage);
+      return this.app.canvas.toDataURL('image/png');
+    } catch {
+      return null;
+    }
+  }
+
+  public isolateConnectedIsland(startPath: string): string[] {
+    if (!this.layout) {
+      return [];
+    }
+    const adj = new Map<string, Set<string>>();
+    const add = (a: string, b: string) => {
+      let s = adj.get(a);
+      if (!s) {
+        s = new Set();
+        adj.set(a, s);
+      }
+      s.add(b);
+    };
+    for (const e of this.layout.edges) {
+      add(e.source, e.target);
+      add(e.target, e.source);
+    }
+    const seen = new Set<string>([startPath]);
+    const queue = [startPath];
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      for (const nxt of adj.get(curr) ?? []) {
+        if (!seen.has(nxt)) {
+          seen.add(nxt);
+          queue.push(nxt);
+        }
+      }
+    }
+    const list = Array.from(seen);
+    this.setTracedPaths(list, 'forward');
+    this.fitPaths(list);
+    return list;
+  }
+
+  public resetCardPositions(): void {
+    if (!this.movedCards || this.rawNodes.length === 0) {
+      return;
+    }
+    this.movedCards = false;
+    this.reflowPreservingTextures();
   }
 
   public setSearchQuery(query: string): void {
@@ -689,12 +845,38 @@ export class BlackboxCanvas {
     this.emitMinimap();
   }
 
+  private reflowPreservingTextures(): void {
+    if (this.rawNodes.length === 0) {
+      return;
+    }
+    this.layout = computeGraphLayout(
+      this.rawNodes,
+      this.rawEdges,
+      this.layoutMode,
+      this.collapsedFolders,
+      this.currentFoldState()
+    );
+    this.renderSections();
+    for (const nv of this.nodeViews) {
+      const updated = this.layout.nodeByPath.get(nv.node.data.file.relativePath);
+      if (updated) {
+        nv.node = updated;
+        nv.container.position.set(updated.x, updated.y);
+        nv.sprite.width = updated.width;
+        nv.sprite.height = updated.height;
+      }
+    }
+    this.applyHighlightState();
+    this.cullViewport();
+  }
+
   public toggleFoldNode(relativePath: string): boolean {
     if (this.foldedPaths.has(relativePath)) {
       this.foldedPaths.delete(relativePath);
     } else {
       this.foldedPaths.add(relativePath);
     }
+    this.reflowPreservingTextures();
     this.rebakeSingleNode(relativePath);
     return this.foldedPaths.has(relativePath);
   }
@@ -704,8 +886,11 @@ export class BlackboxCanvas {
     if (!folded) {
       this.foldedPaths.clear();
     }
+    this.reflowPreservingTextures();
     for (const nv of this.nodeViews) {
-      this.rebakeSingleNode(nv.node.data.file.relativePath);
+      if (!nv.node.isFolder) {
+        this.rebakeSingleNode(nv.node.data.file.relativePath);
+      }
     }
   }
 
@@ -728,6 +913,7 @@ export class BlackboxCanvas {
       }
     }
     const livePaths = new Set<string>(this.activePulses.keys());
+    const searchMatchPaths = this.searchQuery ? new Set<string>(this.getSearchMatches()) : undefined;
     this.callbacks.onMinimapUpdate({
       layout: this.layout,
       zoom: this.zoom,
@@ -738,6 +924,8 @@ export class BlackboxCanvas {
       errorPaths,
       livePaths,
       tracedPaths: this.tracedPaths,
+      searchMatchPaths,
+      selectedPath: this.selectedPath,
     });
   }
 
@@ -892,20 +1080,33 @@ export class BlackboxCanvas {
 
   private rebakeSingleNode(relativePath: string): void {
     const nv = this.nodeViews.find((v) => v.node.data.file.relativePath === relativePath);
-    if (!nv) {
+    if (!nv || nv.node.isFolder) {
       return;
     }
     const target = this.desiredRasterScale(nv.node.width, nv.node.height);
-    const nextTex = this.renderCardTexture(nv.node, target);
-    const nextMacro = this.renderMacroTileTexture(nv.node);
-    const useMacro = this.currentTier === 'MACRO';
-    nv.sprite.texture = useMacro ? nextMacro : nextTex;
+    const isTreemap = this.layoutMode === 'treemap';
+    const baked = isTreemap
+      ? {
+          texture: this.renderTreemapTileTexture(nv.node, target),
+          codeTop: nv.node.height,
+          visualRowLines: [] as number[],
+          sourceLineToVisualRow: new Map<number, number>(),
+        }
+      : this.renderCardTexture(nv.node, target);
+    const nextMacro = isTreemap ? baked.texture : this.renderMacroTileTexture(nv.node);
+    const useMacro = !isTreemap && this.currentTier === 'MACRO';
+    nv.sprite.texture = useMacro ? nextMacro : baked.texture;
+    nv.sprite.width = nv.node.width;
+    nv.sprite.height = nv.node.height;
     nv.texture.destroy(true);
     nv.macroTexture.destroy(true);
-    nv.texture = nextTex;
+    nv.texture = baked.texture;
     nv.macroTexture = nextMacro;
     nv.rasterScale = target;
     nv.showingMacro = useMacro;
+    nv.codeTop = baked.codeTop;
+    nv.visualRowLines = baked.visualRowLines;
+    nv.sourceLineToVisualRow = baked.sourceLineToVisualRow;
   }
 
   public getNodeScreenRect(relativePath: string): ScreenRect | null {
@@ -980,6 +1181,15 @@ export class BlackboxCanvas {
     if (this.cameraAnimId !== null) {
       cancelAnimationFrame(this.cameraAnimId);
       this.cameraAnimId = null;
+    }
+
+    const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (reducedMotion || durationMs <= 0) {
+      this.zoom = targetZoom;
+      this.world.scale.set(this.zoom);
+      this.world.position.set(targetX, targetY);
+      this.updateLodTier();
+      return;
     }
 
     const startX = this.world.position.x;
@@ -1125,12 +1335,15 @@ export class BlackboxCanvas {
         continue;
       }
       const target = this.desiredRasterScale(nv.node.width, nv.node.height);
-      if (target > nv.rasterScale + 0.25) {
-        const nextTex = this.renderCardTexture(nv.node, target);
-        nv.sprite.texture = nextTex;
+      if (target > nv.rasterScale + 0.25 && !nv.node.isFolder && this.layoutMode !== 'treemap') {
+        const baked = this.renderCardTexture(nv.node, target);
+        nv.sprite.texture = baked.texture;
         nv.texture.destroy(true);
-        nv.texture = nextTex;
+        nv.texture = baked.texture;
         nv.rasterScale = target;
+        nv.codeTop = baked.codeTop;
+        nv.visualRowLines = baked.visualRowLines;
+        nv.sourceLineToVisualRow = baked.sourceLineToVisualRow;
       }
     }
   }
@@ -1234,13 +1447,26 @@ export class BlackboxCanvas {
   private createCodeCardView(node: LayoutNode): NodeView {
     const { data, width, height } = node;
     const isFolder = node.isFolder === true;
+    const isTreemap = !isFolder && this.layoutMode === 'treemap';
     const rasterScale = isFolder ? 2 : this.desiredRasterScale(width, height);
-    const texture = isFolder
-      ? this.renderCollapsedFolderTexture(node, rasterScale)
-      : this.renderCardTexture(node, rasterScale);
-    const macroTexture = isFolder ? texture : this.renderMacroTileTexture(node);
-    const showingMacro = !isFolder && this.currentTier === 'MACRO';
-    const sprite = new Sprite(showingMacro ? macroTexture : texture);
+    const baked = isFolder
+      ? {
+          texture: this.renderCollapsedFolderTexture(node, rasterScale),
+          codeTop: CARD_HEADER_HEIGHT,
+          visualRowLines: [] as number[],
+          sourceLineToVisualRow: new Map<number, number>(),
+        }
+      : isTreemap
+        ? {
+            texture: this.renderTreemapTileTexture(node, rasterScale),
+            codeTop: height,
+            visualRowLines: [] as number[],
+            sourceLineToVisualRow: new Map<number, number>(),
+          }
+        : this.renderCardTexture(node, rasterScale);
+    const macroTexture = isFolder || isTreemap ? baked.texture : this.renderMacroTileTexture(node);
+    const showingMacro = !isFolder && !isTreemap && this.currentTier === 'MACRO';
+    const sprite = new Sprite(showingMacro ? macroTexture : baked.texture);
     sprite.width = width;
     sprite.height = height;
 
@@ -1256,12 +1482,21 @@ export class BlackboxCanvas {
       container,
       sprite,
       border,
-      texture,
+      texture: baked.texture,
       macroTexture,
       rasterScale,
       showingMacro,
+      codeTop: baked.codeTop,
+      visualRowLines: baked.visualRowLines,
+      sourceLineToVisualRow: baked.sourceLineToVisualRow,
     };
     this.drawBorder(view, false, false, false);
+
+    // Also show grab cursor when hovering over card headers (draggable area)
+    container.on('pointermove', (e) => {
+      const local = e.getLocalPosition(container);
+      container.cursor = !node.isFolder && local.y <= CARD_HEADER_HEIGHT ? 'grab' : 'pointer';
+    });
 
     container.on('pointerover', () => {
       this.hoveredPath = data.file.relativePath;
@@ -1278,18 +1513,19 @@ export class BlackboxCanvas {
       }
       const local = e.getLocalPosition(container);
       let nextLine: number | null = null;
-      if (local.y > CARD_HEADER_HEIGHT + CARD_PAD_Y && local.y < height - CARD_FOOTER_HEIGHT) {
-        const idx = Math.floor((local.y - CARD_HEADER_HEIGHT - CARD_PAD_Y) / CARD_LINE_HEIGHT);
-        const offset = this.isNodeFolded(data.file.relativePath)
-          ? 0
-          : (this.scrollOffsets.get(data.file.relativePath) ?? 0);
-        if (idx >= 0 && idx < Math.min(data.previewLines.length - offset, MAX_PREVIEW_LINES)) {
-          nextLine = offset + idx + 1;
+      if (
+        !node.isFolder &&
+        local.y > view.codeTop + CARD_PAD_Y &&
+        local.y < view.node.height - CARD_FOOTER_HEIGHT
+      ) {
+        const idx = Math.floor((local.y - view.codeTop - CARD_PAD_Y) / CARD_LINE_HEIGHT);
+        if (idx >= 0 && idx < view.visualRowLines.length) {
+          nextLine = view.visualRowLines[idx];
         }
       }
       if (nextLine !== this.hoveredLine) {
         this.hoveredLine = nextLine;
-        this.drawHoverLine(view.node, nextLine);
+        this.drawHoverLine(view, nextLine);
         this.redrawEdges();
       }
     });
@@ -1334,20 +1570,22 @@ export class BlackboxCanvas {
         return;
       }
       const local = e.getLocalPosition(container);
+
+      // Single-click the '+' badge on collapsed folder cards to expand immediately
+      if (node.isFolder && node.folderPath && local.x >= view.node.width - 42 && local.y <= 44) {
+        this.toggleFolderCollapse(node.folderPath);
+        return;
+      }
+
       let line: number | undefined;
-      if (local.y > CARD_HEADER_HEIGHT + CARD_PAD_Y && local.y < height - CARD_FOOTER_HEIGHT) {
-        const idx = Math.floor((local.y - CARD_HEADER_HEIGHT - CARD_PAD_Y) / CARD_LINE_HEIGHT);
-        if (this.isNodeFolded(data.file.relativePath)) {
-          const symOffset = data.imports.length > 0 ? 1 : 0;
-          const symIdx = idx - symOffset;
-          if (symIdx >= 0 && symIdx < data.symbols.length) {
-            line = data.symbols[symIdx].startLine;
-          }
-        } else {
-          const offset = this.scrollOffsets.get(data.file.relativePath) ?? 0;
-          if (idx >= 0 && idx < MAX_PREVIEW_LINES) {
-            line = offset + idx + 1;
-          }
+      if (
+        !node.isFolder &&
+        local.y > view.codeTop + CARD_PAD_Y &&
+        local.y < view.node.height - CARD_FOOTER_HEIGHT
+      ) {
+        const idx = Math.floor((local.y - view.codeTop - CARD_PAD_Y) / CARD_LINE_HEIGHT);
+        if (idx >= 0 && idx < view.visualRowLines.length) {
+          line = view.visualRowLines[idx];
         }
       }
       const now = performance.now();
@@ -1460,12 +1698,178 @@ export class BlackboxCanvas {
    * Clean architectural summary tile shown at MACRO zoom (< 0.42) so large repos
    * stay readable instead of shrinking wrapped code into 2px noise.
    */
-  private renderMacroTileTexture(node: LayoutNode): Texture {
+  /**
+   * Dedicated area-weighted Treemap tile renderer for Map view:
+   * clean role/churn tint, bold filename, line count, summary (when space allows),
+   * and health badges — zero cramped code previews.
+   */
+  private renderTreemapTileTexture(node: LayoutNode, dpr: number): Texture {
     const { data, width, height } = node;
     const offscreen = document.createElement('canvas');
-    offscreen.width = width;
-    offscreen.height = height;
+    offscreen.width = Math.round(width * dpr);
+    offscreen.height = Math.round(height * dpr);
     const ctx = offscreen.getContext('2d')!;
+    ctx.scale(dpr, dpr);
+
+    ctx.save();
+    roundRectPath(ctx, 0, 0, width, height, CARD_RADIUS);
+    ctx.clip();
+
+    const diag = this.diagnosticsByFile.get(data.file.relativePath);
+    const hasErr = (diag?.errorCount ?? 0) > 0;
+    const routes = this.routesByFile.get(data.file.relativePath) ?? [];
+    const noteText = this.notesByFile.get(data.file.relativePath);
+    const accentHex = `#${(ROLE_ACCENTS[data.file.category] ?? 0x52525b).toString(16).padStart(6, '0')}`;
+    const tintHex = hasErr
+      ? '#e5484d'
+      : data.inCycle
+        ? '#f43f5e'
+        : this.heatmapMode && data.churnCount > 0
+          ? data.churnCount >= 6
+            ? '#ef4444'
+            : data.churnCount >= 3
+              ? '#f59e0b'
+              : '#38bdf8'
+          : accentHex;
+
+    // Subtle dark-mode surface with soft role/status wash
+    ctx.fillStyle = '#141416';
+    ctx.fillRect(0, 0, width, height);
+    ctx.fillStyle = tintHex;
+    ctx.globalAlpha = this.heatmapMode && data.churnCount > 0 ? 0.16 : 0.08;
+    ctx.fillRect(0, 0, width, height);
+    ctx.globalAlpha = 1;
+
+    // Crisp 3px top accent strip
+    ctx.fillStyle = tintHex;
+    ctx.globalAlpha = 0.85;
+    ctx.fillRect(0, 0, width, 3);
+    ctx.globalAlpha = 1;
+
+    const padX = 16;
+    const padY = 14;
+    const innerW = Math.max(40, width - padX * 2);
+    const isTiny = height < 96 || width < 170;
+
+    // Top row: language icon + role pill (right-aligned when space permits)
+    const iconSize = isTiny ? 16 : width > 320 && height > 150 ? 28 : 22;
+    drawLanguageIcon(ctx, data.file.language, padX, padY, iconSize);
+
+    const roleText = ROLE_LABELS[data.file.category];
+    ctx.font = `600 9.5px ${CODE_FONT}`;
+    const roleW = ctx.measureText(roleText).width + 12;
+    if (width >= 150) {
+      const rx = width - padX - roleW;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.05)';
+      roundRectPath(ctx, rx, padY + 1, roleW, 18, 4);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.fillStyle = '#a1a1aa';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(roleText, rx + roleW / 2, padY + 10);
+    }
+
+    // Center-top: bold filename + parent directory
+    const titleY = padY + iconSize + (height > 150 ? 18 : 10);
+    const titleSize = width > 380 && height > 200 ? 18 : width > 240 && height > 130 ? 15 : 13;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = '#f4f4f5';
+    ctx.font = `600 ${titleSize}px ui-sans-serif, system-ui, -apple-system, sans-serif`;
+    ctx.fillText(truncateCanvasText(ctx, data.file.name, innerW), padX, titleY);
+
+    let cursorY = titleY + titleSize + 5;
+    if (height >= 115) {
+      ctx.fillStyle = '#85858b';
+      ctx.font = `400 10.5px ${CODE_FONT}`;
+      ctx.fillText(truncateCanvasTextStart(ctx, data.file.directory ? `${data.file.directory}/` : '/', innerW), padX, cursorY);
+      cursorY += 18;
+    }
+
+    // Optional wrapped summary on roomy tiles
+    if (data.summary && height >= 165 && width >= 220) {
+      ctx.fillStyle = '#a1a1a6';
+      ctx.font = '400 11.5px ui-sans-serif, system-ui, -apple-system, sans-serif';
+      const maxChars = Math.max(24, Math.floor(innerW / 6.3));
+      const sumLines = wrapCodeLine(data.summary, maxChars).slice(0, height >= 260 ? 3 : 2);
+      for (const sl of sumLines) {
+        if (cursorY + 16 > height - 42) {
+          break;
+        }
+        ctx.fillText(truncateCanvasText(ctx, sl.trim(), innerW), padX, cursorY + 4);
+        cursorY += 16;
+      }
+    }
+
+    // Bottom row: line count + graph degree + health badges
+    if (height >= 88) {
+      const footY = height - 24;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.font = `500 11px ${CODE_FONT}`;
+      ctx.fillStyle = '#ededed';
+      const linesLabel = `${data.file.lineCount}L`;
+      ctx.fillText(linesLabel, padX, footY);
+      const lw = ctx.measureText(linesLabel).width;
+
+      ctx.fillStyle = '#71717a';
+      ctx.font = `400 10px ${CODE_FONT}`;
+      ctx.fillText(`  ←${data.incomingCount} ${data.outgoingCount}→`, padX + lw, footY);
+
+      // Right-aligned compact status pills
+      const pills: { label: string; color: string; bg: string }[] = [];
+      if (hasErr) {
+        pills.push({ label: `${diag!.errorCount} err`, color: '#f87171', bg: 'rgba(229,72,77,0.18)' });
+      }
+      if (data.inCycle) {
+        pills.push({ label: 'Cycle', color: '#fb7185', bg: 'rgba(244,63,94,0.18)' });
+      }
+      if (data.isUnreferenced) {
+        pills.push({ label: 'Unused', color: '#a1a1aa', bg: 'rgba(255,255,255,0.08)' });
+      }
+      if (routes.length > 0) {
+        pills.push({ label: `${routes.length} route${routes.length > 1 ? 's' : ''}`, color: '#fbbf24', bg: 'rgba(217,119,6,0.18)' });
+      }
+      if (noteText) {
+        pills.push({ label: 'Note', color: '#38bdf8', bg: 'rgba(56,189,248,0.16)' });
+      }
+      if (data.gitStatus) {
+        pills.push({ label: data.gitStatus, color: '#4cc38a', bg: 'rgba(76,195,138,0.16)' });
+      }
+
+      let px = width - padX;
+      ctx.font = `600 9.5px ${CODE_FONT}`;
+      for (const p of pills) {
+        const pw = ctx.measureText(p.label).width + 10;
+        if (px - pw < padX + lw + 60) {
+          break;
+        }
+        px -= pw;
+        ctx.fillStyle = p.bg;
+        roundRectPath(ctx, px, footY - 9, pw, 18, 4);
+        ctx.fill();
+        ctx.fillStyle = p.color;
+        ctx.textAlign = 'center';
+        ctx.fillText(p.label, px + pw / 2, footY);
+        px -= 5;
+      }
+    }
+
+    ctx.restore();
+    return Texture.from(offscreen);
+  }
+
+  private renderMacroTileTexture(node: LayoutNode): Texture {
+    const { data, width, height } = node;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const offscreen = document.createElement('canvas');
+    offscreen.width = Math.round(width * dpr);
+    offscreen.height = Math.round(height * dpr);
+    const ctx = offscreen.getContext('2d')!;
+    ctx.scale(dpr, dpr);
 
     ctx.save();
     roundRectPath(ctx, 0, 0, width, height, CARD_RADIUS);
@@ -1518,8 +1922,19 @@ export class BlackboxCanvas {
     return Texture.from(offscreen);
   }
 
-  private renderCardTexture(node: LayoutNode, dpr: number): Texture {
+  private renderCardTexture(
+    node: LayoutNode,
+    dpr: number
+  ): {
+    texture: Texture;
+    codeTop: number;
+    visualRowLines: number[];
+    sourceLineToVisualRow: Map<number, number>;
+  } {
     const { data, width, height } = node;
+    const isCompact = width < 320 || height < 140;
+    const visualRowLines: number[] = [];
+    const sourceLineToVisualRow = new Map<number, number>();
 
     const offscreen = document.createElement('canvas');
     offscreen.width = Math.round(width * dpr);
@@ -1555,30 +1970,41 @@ export class BlackboxCanvas {
     ctx.lineTo(width, CARD_HEADER_HEIGHT + 0.5);
     ctx.stroke();
 
-    // Header LEFT: crisp vector language icon + filename + muted parent directory
-    drawLanguageIcon(ctx, data.file.language, 11, 9, 22);
+    // Compact Treemap tile layout when box is narrow/short so pills never clip or overlap
+    if (isCompact) {
+      drawLanguageIcon(ctx, data.file.language, 10, 10, 20);
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#f4f4f5';
+      ctx.font = '600 12px ui-sans-serif, system-ui, -apple-system, sans-serif';
+      const maxTitleW = Math.max(40, width - 44);
+      ctx.fillText(truncateCanvasText(ctx, data.file.name, maxTitleW), 36, 16);
+      ctx.fillStyle = '#63636e';
+      ctx.font = `400 9.5px ${CODE_FONT}`;
+      ctx.fillText(truncateCanvasText(ctx, data.file.directory || '/', maxTitleW), 36, 30);
 
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    const fileName =
-      data.file.name.length > 28 ? `${data.file.name.slice(0, 26)}…` : data.file.name;
-    ctx.fillStyle = '#f4f4f5';
-    ctx.font = '600 12.5px ui-sans-serif, system-ui, -apple-system, sans-serif';
-    ctx.fillText(fileName, 41, 15.5);
+      const meta = `${ROLE_LABELS[data.file.category]} · ${data.file.lineCount}L · ←${data.incomingCount} ${data.outgoingCount}→`;
+      ctx.fillStyle = '#a1a1a6';
+      ctx.font = `500 10px ${CODE_FONT}`;
+      ctx.fillText(truncateCanvasText(ctx, meta, Math.max(40, width - 20)), 12, Math.min(height - 16, CARD_HEADER_HEIGHT + 22));
+      ctx.restore();
+      return {
+        texture: Texture.from(offscreen),
+        codeTop: CARD_HEADER_HEIGHT,
+        visualRowLines,
+        sourceLineToVisualRow,
+      };
+    }
 
-    const parentDir = data.file.directory ? `${data.file.directory}/` : '/';
-    const dirDisplay = parentDir.length > 44 ? `…${parentDir.slice(-42)}` : parentDir;
-    ctx.fillStyle = '#63636e';
-    ctx.font = `400 9.5px ${CODE_FONT}`;
-    ctx.fillText(dirDisplay, 41, 29.5);
-
-    // Header RIGHT: understated role micro-pill + optional diagnostic badge
+    // Header RIGHT: flow role, diagnostic, and note pills right-to-left using measured widths
     const noteText = this.notesByFile.get(data.file.relativePath);
     const diag = this.diagnosticsByFile.get(data.file.relativePath);
     const roleText = ROLE_LABELS[data.file.category];
     ctx.font = `700 8.5px ${CODE_FONT}`;
     const pillW = ctx.measureText(roleText).width + 12;
-    const pillX = width - pillW - 12;
+    let rightCursorX = width - 12;
+
+    const pillX = rightCursorX - pillW;
     ctx.fillStyle = 'rgba(255, 255, 255, 0.03)';
     roundRectPath(ctx, pillX, 11, pillW, 18, 4);
     ctx.fill();
@@ -1587,14 +2013,16 @@ export class BlackboxCanvas {
     ctx.stroke();
     ctx.fillStyle = '#a1a1aa';
     ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
     ctx.fillText(roleText, pillX + pillW / 2, 20.5);
+    rightCursorX = pillX - 6;
 
     if (diag && (diag.errorCount > 0 || diag.warningCount > 0)) {
       const isErr = diag.errorCount > 0;
       const dLabel = isErr ? `● ${diag.errorCount}` : `● ${diag.warningCount}`;
       ctx.font = `700 8.5px ${CODE_FONT}`;
       const dw = ctx.measureText(dLabel).width + 10;
-      const dx = pillX - dw - 6;
+      const dx = rightCursorX - dw;
       ctx.fillStyle = isErr ? 'rgba(239, 68, 68, 0.16)' : 'rgba(245, 158, 11, 0.16)';
       roundRectPath(ctx, dx, 11, dw, 18, 4);
       ctx.fill();
@@ -1603,24 +2031,55 @@ export class BlackboxCanvas {
       ctx.fillStyle = isErr ? '#f87171' : '#fbbf24';
       ctx.textAlign = 'center';
       ctx.fillText(dLabel, dx + dw / 2, 20.5);
+      rightCursorX = dx - 6;
     }
 
     if (noteText) {
-      ctx.fillStyle = '#38bdf8';
+      const nLabel = '●NOTE';
       ctx.font = `700 8.5px ${CODE_FONT}`;
-      ctx.textAlign = 'right';
-      ctx.fillText('●NOTE', pillX - (diag ? 46 : 8), 20.5);
+      const nw = ctx.measureText(nLabel).width + 8;
+      const nx = rightCursorX - nw;
+      ctx.fillStyle = '#38bdf8';
+      ctx.textAlign = 'center';
+      ctx.fillText(nLabel, nx + nw / 2, 20.5);
+      rightCursorX = nx - 6;
     }
 
-    if (data.summary) {
+    // Header LEFT: crisp vector language icon + filename truncated to available space
+    drawLanguageIcon(ctx, data.file.language, 11, 9, 22);
+    const maxNameW = Math.max(60, rightCursorX - 44);
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#f4f4f5';
+    ctx.font = '600 12.5px ui-sans-serif, system-ui, -apple-system, sans-serif';
+    ctx.fillText(truncateCanvasText(ctx, data.file.name, maxNameW), 41, 15.5);
+
+    const parentDir = data.file.directory ? `${data.file.directory}/` : '/';
+    ctx.fillStyle = '#63636e';
+    ctx.font = `400 9.5px ${CODE_FONT}`;
+    ctx.fillText(truncateCanvasTextStart(ctx, parentDir, maxNameW), 41, 29.5);
+
+    const folded = this.isNodeFolded(data.file.relativePath);
+    const currentOffset = this.scrollOffsets.get(data.file.relativePath) ?? 0;
+    // Only show summary strip when scrolled past line 1 so top JSDoc isn't duplicated right below itself
+    const hasSummaryBand = !folded && currentOffset > 0 && Boolean(data.summary);
+    const codeTop = CARD_HEADER_HEIGHT + (hasSummaryBand ? CARD_SUMMARY_HEIGHT : 0);
+    if (hasSummaryBand && data.summary) {
+      ctx.fillStyle = '#16161a';
+      ctx.fillRect(0, CARD_HEADER_HEIGHT, width, CARD_SUMMARY_HEIGHT);
+      ctx.strokeStyle = '#1f1f27';
+      ctx.beginPath();
+      ctx.moveTo(0, codeTop + 0.5);
+      ctx.lineTo(width, codeTop + 0.5);
+      ctx.stroke();
       ctx.fillStyle = '#85858b';
-      ctx.font = '400 9px ui-sans-serif, system-ui, -apple-system, sans-serif';
+      ctx.font = '400 9.5px ui-sans-serif, system-ui, -apple-system, sans-serif';
       ctx.textAlign = 'left';
-      ctx.fillText(data.summary.slice(0, 58), 12, CARD_HEADER_HEIGHT + 5.5);
+      ctx.textBaseline = 'middle';
+      ctx.fillText(truncateCanvasText(ctx, data.summary, width - 24), 12, CARD_HEADER_HEIGHT + CARD_SUMMARY_HEIGHT / 2 + 0.5);
     }
 
     // Gutter divider hairline
-    const codeTop = CARD_HEADER_HEIGHT;
     const codeBottom = height - CARD_FOOTER_HEIGHT;
     ctx.strokeStyle = '#1b1b22';
     ctx.beginPath();
@@ -1650,23 +2109,26 @@ export class BlackboxCanvas {
     // Code lines (or Outline Fold view)
     ctx.textBaseline = 'top';
     ctx.font = `400 10.3px ${CODE_FONT}`;
-    const isPython = data.file.language === 'python';
-    void isPython;
-    const folded = this.isNodeFolded(data.file.relativePath);
     const codeStartX = GUTTER_X + 10;
+    const wrapChars = Math.max(24, Math.min(CARD_WRAP_CHARS, Math.floor((width - codeStartX - 14) / 6.2)));
 
     if (folded) {
       let row = 0;
-      const maxRows = Math.floor((codeBottom - CARD_HEADER_HEIGHT - CARD_PAD_Y) / CARD_LINE_HEIGHT);
+      const maxRows = Math.floor((codeBottom - codeTop - CARD_PAD_Y) / CARD_LINE_HEIGHT);
       if (data.imports.length > 0 && row < maxRows) {
-        const y = CARD_HEADER_HEIGHT + CARD_PAD_Y + row * CARD_LINE_HEIGHT;
+        const y = codeTop + CARD_PAD_Y + row * CARD_LINE_HEIGHT;
+        visualRowLines.push(1);
         ctx.fillStyle = '#52525b';
         ctx.textAlign = 'right';
         ctx.fillText('···', GUTTER_X - 8, y);
         ctx.textAlign = 'left';
         const preview = data.imports.slice(0, 3).join(', ');
         ctx.fillStyle = '#71717a';
-        ctx.fillText(`${data.imports.length} imports (${preview}${data.imports.length > 3 ? ', …' : ''})`, codeStartX, y);
+        ctx.fillText(
+          truncateCanvasText(ctx, `${data.imports.length} imports (${preview}${data.imports.length > 3 ? ', …' : ''})`, width - codeStartX - 12),
+          codeStartX,
+          y
+        );
         row++;
       }
 
@@ -1674,7 +2136,11 @@ export class BlackboxCanvas {
         if (row >= maxRows) {
           break;
         }
-        const y = CARD_HEADER_HEIGHT + CARD_PAD_Y + row * CARD_LINE_HEIGHT;
+        const y = codeTop + CARD_PAD_Y + row * CARD_LINE_HEIGHT;
+        visualRowLines.push(sym.startLine);
+        if (!sourceLineToVisualRow.has(sym.startLine)) {
+          sourceLineToVisualRow.set(sym.startLine, row);
+        }
         const isRouteLine = routeLineSet.has(sym.startLine);
         if (isRouteLine) {
           ctx.fillStyle = 'rgba(217, 119, 6, 0.12)';
@@ -1713,8 +2179,12 @@ export class BlackboxCanvas {
       const visualRows: { lineNo: number; text: string; isFirst: boolean }[] = [];
       for (let i = 0; i < sourceSlice.length && visualRows.length < MAX_PREVIEW_LINES; i++) {
         const lineNo = offset + i + 1;
-        const wrapped = wrapCodeLine(sourceSlice[i]);
+        const wrapped = wrapCodeLine(sourceSlice[i], wrapChars);
         for (let w = 0; w < wrapped.length && visualRows.length < MAX_PREVIEW_LINES; w++) {
+          if (w === 0 && !sourceLineToVisualRow.has(lineNo)) {
+            sourceLineToVisualRow.set(lineNo, visualRows.length);
+          }
+          visualRowLines.push(lineNo);
           visualRows.push({ lineNo, text: wrapped[w], isFirst: w === 0 });
         }
       }
@@ -1722,7 +2192,7 @@ export class BlackboxCanvas {
       for (let r = 0; r < visualRows.length; r++) {
         const vr = visualRows[r];
         const lineNo = vr.lineNo;
-        const y = CARD_HEADER_HEIGHT + CARD_PAD_Y + r * CARD_LINE_HEIGHT;
+        const y = codeTop + CARD_PAD_Y + r * CARD_LINE_HEIGHT;
         const diagSev = diagByLine.get(lineNo);
         const changedKind = changedByLine.get(lineNo);
 
@@ -1792,14 +2262,32 @@ export class BlackboxCanvas {
         }
       }
 
-      // Subtle 3px right-edge scrollbar thumb when file is scrollable
+      // Subtle bottom gradient fade + right-edge scrollbar thumb when file is scrollable
       if (totalPreview > MAX_PREVIEW_LINES) {
+        const fadeH = 26;
+        const grad = ctx.createLinearGradient(0, codeBottom - fadeH, 0, codeBottom);
+        grad.addColorStop(0, 'rgba(20, 20, 21, 0)');
+        grad.addColorStop(1, 'rgba(20, 20, 21, 0.92)');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, codeBottom - fadeH, width, fadeH);
+
+        const remaining = totalPreview - offset - MAX_PREVIEW_LINES;
+        if (remaining > 0) {
+          ctx.fillStyle = '#85858b';
+          ctx.font = `500 9px ${CODE_FONT}`;
+          ctx.textAlign = 'right';
+          ctx.textBaseline = 'bottom';
+          ctx.fillText(`↓ ${remaining} more lines`, width - 12, codeBottom - 5);
+        }
+
         const trackTop = codeTop + 6;
         const trackH = codeBottom - codeTop - 12;
         const thumbH = Math.max(20, (MAX_PREVIEW_LINES / totalPreview) * trackH);
         const maxOffset = Math.max(1, totalPreview - MAX_PREVIEW_LINES);
         const thumbY = trackTop + (offset / maxOffset) * (trackH - thumbH);
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
+        ctx.fillStyle = this.hoveredPath === data.file.relativePath
+          ? 'rgba(237, 237, 237, 0.34)'
+          : 'rgba(255, 255, 255, 0.18)';
         roundRectPath(ctx, width - 6, thumbY, 3, thumbH, 1.5);
         ctx.fill();
       }
@@ -1859,23 +2347,30 @@ export class BlackboxCanvas {
 
     ctx.restore();
 
-    return Texture.from(offscreen);
+    return {
+      texture: Texture.from(offscreen),
+      codeTop,
+      visualRowLines,
+      sourceLineToVisualRow,
+    };
   }
 
-  private drawHoverLine(node: LayoutNode, line: number | null): void {
+  private drawHoverLine(view: NodeView, line: number | null): void {
     this.hoverLineLayer.clear();
     if (line === null) {
       return;
     }
-    const offset = this.isNodeFolded(node.data.file.relativePath)
-      ? 0
-      : (this.scrollOffsets.get(node.data.file.relativePath) ?? 0);
-    const visualIdx = line - 1 - offset;
-    if (visualIdx < 0 || visualIdx >= MAX_PREVIEW_LINES) {
+    const visualIdx = view.sourceLineToVisualRow.get(line);
+    if (visualIdx === undefined || visualIdx < 0 || visualIdx >= view.visualRowLines.length) {
       return;
     }
-    const y = node.y + CARD_HEADER_HEIGHT + CARD_PAD_Y + visualIdx * CARD_LINE_HEIGHT - 1.5;
-    this.hoverLineLayer.rect(node.x + GUTTER_X + 1, y, node.width - GUTTER_X - 2, CARD_LINE_HEIGHT);
+    const y = view.node.y + view.codeTop + CARD_PAD_Y + visualIdx * CARD_LINE_HEIGHT - 1.5;
+    this.hoverLineLayer.rect(
+      view.node.x + GUTTER_X + 1,
+      y,
+      view.node.width - GUTTER_X - 2,
+      CARD_LINE_HEIGHT
+    );
     this.hoverLineLayer.fill({ color: 0xffffff, alpha: 0.055 });
   }
 
@@ -1950,19 +2445,42 @@ export class BlackboxCanvas {
   }
 
   private edgeEndpoints(edge: GraphEdge, src: LayoutNode, dst: LayoutNode) {
-    const offset = this.isNodeFolded(src.data.file.relativePath)
-      ? 0
-      : (this.scrollOffsets.get(src.data.file.relativePath) ?? 0);
-    const visualLine = (edge.line || 1) - offset;
-    const clampedLine = Math.max(1, Math.min(visualLine, MAX_PREVIEW_LINES));
-    const srcY = Math.min(
-      src.y + src.height - CARD_FOOTER_HEIGHT - 8,
-      src.y + CARD_HEADER_HEIGHT + CARD_PAD_Y + (clampedLine - 0.5) * CARD_LINE_HEIGHT
+    const srcView = this.nodeViews.find(
+      (v) => v.node.data.file.relativePath === src.data.file.relativePath
     );
+    let srcY: number;
+    if (srcView && srcView.sourceLineToVisualRow.has(edge.line || 1)) {
+      const vRow = srcView.sourceLineToVisualRow.get(edge.line || 1)!;
+      srcY = Math.min(
+        src.y + src.height - CARD_FOOTER_HEIGHT - 8,
+        src.y + srcView.codeTop + CARD_PAD_Y + (vRow + 0.5) * CARD_LINE_HEIGHT
+      );
+    } else {
+      const codeTop = srcView?.codeTop ?? CARD_HEADER_HEIGHT;
+      const offset = this.isNodeFolded(src.data.file.relativePath)
+        ? 0
+        : (this.scrollOffsets.get(src.data.file.relativePath) ?? 0);
+      const visualLine = (edge.line || 1) - offset;
+      const clampedLine = Math.max(1, Math.min(visualLine, MAX_PREVIEW_LINES));
+      srcY = Math.min(
+        src.y + src.height - CARD_FOOTER_HEIGHT - 8,
+        src.y + codeTop + CARD_PAD_Y + (clampedLine - 0.5) * CARD_LINE_HEIGHT
+      );
+    }
     const dstY = dst.y + CARD_HEADER_HEIGHT / 2;
 
     const srcCenterX = src.x + src.width / 2;
     const dstCenterX = dst.x + dst.width / 2;
+    const sameColumn = Math.abs(src.x - dst.x) < 40 && src.data.file.relativePath !== dst.data.file.relativePath;
+
+    if (sameColumn) {
+      const x1 = src.x + src.width;
+      const x2 = dst.x + dst.width;
+      const distY = Math.abs(dstY - srcY);
+      const bow = Math.min(180, Math.max(58, distY * 0.22));
+      return { x1, y1: srcY, cx1: x1 + bow, cy1: srcY, cx2: x2 + bow, cy2: dstY, x2, y2: dstY };
+    }
+
     const goingRight = dstCenterX >= srcCenterX;
 
     const x1 = goingRight ? src.x + src.width : src.x;
@@ -1983,7 +2501,12 @@ export class BlackboxCanvas {
     }
 
     const hasTrace = this.tracedPaths.size > 0;
-    const anchor = this.focusedNeighborPath ?? this.hoveredPath;
+    const anchor = this.focusedNeighborPath ?? this.hoveredPath ?? this.selectedPath;
+    // In Map (Treemap) view, keep tiles clean by only showing edges when hovering, selecting, or tracing
+    const focusOnly = (this.edgeMode === 'focus' || this.layoutMode === 'treemap') && !hasTrace;
+    const totalEdges = this.layout.edges.length;
+    const baseOpacity =
+      totalEdges <= 40 ? 0.48 : totalEdges <= 100 ? 0.34 : totalEdges <= 180 ? 0.24 : 0.16;
 
     const viewW = this.host.clientWidth || 800;
     const viewH = this.host.clientHeight || 600;
@@ -2023,6 +2546,9 @@ export class BlackboxCanvas {
 
       const isAnchorActive =
         !hasTrace && anchor !== null && (edge.source === anchor || edge.target === anchor);
+      if (focusOnly && !isAnchorActive) {
+        continue;
+      }
       const lineMatch =
         !hasTrace &&
         this.hoveredPath !== null &&
@@ -2045,12 +2571,12 @@ export class BlackboxCanvas {
             ? 0xd97706
             : 0x52525b;
       let alpha = edge.isCycleEdge
-        ? 0.85
+        ? Math.max(0.55, baseOpacity + 0.25)
         : edge.isBackwardsEdge
-          ? 0.82
+          ? Math.max(0.52, baseOpacity + 0.22)
           : isRoute
-            ? 0.68
-            : 0.52;
+            ? Math.max(0.48, baseOpacity + 0.16)
+            : baseOpacity;
       let width = edge.isCycleEdge || edge.isBackwardsEdge ? 1.7 : isRoute ? 1.5 : 1.05;
 
       if (hasTrace) {
@@ -2072,11 +2598,16 @@ export class BlackboxCanvas {
         }
       } else if (anchor !== null) {
         if (isAnchorActive) {
-          color = isRoute ? 0xfbbf24 : 0xa1a1aa;
+          // Direction-coded hover edges: violet for incoming callers, cyan for outgoing dependencies
+          color = isRoute
+            ? 0xfbbf24
+            : edge.target === anchor
+              ? 0xa78bfa
+              : 0x38bdf8;
           alpha = 0.95;
           width = 1.65;
         } else {
-          alpha = 0.1;
+          alpha = 0.08;
         }
       }
 
@@ -2114,14 +2645,41 @@ export class BlackboxCanvas {
       }
     }
 
+    if (!matchedPill && this.hoveredPath && this.hoveredLine !== null) {
+      const diag = this.diagnosticsByFile.get(this.hoveredPath);
+      const lineDiag = diag?.lines.find((dl) => dl.line === this.hoveredLine);
+      const srcView = this.nodeViews.find(
+        (v) => v.node.data.file.relativePath === this.hoveredPath
+      );
+      if (lineDiag && srcView) {
+        const vRow = srcView.sourceLineToVisualRow.get(this.hoveredLine) ?? 0;
+        const wy = srcView.node.y + srcView.codeTop + CARD_PAD_Y + vRow * CARD_LINE_HEIGHT;
+        const wx = srcView.node.x + srcView.node.width / 2;
+        const msg =
+          lineDiag.message.length > 72 ? `${lineDiag.message.slice(0, 70)}…` : lineDiag.message;
+        matchedPill = {
+          label: `${lineDiag.severity === 'error' ? '✕' : '!'} L${lineDiag.line}: ${msg}`,
+          x: wx * this.zoom + this.world.position.x,
+          y: wy * this.zoom + this.world.position.y - 16,
+          isRoute: lineDiag.severity === 'warning',
+        };
+      }
+    }
+
     this.callbacks.onEdgePill?.(matchedPill);
   }
 
   private tickPulses(): void {
-    this.pulseLayer.clear();
-    if (!this.layout) {
+    const hasTraceAnim = this.tracedPaths.size > 0 && this.showEdges;
+    if (!this.layout || (!hasTraceAnim && this.activePulses.size === 0)) {
+      if (this.pulseLayerDirty) {
+        this.pulseLayer.clear();
+        this.pulseLayerDirty = false;
+      }
       return;
     }
+    this.pulseLayerDirty = true;
+    this.pulseLayer.clear();
 
     if (this.tracedPaths.size > 0 && this.showEdges) {
       this.flowPhase = (this.flowPhase + 0.011) % 1;
@@ -2223,6 +2781,29 @@ export class BlackboxCanvas {
     }
   }
 
+  private recomputeLayoutBounds(): void {
+    if (!this.layout || this.layout.nodes.length === 0) {
+      return;
+    }
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const n of this.layout.nodes) {
+      minX = Math.min(minX, n.x);
+      minY = Math.min(minY, n.y);
+      maxX = Math.max(maxX, n.x + n.width);
+      maxY = Math.max(maxY, n.y + n.height);
+    }
+    for (const s of this.layout.sections) {
+      minX = Math.min(minX, s.x);
+      minY = Math.min(minY, s.y);
+      maxX = Math.max(maxX, s.x + s.width);
+      maxY = Math.max(maxY, s.y + s.height);
+    }
+    this.layout.bounds = { minX, minY, maxX, maxY };
+  }
+
   private bindInteractions(): void {
     const canvas = this.app.canvas;
     canvas.style.cursor = 'grab';
@@ -2261,12 +2842,27 @@ export class BlackboxCanvas {
               if (next !== prev) {
                 this.scrollOffsets.set(this.hoveredPath, next);
                 this.rebakeSingleNode(this.hoveredPath);
-                this.drawHoverLine(nv.node, this.hoveredLine);
+                this.drawHoverLine(nv, this.hoveredLine);
                 this.redrawEdges();
               }
             }
             return;
           }
+        }
+
+        // Trackpad two-finger pan vs pinch-to-zoom heuristic
+        const isTrackpadPan =
+          !e.ctrlKey &&
+          (this.navMode === 'trackpad' ||
+            (this.navMode === 'auto' && Math.abs(e.deltaX) > 0));
+        if (isTrackpadPan) {
+          this.world.position.set(
+            this.world.position.x - e.deltaX,
+            this.world.position.y - e.deltaY
+          );
+          this.callbacks.onHoverLeave?.();
+          this.scheduleCull();
+          return;
         }
 
         const rect = canvas.getBoundingClientRect();
@@ -2332,6 +2928,7 @@ export class BlackboxCanvas {
       movedDistance = Math.hypot(dx, dy);
       if (movedDistance > 4) {
         this.isDragging = true;
+        this.callbacks.onHoverLeave?.();
       }
       this.world.position.set(this.worldStartX + dx, this.worldStartY + dy);
       this.scheduleCull();
@@ -2344,6 +2941,8 @@ export class BlackboxCanvas {
       if (this.draggingNode) {
         const moved = this.draggingNode.moved;
         if (moved) {
+          this.movedCards = true;
+          this.recomputeLayoutBounds();
           requestAnimationFrame(() => {
             this.draggingNode = null;
           });
@@ -2361,6 +2960,28 @@ export class BlackboxCanvas {
       }
     });
   }
+}
+
+function truncateCanvasText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string {
+  if (ctx.measureText(text).width <= maxWidth) {
+    return text;
+  }
+  let out = text;
+  while (out.length > 1 && ctx.measureText(`${out}…`).width > maxWidth) {
+    out = out.slice(0, -1);
+  }
+  return `${out}…`;
+}
+
+function truncateCanvasTextStart(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string {
+  if (ctx.measureText(text).width <= maxWidth) {
+    return text;
+  }
+  let out = text;
+  while (out.length > 1 && ctx.measureText(`…${out}`).width > maxWidth) {
+    out = out.slice(1);
+  }
+  return `…${out}`;
 }
 
 function roundRectPath(

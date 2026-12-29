@@ -5,4 +5,4 @@ import type { TraceStep } from "./TraceStep";
 /**
  * Result payload for `trace/fromFile`.
  */
-export type TraceResult = { originPath: string, steps: Array<TraceStep>, matchedRoute: HttpEndpoint | null, };
+export type TraceResult = { originPath: string, steps: Array<TraceStep>, matchedRoute: HttpEndpoint | null, truncated: boolean, totalReachable: number, };

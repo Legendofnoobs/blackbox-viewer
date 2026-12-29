@@ -12,7 +12,11 @@ export interface GitDiffResult {
   label: string;
   diffText: string;
   files: string[];
+  truncated?: boolean;
+  totalLines?: number;
 }
+
+const MAX_DIFF_LINES = 1200;
 
 function runGit(rootPath: string, args: string[]): Promise<string> {
   return new Promise((resolve) => {
@@ -29,6 +33,21 @@ function runGit(rootPath: string, args: string[]): Promise<string> {
       }
     );
   });
+}
+
+async function resolveDefaultBranch(rootPath: string): Promise<string> {
+  const sym = (await runGit(rootPath, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'])).trim();
+  if (sym) {
+    return sym;
+  }
+  for (const candidate of ['main', 'master', 'develop', 'trunk']) {
+    const verify = (await runGit(rootPath, ['rev-parse', '--verify', candidate])).trim();
+    if (verify) {
+      return candidate;
+    }
+  }
+  const hasPrev = (await runGit(rootPath, ['rev-parse', '--verify', 'HEAD~1'])).trim();
+  return hasPrev ? 'HEAD~1' : 'HEAD';
 }
 
 export async function listRecentCommits(
@@ -74,19 +93,43 @@ export async function getDiffForRef(
   relativePath?: string
 ): Promise<GitDiffResult> {
   if (!rootPath) {
-    return { label: 'Working tree', diffText: '', files: [] };
+    return { label: 'Working tree', diffText: '', files: [], truncated: false, totalLines: 0 };
   }
-  const args = ref
-    ? ref === 'branch'
-      ? ['diff', '--unified=3', 'main...HEAD']
-      : ['show', '--unified=3', '--format=', ref]
-    : ['diff', '--unified=3'];
+  let args: string[];
+  let refLabel: string;
+  if (ref === 'branch') {
+    const base = await resolveDefaultBranch(rootPath);
+    args = ['diff', '--unified=3', `${base}...HEAD`];
+    refLabel = `Branch vs ${base}`;
+  } else if (ref === 'staged') {
+    args = ['diff', '--unified=3', '--cached'];
+    refLabel = 'Staged changes';
+  } else if (ref === 'unstaged') {
+    args = ['diff', '--unified=3'];
+    refLabel = 'Unstaged changes';
+  } else if (ref) {
+    args = ['show', '--unified=3', '--format=', ref];
+    refLabel = `Commit ${ref.slice(0, 7)}`;
+  } else {
+    // Working tree: show both staged and unstaged changes against HEAD
+    args = ['diff', '--unified=3', 'HEAD'];
+    refLabel = 'Working tree (vs HEAD)';
+  }
   if (relativePath) {
     args.push('--', relativePath);
   }
-  const diffText = await runGit(rootPath, args);
+  let rawDiff = await runGit(rootPath, args);
+  if (!ref && !rawDiff.trim()) {
+    // Fallback for repos without an initial commit
+    const fallbackArgs = ['diff', '--unified=3'];
+    if (relativePath) {
+      fallbackArgs.push('--', relativePath);
+    }
+    rawDiff = await runGit(rootPath, fallbackArgs);
+  }
   const files: string[] = [];
-  for (const line of diffText.split('\n')) {
+  const allLines = rawDiff.split('\n');
+  for (const line of allLines) {
     if (line.startsWith('diff --git ')) {
       const m = line.match(/b\/(.+)$/);
       if (m && !files.includes(m[1])) {
@@ -94,12 +137,9 @@ export async function getDiffForRef(
       }
     }
   }
-  const label = relativePath
-    ? `${ref ?? 'Working tree'} · ${relativePath}`
-    : ref === 'branch'
-      ? 'Branch vs main'
-      : ref
-        ? `Commit ${ref.slice(0, 7)}`
-        : 'Working tree';
-  return { label, diffText, files };
+  const totalLines = allLines.length;
+  const truncated = totalLines > MAX_DIFF_LINES;
+  const diffText = truncated ? allLines.slice(0, MAX_DIFF_LINES).join('\n') : rawDiff;
+  const label = relativePath ? `${refLabel} · ${relativePath}` : refLabel;
+  return { label, diffText, files, truncated, totalLines };
 }

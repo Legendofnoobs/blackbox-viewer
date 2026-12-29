@@ -133,6 +133,8 @@ export interface TraceResult {
   originPath: string;
   steps: TraceStep[];
   matchedRoute: HttpEndpoint | null;
+  truncated?: boolean;
+  totalReachable?: number;
 }
 
 export interface BlastRadiusSummary {
@@ -146,6 +148,8 @@ export interface BlastRadiusResult {
   targetPath: string;
   steps: TraceStep[];
   summary: BlastRadiusSummary;
+  truncated?: boolean;
+  totalReachable?: number;
 }
 
 export interface PingResult {
@@ -251,6 +255,8 @@ export interface GitDiffResult {
   label: string;
   diffText: string;
   files: string[];
+  truncated?: boolean;
+  totalLines?: number;
 }
 
 export type HostMessage =
@@ -266,13 +272,14 @@ export type HostMessage =
   | { type: 'runtime:status'; payload: RuntimeStatusPayload }
   | { type: 'runtime:request'; payload: RuntimeRequestEvent }
   | { type: 'mcp:status'; payload: RuntimeStatusPayload }
+  | { type: 'mcp:activity'; payload: { tool: string; detail: string; timestamp: number } }
   | { type: 'canvas:focusFile'; payload: { relativePath: string } }
   | { type: 'git:commitsResult'; payload: { relativePath: string | null; commits: GitCommitSummary[] } }
   | { type: 'git:diffResult'; payload: GitDiffResult }
   | { type: 'workspace:roots'; payload: { roots: { name: string; path: string }[]; activeRoot: string } }
   | { type: 'config:sync'; payload: { includeHidden: boolean } }
   | { type: 'file:saved'; payload: { relativePath: string } }
-  | { type: 'graph:stale'; payload: { reason: 'create' | 'delete'; relativePath: string } }
+  | { type: 'graph:stale'; payload: { reason: 'create' | 'delete' | 'edit'; relativePath: string } }
   | { type: 'editor:active'; payload: { relativePath: string } }
   | { type: 'lsp:linksResult'; payload: LspLinksResult }
   | { type: 'canvas:restoreCamera' }

@@ -10,6 +10,8 @@ export interface MinimapState {
   errorPaths: Set<string>;
   livePaths: Set<string>;
   tracedPaths: Set<string>;
+  searchMatchPaths?: Set<string>;
+  selectedPath?: string | null;
 }
 
 /**
@@ -76,10 +78,17 @@ export class CanvasMinimap {
         ctx.fillStyle = '#ef4444';
       } else if (state.tracedPaths.has(p)) {
         ctx.fillStyle = '#38bdf8';
+      } else if (state.searchMatchPaths?.has(p)) {
+        ctx.fillStyle = '#e5e7eb';
       } else {
         ctx.fillStyle = 'rgba(113, 113, 122, 0.55)';
       }
       ctx.fillRect(nx, ny, nw, nh);
+      if (state.selectedPath && p === state.selectedPath) {
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(nx - 1, ny - 1, nw + 2, nh + 2);
+      }
     }
 
     // Active viewport rectangle

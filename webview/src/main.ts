@@ -1,5 +1,5 @@
 import './styles.css';
-import { BlackboxCanvas, type QuickFilter, type ZoomTier } from './canvas';
+import { BlackboxCanvas, type EdgeMode, type NavMode, type QuickFilter, type ZoomTier } from './canvas';
 import { EditorPortal } from './editorPortal';
 import { CanvasMinimap } from './minimap';
 import type { LayoutMode } from './layout';
@@ -19,9 +19,16 @@ import type {
 
 declare function acquireVsCodeApi(): {
   postMessage: (msg: unknown) => void;
+  getState: () => Record<string, unknown> | undefined;
+  setState: (state: Record<string, unknown>) => void;
 };
 
 const vscode = acquireVsCodeApi();
+const persistedState = vscode.getState() ?? {};
+function saveUiState(patch: Record<string, unknown>): void {
+  Object.assign(persistedState, patch);
+  vscode.setState(persistedState);
+}
 
 const canvasRoot = document.getElementById('canvas-root')!;
 const loadingOverlay = document.getElementById('loading-overlay')!;
@@ -76,8 +83,16 @@ const toggleFold = document.getElementById('toggle-fold') as HTMLInputElement;
 const toggleHeatmap = document.getElementById('toggle-heatmap') as HTMLInputElement;
 const heatmapLegend = document.getElementById('heatmap-legend')!;
 const toggleHidden = document.getElementById('toggle-hidden') as HTMLInputElement;
-const toggleCardScroll = document.getElementById('toggle-card-scroll') as HTMLInputElement;
-const toggleLenses = document.getElementById('toggle-lenses') as HTMLInputElement;
+const hudTop = document.getElementById('hud-top')!;
+const toggleCardScroll = document.getElementById('toggle-card-scroll') as HTMLInputElement | null;
+const toggleLenses = document.getElementById('toggle-lenses') as HTMLInputElement | null;
+const edgeModeSwitch = document.getElementById('edge-mode-switch')!;
+const btnSettingsDock = document.getElementById('btn-settings-dock')!;
+const spatialBreadcrumb = document.getElementById('spatial-breadcrumb')!;
+const settingNavMode = document.getElementById('setting-nav-mode') as HTMLSelectElement;
+const settingTheme = document.getElementById('setting-theme') as HTMLSelectElement;
+const settingFollowAi = document.getElementById('setting-follow-ai') as HTMLInputElement;
+const settingFollowEditor = document.getElementById('setting-follow-editor') as HTMLInputElement;
 const settingsBackdrop = document.getElementById('settings-backdrop')!;
 const settingsClose = document.getElementById('settings-close')!;
 const btnOpenSettings = document.getElementById('btn-open-settings')!;
@@ -151,6 +166,8 @@ let searchMatchIndex = 0;
 let activePromptResolve: ((value: string | null) => void) | null = null;
 let toastTimer: number | null = null;
 let transitionTimer: number | null = null;
+let isInitialGraphLoad = true;
+let isPendingRescan = false;
 let transitionSafetyTimer: number | null = null;
 let isTransitioningToEditor = false;
 let hoveredActionPath: string | null = null;
@@ -189,15 +206,27 @@ function renderInspector(relativePath: string | null): void {
   inspPath.textContent = relativePath;
   inspBody.innerHTML = '';
 
-  // Health & Metadata badges
+  // Summary & Health/Metadata badges
+  if (node.summary) {
+    const sumEl = document.createElement('div');
+    sumEl.className = 'insp-summary';
+    sumEl.textContent = node.summary;
+    inspBody.appendChild(sumEl);
+  }
+
   const metaSec = document.createElement('div');
   metaSec.className = 'insp-section';
   const metaGrid = document.createElement('div');
   metaGrid.className = 'insp-meta-grid';
+  const sizeLabel =
+    node.file.sizeBytes >= 1024
+      ? `${(node.file.sizeBytes / 1024).toFixed(1)} KB`
+      : `${node.file.sizeBytes} B`;
   const badges: { text: string; cls?: string }[] = [
     { text: node.file.language },
     { text: node.file.category },
     { text: `${node.file.lineCount}L` },
+    { text: sizeLabel },
     { text: `${node.symbols.length} exports` },
   ];
   if (node.churnCount > 0) {
@@ -208,6 +237,9 @@ function renderInspector(relativePath: string | null): void {
   }
   if (node.inCycle) {
     badges.push({ text: 'Cycle', cls: 'insp-badge-cycle' });
+  }
+  if ((node.backwardsCount ?? 0) > 0) {
+    badges.push({ text: `${node.backwardsCount} reverse`, cls: 'insp-badge-backwards' });
   }
   if (node.isHub) {
     badges.push({ text: 'Hub' });
@@ -234,16 +266,60 @@ function renderInspector(relativePath: string | null): void {
   noteArea.className = 'insp-note-box';
   noteArea.placeholder = 'Add an architectural note for this file…';
   noteArea.value = notesMap[relativePath] ?? '';
+  const initialNoteVal = noteArea.value;
   const noteSave = document.createElement('button');
   noteSave.type = 'button';
   noteSave.className = 'insp-note-save';
   noteSave.textContent = 'Save Note';
-  noteSave.addEventListener('click', () => {
+  const commitNote = (showMsg: boolean) => {
+    if (noteArea.value === initialNoteVal && !showMsg) {
+      return;
+    }
     vscode.postMessage({ type: 'note:set', relativePath, note: noteArea.value });
-    showToast('Note saved', 'info', 1600);
+    if (showMsg) {
+      showToast('Note saved', 'info', 1600);
+    }
+  };
+  noteSave.addEventListener('click', () => commitNote(true));
+  noteArea.addEventListener('blur', () => {
+    if (noteArea.value !== (notesMap[relativePath] ?? '')) {
+      commitNote(false);
+    }
+  });
+  noteArea.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault();
+      commitNote(true);
+    }
   });
   noteSec.append(noteTitle, noteArea, noteSave);
   inspBody.appendChild(noteSec);
+
+  // Helper for expandable inspector lists (no silent truncation)
+  const appendExpandableList = <T>(
+    parent: HTMLElement,
+    items: T[],
+    limit: number,
+    renderItem: (item: T) => HTMLElement
+  ) => {
+    const initial = items.slice(0, limit);
+    for (const item of initial) {
+      parent.appendChild(renderItem(item));
+    }
+    if (items.length > limit) {
+      const moreBtn = document.createElement('button');
+      moreBtn.type = 'button';
+      moreBtn.className = 'insp-more-btn';
+      moreBtn.textContent = `Show all (+${items.length - limit} more)`;
+      moreBtn.addEventListener('click', () => {
+        moreBtn.remove();
+        for (const item of items.slice(limit)) {
+          parent.appendChild(renderItem(item));
+        }
+      });
+      parent.appendChild(moreBtn);
+    }
+  };
 
   // Diagnostics section
   const diag = canvas.getDiagnosticsForFile(relativePath);
@@ -254,18 +330,18 @@ function renderInspector(relativePath: string | null): void {
     t.className = 'insp-sec-title';
     t.textContent = `Diagnostics (${diag.errorCount} err · ${diag.warningCount} warn)`;
     diagSec.appendChild(t);
-    for (const dl of diag.lines.slice(0, 12)) {
+    appendExpandableList(diagSec, diag.lines, 12, (dl) => {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = `insp-row-btn ${dl.severity === 'error' ? 'insp-diag-err' : 'insp-diag-warn'}`;
       btn.textContent = `L${dl.line}: ${dl.message}`;
       btn.addEventListener('click', () => openNodeInNativeEditor(relativePath, dl.line));
-      diagSec.appendChild(btn);
-    }
+      return btn;
+    });
     inspBody.appendChild(diagSec);
   }
 
-  // Routes section
+  // Routes section (with framework & handlerName surfaced)
   const routes = canvas.getRoutesForFile(relativePath);
   if (routes.length > 0) {
     const rSec = document.createElement('div');
@@ -278,14 +354,22 @@ function renderInspector(relativePath: string | null): void {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'insp-row-btn insp-route-tag';
+      const meta = [r.framework, r.handlerName].filter(Boolean).join(' · ');
       btn.textContent = `${r.method} ${r.rawPath} (L${r.line})`;
+      if (meta) {
+        btn.title = `${meta} — click to open`;
+        const sub = document.createElement('span');
+        sub.className = 'insp-row-meta';
+        sub.textContent = meta;
+        btn.appendChild(sub);
+      }
       btn.addEventListener('click', () => openNodeInNativeEditor(relativePath, r.line));
       rSec.appendChild(btn);
     }
     inspBody.appendChild(rSec);
   }
 
-  // Exports section
+  // Exports section (expandable + explicit Refs affordance)
   if (node.symbols.length > 0) {
     const sSec = document.createElement('div');
     sSec.className = 'insp-section';
@@ -293,11 +377,17 @@ function renderInspector(relativePath: string | null): void {
     t.className = 'insp-sec-title';
     t.textContent = `Exports (${node.symbols.length})`;
     sSec.appendChild(t);
-    for (const sym of node.symbols.slice(0, 20)) {
+    appendExpandableList(sSec, node.symbols, 20, (sym) => {
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'insp-row-btn';
-      btn.textContent = `${sym.exported ? 'export ' : ''}${sym.kind} ${sym.name} (L${sym.startLine})`;
+      btn.className = 'insp-row-btn insp-export-row';
+      const lbl = document.createElement('span');
+      lbl.className = 'insp-export-name';
+      lbl.textContent = `${sym.exported ? 'export ' : ''}${sym.kind} ${sym.name} (L${sym.startLine})`;
+      const action = document.createElement('span');
+      action.className = 'insp-export-action';
+      action.textContent = 'Refs';
+      btn.append(lbl, action);
       btn.title = 'Click to show cross-file LSP references · Double-click to open';
       btn.addEventListener('click', () => {
         vscode.postMessage({
@@ -308,8 +398,8 @@ function renderInspector(relativePath: string | null): void {
         });
       });
       btn.addEventListener('dblclick', () => openNodeInNativeEditor(relativePath, sym.startLine));
-      sSec.appendChild(btn);
-    }
+      return btn;
+    });
     inspBody.appendChild(sSec);
   }
 
@@ -322,7 +412,7 @@ function renderInspector(relativePath: string | null): void {
     t.className = 'insp-sec-title';
     t.textContent = `Dependencies (←${conn.incoming.length} / ${conn.outgoing.length}→)`;
     dSec.appendChild(t);
-    for (const e of conn.incoming.slice(0, 10)) {
+    appendExpandableList(dSec, conn.incoming, 10, (e) => {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'insp-row-btn';
@@ -331,9 +421,9 @@ function renderInspector(relativePath: string | null): void {
         canvas.focusNode(e.source);
         canvas.setSelectedPath(e.source);
       });
-      dSec.appendChild(btn);
-    }
-    for (const e of conn.outgoing.slice(0, 10)) {
+      return btn;
+    });
+    appendExpandableList(dSec, conn.outgoing, 10, (e) => {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'insp-row-btn';
@@ -342,9 +432,42 @@ function renderInspector(relativePath: string | null): void {
         canvas.focusNode(e.target);
         canvas.setSelectedPath(e.target);
       });
-      dSec.appendChild(btn);
-    }
+      return btn;
+    });
     inspBody.appendChild(dSec);
+  }
+
+  // External packages (non-relative imports)
+  const externalImports = Array.from(
+    new Set(
+      node.imports.filter(
+        (imp) =>
+          imp &&
+          !imp.startsWith('./') &&
+          !imp.startsWith('../') &&
+          !imp.startsWith('mod::') &&
+          !imp.startsWith('crate::') &&
+          !imp.startsWith('.')
+      )
+    )
+  ).sort();
+  if (externalImports.length > 0) {
+    const extDet = document.createElement('details');
+    extDet.className = 'insp-section insp-details';
+    const sum = document.createElement('summary');
+    sum.className = 'insp-sec-title';
+    sum.textContent = `External imports (${externalImports.length})`;
+    extDet.appendChild(sum);
+    const chipWrap = document.createElement('div');
+    chipWrap.className = 'insp-meta-grid';
+    for (const pkg of externalImports) {
+      const span = document.createElement('span');
+      span.className = 'insp-badge';
+      span.textContent = pkg;
+      chipWrap.appendChild(span);
+    }
+    extDet.appendChild(chipWrap);
+    inspBody.appendChild(extDet);
   }
 
   inspector.classList.remove('hidden');
@@ -468,7 +591,51 @@ function clearToast(): void {
     window.clearTimeout(toastTimer);
     toastTimer = null;
   }
+  toast.querySelectorAll('.toast-action').forEach((el) => el.remove());
   toast.classList.add('hidden');
+}
+
+function showToastWithAction(message: string, actionLabel: string, onAction: () => void): void {
+  showToast(message, 'info', 5000);
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'toast-action';
+  btn.textContent = actionLabel;
+  btn.addEventListener('click', () => {
+    clearToast();
+    onAction();
+  });
+  toast.insertBefore(btn, toastClose);
+}
+
+function updateServerButtonStatus(): void {
+  const anyRunning = runtimeRunning || mcpRunning;
+  btnLivePopover.classList.toggle('running', anyRunning);
+  if (runtimeRunning && mcpRunning) {
+    btnLivePopover.textContent = `Servers :${runtimePort}/${mcpPort}`;
+  } else if (runtimeRunning) {
+    btnLivePopover.textContent = `Live :${runtimePort}`;
+  } else if (mcpRunning) {
+    btnLivePopover.textContent = `MCP :${mcpPort}`;
+  } else {
+    btnLivePopover.textContent = 'Servers';
+  }
+}
+
+function generateMermaidFromTrace(): string {
+  if (lastTracePaths.length === 0) {
+    return '';
+  }
+  const arrow = lastTraceMode === 'blast' ? '<--' : '-->';
+  const lines = ['flowchart LR'];
+  for (let i = 0; i < lastTracePaths.length; i++) {
+    const label = lastTracePaths[i].split('/').pop() ?? lastTracePaths[i];
+    lines.push(`  n${i}["${label.replace(/"/g, "'")}"]`);
+  }
+  for (let i = 0; i < lastTracePaths.length - 1; i++) {
+    lines.push(`  n${i} ${arrow} n${i + 1}`);
+  }
+  return lines.join('\n');
 }
 
 toastClose.addEventListener('click', clearToast);
@@ -637,9 +804,16 @@ const canvas = new BlackboxCanvas(canvasRoot, {
     edgePill.classList.toggle('route-pill', pill.isRoute);
     edgePill.classList.remove('hidden');
   },
-  onZoomChange: (zoom, tier: ZoomTier) => {
+      onZoomChange: (zoom, tier: ZoomTier) => {
     zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
     lodBadge.textContent = tier.charAt(0) + tier.slice(1).toLowerCase();
+    const crumb = tier === 'MICRO' ? canvas.getBreadcrumbForViewport() : null;
+    if (crumb) {
+      spatialBreadcrumb.textContent = crumb;
+      spatialBreadcrumb.classList.remove('hidden');
+    } else {
+      spatialBreadcrumb.classList.add('hidden');
+    }
   },
   onMinimapUpdate: (state) => {
     minimap.render(state);
@@ -829,6 +1003,14 @@ quickFilterChips.querySelectorAll<HTMLButtonElement>('.chip').forEach((chip) => 
   });
 });
 
+let followAi = Boolean(persistedState.followAi);
+let followEditor = Boolean(persistedState.followEditor);
+let lastTracePaths: string[] = [];
+let lastTraceMode: 'forward' | 'blast' = 'forward';
+let lastTraceStepIdx = 0;
+let lastCommitsContext: { relativePath: string | null; commits: GitCommitSummary[] } | null = null;
+let showAllLanguages = false;
+
 function renderLanguageChips(nodes: GraphNode[]): void {
   const counts = new Map<string, number>();
   for (const n of nodes) {
@@ -849,7 +1031,8 @@ function renderLanguageChips(nodes: GraphNode[]): void {
   allBtn.addEventListener('click', () => setFilterState(activeFilter, null));
   languageFilterChips.appendChild(allBtn);
 
-  for (const [lang, count] of sorted.slice(0, 6)) {
+  const visible = showAllLanguages ? sorted : sorted.slice(0, 6);
+  for (const [lang, count] of visible) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = activeLanguage === lang ? 'chip active' : 'chip';
@@ -859,6 +1042,17 @@ function renderLanguageChips(nodes: GraphNode[]): void {
       setFilterState(activeFilter, activeLanguage === lang ? null : lang)
     );
     languageFilterChips.appendChild(btn);
+  }
+  if (!showAllLanguages && sorted.length > 6) {
+    const more = document.createElement('button');
+    more.type = 'button';
+    more.className = 'chip';
+    more.textContent = `+${sorted.length - 6} more`;
+    more.addEventListener('click', () => {
+      showAllLanguages = true;
+      renderLanguageChips(currentNodes);
+    });
+    languageFilterChips.appendChild(more);
   }
   languageFilterChips.classList.remove('hidden');
 }
@@ -870,7 +1064,7 @@ function renderHealthPills(): void {
   const defs: { count: number; label: string; cls: string; filter: QuickFilter }[] = [
     { count: counts.errors, label: counts.errors === 1 ? 'error' : 'errors', cls: 'pill-error', filter: 'errors' },
     { count: counts.cycles, label: counts.cycles === 1 ? 'cycle' : 'cycles', cls: 'pill-cycle', filter: 'cycles' },
-    { count: counts.backwards, label: 'reverse', cls: 'pill-cycle', filter: 'backwards' },
+    { count: counts.backwards, label: 'reverse', cls: 'pill-backwards', filter: 'backwards' },
     { count: counts.modified, label: 'mod', cls: 'pill-mod', filter: 'changed' },
   ];
 
@@ -952,8 +1146,19 @@ function renderTraceBar(trace: TraceResult): void {
   }
 
   const paths = trace.steps.map((s) => s.filePath);
+  lastTracePaths = paths;
+  lastTraceMode = 'forward';
+  lastTraceStepIdx = 0;
   canvas.setTracedPaths(paths, 'forward');
   canvas.fitPaths(paths);
+
+  if (trace.matchedRoute) {
+    const routeBadge = document.createElement('span');
+    routeBadge.className = 'trace-summary trace-route-badge';
+    routeBadge.textContent = `${trace.matchedRoute.method} ${trace.matchedRoute.rawPath}`;
+    routeBadge.title = `${trace.matchedRoute.framework} · ${trace.matchedRoute.handlerName} (${trace.matchedRoute.filePath}:${trace.matchedRoute.line})`;
+    traceBar.appendChild(routeBadge);
+  }
 
   trace.steps.forEach((step, idx) => {
     if (idx > 0) {
@@ -971,6 +1176,53 @@ function renderTraceBar(trace: TraceResult): void {
     btn.addEventListener('dblclick', () => openNodeInNativeEditor(step.filePath, step.line));
     traceBar.appendChild(btn);
   });
+
+  if (trace.truncated && trace.totalReachable) {
+    const trunc = document.createElement('span');
+    trunc.className = 'trace-trunc';
+    trunc.textContent = `${trace.steps.length} of ${trace.totalReachable}`;
+    trunc.title = 'Trace display capped; showing closest hops';
+    traceBar.appendChild(trunc);
+  }
+
+  if (lastTracePaths.length > 1) {
+    const prevStep = document.createElement('button');
+    prevStep.type = 'button';
+    prevStep.className = 'trace-close';
+    prevStep.textContent = '‹';
+    prevStep.title = 'Previous step ([)';
+    prevStep.addEventListener('click', () => {
+      lastTraceStepIdx = (lastTraceStepIdx - 1 + lastTracePaths.length) % lastTracePaths.length;
+      const p = lastTracePaths[lastTraceStepIdx];
+      canvas.setSelectedPath(p);
+      canvas.focusNode(p);
+    });
+    const nextStep = document.createElement('button');
+    nextStep.type = 'button';
+    nextStep.className = 'trace-close';
+    nextStep.textContent = '›';
+    nextStep.title = 'Next step (])';
+    nextStep.addEventListener('click', () => {
+      lastTraceStepIdx = (lastTraceStepIdx + 1) % lastTracePaths.length;
+      const p = lastTracePaths[lastTraceStepIdx];
+      canvas.setSelectedPath(p);
+      canvas.focusNode(p);
+    });
+    traceBar.append(prevStep, nextStep);
+  }
+
+  const mermaidBtn = document.createElement('button');
+  mermaidBtn.type = 'button';
+  mermaidBtn.className = 'trace-save';
+  mermaidBtn.textContent = 'Mermaid';
+  mermaidBtn.title = 'Copy trace as Mermaid flowchart';
+  mermaidBtn.addEventListener('click', () => {
+    const md = generateMermaidFromTrace();
+    if (md) {
+      copyTextWithToast(md, 'Mermaid diagram');
+    }
+  });
+  traceBar.appendChild(mermaidBtn);
 
   const saveFlowBtn = document.createElement('button');
   saveFlowBtn.type = 'button';
@@ -1018,12 +1270,17 @@ function renderBlastBar(blast: BlastRadiusResult): void {
   }
 
   const paths = blast.steps.map((s) => s.filePath);
+  lastTracePaths = paths;
+  lastTraceMode = 'blast';
+  lastTraceStepIdx = 0;
   canvas.setTracedPaths(paths, 'blast');
   canvas.fitPaths(paths);
 
   const summary = document.createElement('span');
   summary.className = 'trace-summary';
-  summary.textContent = `Impact: ${blast.summary.totalFiles} files · ${blast.summary.routes} routes · ${blast.summary.uiComponents} UI`;
+  summary.textContent = blast.truncated && blast.totalReachable
+    ? `Impact: ${blast.summary.totalFiles} files (${blast.steps.length} shown) · ${blast.summary.routes} routes · ${blast.summary.uiComponents} UI`
+    : `Impact: ${blast.summary.totalFiles} files · ${blast.summary.routes} routes · ${blast.summary.uiComponents} UI`;
   traceBar.appendChild(summary);
 
   blast.steps.forEach((step, idx) => {
@@ -1100,8 +1357,10 @@ function renderExplodeModal(res: ExplodeResult): void {
     body.appendChild(empty);
   } else {
     for (const sym of res.symbols) {
-      const card = document.createElement('div');
+      const card = document.createElement('button');
+      card.type = 'button';
       card.className = 'ex-sym-card';
+      card.style.textAlign = 'left';
       const callsOut = res.edges.filter((e) => e.fromSymbol === sym.name).map((e) => e.toSymbol);
 
       const kind = document.createElement('div');
@@ -1161,7 +1420,16 @@ function renderSavedFlows(flows: SavedFlow[]): void {
     delBtn.textContent = '×';
     delBtn.title = `Delete "${flow.name}"`;
     delBtn.addEventListener('click', () => {
+      const removed = { ...flow };
       vscode.postMessage({ type: 'flow:delete', name: flow.name });
+      showToastWithAction(`Deleted "${removed.name}"`, 'Undo', () => {
+        vscode.postMessage({
+          type: 'flow:save',
+          name: removed.name,
+          fromPath: removed.fromPath,
+          mode: removed.mode,
+        });
+      });
     });
 
     row.append(runBtn, delBtn);
@@ -1170,6 +1438,7 @@ function renderSavedFlows(flows: SavedFlow[]): void {
 }
 
 function renderCommitsModal(relativePath: string | null, commits: GitCommitSummary[]): void {
+  lastCommitsContext = { relativePath, commits };
   diffModal.innerHTML = '';
   const header = document.createElement('div');
   header.className = 'ex-header';
@@ -1218,13 +1487,50 @@ function renderDiffModal(res: GitDiffResult): void {
   diffModal.innerHTML = '';
   const header = document.createElement('div');
   header.className = 'ex-header';
+  const left = document.createElement('div');
+  left.style.display = 'flex';
+  left.style.alignItems = 'center';
+  left.style.gap = '8px';
+  if (lastCommitsContext) {
+    const backBtn = document.createElement('button');
+    backBtn.textContent = '← Commits';
+    backBtn.addEventListener('click', () => {
+      if (lastCommitsContext) {
+        renderCommitsModal(lastCommitsContext.relativePath, lastCommitsContext.commits);
+      }
+    });
+    left.appendChild(backBtn);
+  }
   const title = document.createElement('span');
   title.className = 'ex-title';
-  title.textContent = `${res.label} · ${res.files.length} files`;
+  title.textContent = res.truncated
+    ? `${res.label} · ${res.files.length} files (truncated at 1200/${res.totalLines ?? 0} lines)`
+    : `${res.label} · ${res.files.length} files`;
+  left.appendChild(title);
+
+  const actions = document.createElement('div');
+  actions.style.display = 'flex';
+  actions.style.gap = '6px';
+  if (res.files.length > 0) {
+    const spotBtn = document.createElement('button');
+    spotBtn.textContent = 'Highlight on Canvas';
+    spotBtn.addEventListener('click', () => {
+      diffModal.classList.add('hidden');
+      const existing = res.files.filter((f) => Boolean(canvas.getNodeData(f)));
+      if (existing.length > 0) {
+        canvas.setTracedPaths(existing, 'forward');
+        canvas.fitPaths(existing);
+      } else {
+        showToast('None of the diff files are currently visible on the canvas', 'info', 2600);
+      }
+    });
+    actions.appendChild(spotBtn);
+  }
   const closeBtn = document.createElement('button');
   closeBtn.textContent = 'Close';
   closeBtn.addEventListener('click', () => diffModal.classList.add('hidden'));
-  header.append(title, closeBtn);
+  actions.appendChild(closeBtn);
+  header.append(left, actions);
 
   const body = document.createElement('div');
   body.className = 'diff-body';
@@ -1276,15 +1582,22 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       btnRescan.title = 'Rescan workspace';
 
       const { nodes, edges, routes, stats } = msg.payload;
+      const preserveCamera = !isInitialGraphLoad && isPendingRescan;
+      isInitialGraphLoad = false;
+      isPendingRescan = false;
       currentNodes = nodes;
       currentRoutes = routes;
       currentEdges = edges;
+      engineDot.title = `${stats.totalNodes} files · ${stats.totalEdges} edges · ${stats.totalSymbols} symbols · ${stats.scanDurationMs + stats.parseDurationMs}ms`;
       hiddenToggleLabel.textContent =
         stats.hiddenFiles > 0 ? `Configs & Tests (+${stats.hiddenFiles})` : 'Configs & Tests';
-      canvas.setGraph(nodes, edges, routes);
+      canvas.setGraph(nodes, edges, routes, { preserveCamera });
       renderLanguageChips(nodes);
       renderHealthPills();
       updateSearchUI();
+      if (selectedInspectPath) {
+        renderInspector(selectedInspectPath);
+      }
       break;
     }
     case 'file:content': {
@@ -1303,6 +1616,10 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
           ? `${tag}: ${name} (updated)`
           : `${tag}: ${name} (+${addedLines} -${removedLines})`;
       livePillWrap.classList.remove('hidden');
+      if (followAi && source === 'disk' && canvas.getNodeData(relativePath)) {
+        canvas.setSelectedPath(relativePath);
+        canvas.focusNode(relativePath);
+      }
       break;
     }
     case 'diagnostics:update': {
@@ -1331,8 +1648,7 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
     case 'runtime:status': {
       runtimeRunning = msg.payload.running;
       runtimePort = msg.payload.port;
-      btnLivePopover.textContent = runtimeRunning ? `Live :${runtimePort}` : 'Live: Off';
-      btnLivePopover.classList.toggle('running', runtimeRunning);
+      updateServerButtonStatus();
       btnLiveTrace.textContent = runtimeRunning ? 'Stop' : 'Start';
       liveStatusDesc.innerHTML = runtimeRunning
         ? `Listening on <code>127.0.0.1:${runtimePort}</code> for <code>POST /event</code> or OTLP <code>POST /v1/traces</code>.`
@@ -1346,10 +1662,21 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
     case 'mcp:status': {
       mcpRunning = msg.payload.running;
       mcpPort = msg.payload.port;
+      updateServerButtonStatus();
       btnMcpToggle.textContent = mcpRunning ? 'Stop' : 'Start';
       mcpStatusDesc.innerHTML = mcpRunning
         ? `MCP listening on <code>http://127.0.0.1:${mcpPort}/mcp</code>.`
         : `Expose graph, trace, blast radius, and notes to AI agents on <code>127.0.0.1:${mcpPort}/mcp</code>.`;
+      break;
+    }
+    case 'mcp:activity': {
+      const { tool, detail } = msg.payload;
+      const short = tool.replace(/^blackbox_/, '');
+      livePill.textContent = detail ? `MCP: ${short} · ${detail.split('/').pop()}` : `MCP: ${short}`;
+      if (detail && canvas.getNodeData(detail)) {
+        livePillTargetPath = detail;
+      }
+      livePillWrap.classList.remove('hidden');
       break;
     }
     case 'canvas:focusFile': {
@@ -1394,6 +1721,9 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
     case 'editor:active': {
       if (canvas.getNodeData(msg.payload.relativePath)) {
         canvas.setSelectedPath(msg.payload.relativePath);
+        if (followEditor) {
+          canvas.focusNode(msg.payload.relativePath);
+        }
       }
       break;
     }
@@ -1410,7 +1740,7 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       break;
     }
     case 'canvas:restoreCamera': {
-      if (isTransitioningToEditor) {
+      if (isTransitioningToEditor || canvas.hasSavedCamera()) {
         clearTransitionState();
         requestAnimationFrame(() => {
           canvas.restoreCamera();
@@ -1472,8 +1802,48 @@ function buildPaletteItems(query: string): PaletteItem[] {
     { label: 'Toggle dependency edges', meta: 'Overlay', run: () => toggleCheckbox(toggleEdges) },
     { label: 'Toggle churn heatmap', meta: 'Overlay', run: () => toggleCheckbox(toggleHeatmap) },
     { label: 'Toggle fold all cards', meta: 'Overlay', run: () => toggleCheckbox(toggleFold) },
-    { label: 'Toggle scroll card on wheel', meta: 'Overlay', run: () => toggleCheckbox(toggleCardScroll) },
-    { label: 'Toggle symbol outlines (lenses)', meta: 'Overlay', run: () => toggleCheckbox(toggleLenses) },
+    { label: 'Toggle symbol outlines (lenses)', meta: 'Overlay', run: () => toggleCheckbox(settingLenses) },
+    { label: 'Reset card positions', meta: 'Layout', run: () => canvas.resetCardPositions() },
+    {
+      label: 'Isolate connected island (selected file)',
+      meta: 'Focus',
+      run: () => {
+        if (selectedInspectPath) {
+          const island = canvas.isolateConnectedIsland(selectedInspectPath);
+          showToast(`Isolated ${island.length} connected files`, 'info', 2200);
+        } else {
+          showToast('Select a file first to isolate its connected island', 'info', 2200);
+        }
+      },
+    },
+    {
+      label: 'Export canvas snapshot as PNG',
+      meta: 'Export',
+      run: () => {
+        const dataUrl = canvas.exportCanvasAsPng();
+        if (!dataUrl) {
+          showToast('Could not export canvas PNG', 'error', 2600);
+          return;
+        }
+        const a = document.createElement('a');
+        a.href = dataUrl;
+        a.download = 'blackbox-canvas.png';
+        a.click();
+        showToast('Exported blackbox-canvas.png', 'info', 2000);
+      },
+    },
+    {
+      label: 'Copy active trace as Mermaid',
+      meta: 'Export',
+      run: () => {
+        const md = generateMermaidFromTrace();
+        if (md) {
+          copyTextWithToast(md, 'Mermaid diagram');
+        } else {
+          showToast('Run a Trace or Blast Radius first', 'info', 2200);
+        }
+      },
+    },
     { label: 'Open settings', meta: 'Prefs', run: () => openSettingsModal() },
     { label: 'Toggle configs & tests', meta: 'Filter', run: () => toggleCheckbox(toggleHidden) },
     { label: 'Filter: Modified files', meta: 'Filter', run: () => setFilterState('changed') },
@@ -1502,6 +1872,16 @@ function buildPaletteItems(query: string): PaletteItem[] {
           fromPath: f.fromPath,
           includeHidden: toggleHidden.checked,
         }),
+    });
+  }
+  for (const r of currentRoutes) {
+    base.push({
+      label: `${r.method} ${r.rawPath}`,
+      meta: r.framework || 'Route',
+      run: () => {
+        canvas.setSelectedPath(r.filePath);
+        canvas.focusNode(r.filePath);
+      },
     });
   }
   for (const n of currentNodes) {
@@ -1556,6 +1936,9 @@ function renderPaletteList(): void {
       item.run();
     });
     paletteList.appendChild(btn);
+    if (idx === paletteIndex) {
+      btn.scrollIntoView({ block: 'nearest' });
+    }
   });
 }
 
@@ -1744,6 +2127,16 @@ window.addEventListener('keydown', (e) => {
     }
   }
 
+  if ((e.key === '[' || e.key === ']') && lastTracePaths.length > 0 && !traceBar.classList.contains('hidden')) {
+    e.preventDefault();
+    const delta = e.key === ']' ? 1 : -1;
+    lastTraceStepIdx = (lastTraceStepIdx + delta + lastTracePaths.length) % lastTracePaths.length;
+    const stepPath = lastTracePaths[lastTraceStepIdx];
+    canvas.setSelectedPath(stepPath);
+    canvas.focusNode(stepPath);
+    return;
+  }
+
   if (e.key === '/') {
     e.preventDefault();
     searchInput.focus();
@@ -1770,24 +2163,48 @@ toggleEdges.addEventListener('change', () => {
   canvas.setShowEdges(toggleEdges.checked);
 });
 
-toggleCardScroll.addEventListener('change', () => {
+toggleCardScroll?.addEventListener('change', () => {
   canvas.setScrollCardWithoutShift(toggleCardScroll.checked);
   settingCardScroll.checked = toggleCardScroll.checked;
+  saveUiState({ scrollCardWithoutShift: toggleCardScroll.checked });
 });
 
-toggleLenses.addEventListener('change', () => {
+toggleLenses?.addEventListener('change', () => {
   canvas.setShowLenses(toggleLenses.checked);
   settingLenses.checked = toggleLenses.checked;
+  saveUiState({ showLenses: toggleLenses.checked });
 });
+
+edgeModeSwitch.querySelectorAll<HTMLButtonElement>('button').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const mode = (btn.dataset.edgeMode as EdgeMode) ?? 'always';
+    edgeModeSwitch.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b === btn));
+    canvas.setEdgeMode(mode);
+    toggleEdges.checked = mode !== 'off';
+    saveUiState({ edgeMode: mode });
+  });
+});
+
+function applyTheme(theme: string): void {
+  if (theme === 'light') {
+    document.documentElement.setAttribute('data-theme', 'light');
+  } else if (theme === 'vscode') {
+    const isLight = document.body.classList.contains('vscode-light');
+    document.documentElement.setAttribute('data-theme', isLight ? 'light' : 'dark');
+  } else {
+    document.documentElement.setAttribute('data-theme', 'dark');
+  }
+}
 
 function openSettingsModal(): void {
   closeAllPopovers();
-  settingLenses.checked = toggleLenses.checked;
-  settingCardScroll.checked = toggleCardScroll.checked;
+  settingFollowAi.checked = followAi;
+  settingFollowEditor.checked = followEditor;
   settingsBackdrop.classList.remove('hidden');
 }
 
 btnOpenSettings.addEventListener('click', openSettingsModal);
+btnSettingsDock.addEventListener('click', openSettingsModal);
 settingsClose.addEventListener('click', () => settingsBackdrop.classList.add('hidden'));
 settingsBackdrop.addEventListener('click', (e) => {
   if (e.target === settingsBackdrop) {
@@ -1799,19 +2216,59 @@ settingMaxZoom.addEventListener('input', () => {
   const val = Number(settingMaxZoom.value);
   maxZoomVal.textContent = `${val.toFixed(1)}x`;
   canvas.setMaxZoom(val);
+  saveUiState({ maxZoom: val });
+});
+
+settingNavMode.addEventListener('change', () => {
+  const mode = settingNavMode.value as NavMode;
+  canvas.setNavMode(mode);
+  saveUiState({ navMode: mode });
+});
+
+settingTheme.addEventListener('change', () => {
+  applyTheme(settingTheme.value);
+  saveUiState({ theme: settingTheme.value });
 });
 
 settingLenses.addEventListener('change', () => {
-  toggleLenses.checked = settingLenses.checked;
+  if (toggleLenses) {
+    toggleLenses.checked = settingLenses.checked;
+  }
   canvas.setShowLenses(settingLenses.checked);
+  saveUiState({ showLenses: settingLenses.checked });
 });
 
 settingCardScroll.addEventListener('change', () => {
-  toggleCardScroll.checked = settingCardScroll.checked;
+  if (toggleCardScroll) {
+    toggleCardScroll.checked = settingCardScroll.checked;
+  }
   canvas.setScrollCardWithoutShift(settingCardScroll.checked);
+  saveUiState({ scrollCardWithoutShift: settingCardScroll.checked });
+});
+
+settingFollowAi.addEventListener('change', () => {
+  followAi = settingFollowAi.checked;
+  saveUiState({ followAi });
+});
+
+settingFollowEditor.addEventListener('change', () => {
+  followEditor = settingFollowEditor.checked;
+  saveUiState({ followEditor });
 });
 
 rootSelect.addEventListener('change', () => {
+  // Cleanly clear stale overlays from previous workspace root
+  isPendingRescan = false;
+  isInitialGraphLoad = true;
+  selectedInspectPath = null;
+  inspector.classList.add('hidden');
+  traceBar.classList.add('hidden');
+  canvas.clearTrace();
+  canvas.clearLspLinks();
+  canvas.setSelectedPath(null);
+  livePillWrap.classList.add('hidden');
+  loadingText.textContent = 'Scanning workspace folder…';
+  loadingOverlay.classList.remove('hidden');
   vscode.postMessage({ type: 'workspace:selectRoot', rootPath: rootSelect.value });
 });
 
@@ -1834,6 +2291,7 @@ document.querySelectorAll<HTMLButtonElement>('[data-guide-target]').forEach((btn
 });
 
 function triggerRescan(): void {
+  isPendingRescan = true;
   btnRescan.classList.add('spinning');
   btnRescan.textContent = 'Scanning…';
   loadingText.textContent = 'Scanning repository…';
@@ -1863,11 +2321,27 @@ function handleRuntimeRequest(ev: RuntimeRequestEvent): void {
   livePillWrap.classList.remove('hidden');
 
   if (pathSet.size > 0) {
+    // Also walk downstream edges from matched route files (controller -> service -> data)
+    const queue = matchedRoutes.map((r) => r.filePath);
+    const seen = new Set(queue);
+    while (queue.length > 0 && pathSet.size < 20) {
+      const curr = queue.shift()!;
+      for (const e of currentEdges) {
+        if (e.source === curr && !seen.has(e.target)) {
+          seen.add(e.target);
+          pathSet.add(e.target);
+          queue.push(e.target);
+        }
+      }
+    }
     const firstMatchedRoute = matchedRoutes[0]?.filePath ?? null;
     if (firstMatchedRoute) {
       livePillTargetPath = firstMatchedRoute;
     }
-    canvas.setTracedPaths(Array.from(pathSet), ev.status >= 400 ? 'blast' : 'forward');
+    // Avoid clobbering an explicit static trace; only animate runtime pulse + highlight if idle
+    if (traceBar.classList.contains('hidden')) {
+      canvas.setTracedPaths(Array.from(pathSet), ev.status >= 400 ? 'blast' : 'forward');
+    }
     for (const p of pathSet) {
       canvas.markRuntimeHit(p, ev.status, ev.durationMs);
     }
@@ -1910,9 +2384,54 @@ btnFit.addEventListener('click', () => canvas.fitToView());
 
 btnMinimapToggle.addEventListener('click', () => {
   const collapsed = minimapWrap.classList.toggle('collapsed');
+  document.body.classList.toggle('minimap-collapsed', collapsed);
   btnMinimapToggle.textContent = collapsed ? 'Map' : '×';
   btnMinimapToggle.title = collapsed ? 'Show minimap' : 'Collapse minimap';
+  saveUiState({ minimapCollapsed: collapsed });
 });
+
+// Keep overlays cleanly positioned below wrapped top HUD at any split-pane width
+const hudResizeObserver = new ResizeObserver(() => {
+  const h = Math.round(hudTop.getBoundingClientRect().height + 12);
+  document.documentElement.style.setProperty('--hud-height', `${h}px`);
+});
+hudResizeObserver.observe(hudTop);
+
+// Apply persisted UI preferences
+if (typeof persistedState.theme === 'string') {
+  settingTheme.value = persistedState.theme;
+  applyTheme(persistedState.theme);
+}
+if (typeof persistedState.navMode === 'string') {
+  settingNavMode.value = persistedState.navMode;
+  canvas.setNavMode(persistedState.navMode as NavMode);
+}
+if (typeof persistedState.maxZoom === 'number') {
+  settingMaxZoom.value = String(persistedState.maxZoom);
+  maxZoomVal.textContent = `${persistedState.maxZoom.toFixed(1)}x`;
+  canvas.setMaxZoom(persistedState.maxZoom);
+}
+if (typeof persistedState.showLenses === 'boolean') {
+  settingLenses.checked = persistedState.showLenses;
+  canvas.setShowLenses(persistedState.showLenses);
+}
+if (typeof persistedState.scrollCardWithoutShift === 'boolean') {
+  settingCardScroll.checked = persistedState.scrollCardWithoutShift;
+  canvas.setScrollCardWithoutShift(persistedState.scrollCardWithoutShift);
+}
+if (typeof persistedState.edgeMode === 'string') {
+  const em = persistedState.edgeMode as EdgeMode;
+  edgeModeSwitch.querySelectorAll<HTMLButtonElement>('button').forEach((b) => {
+    b.classList.toggle('active', b.dataset.edgeMode === em);
+  });
+  canvas.setEdgeMode(em);
+}
+if (persistedState.minimapCollapsed === true) {
+  minimapWrap.classList.add('collapsed');
+  document.body.classList.add('minimap-collapsed');
+  btnMinimapToggle.textContent = 'Map';
+  btnMinimapToggle.title = 'Show minimap';
+}
 
 const layoutButtons = document.querySelectorAll<HTMLButtonElement>('.layout-switch button');
 layoutButtons.forEach((btn) => {

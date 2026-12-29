@@ -70,6 +70,12 @@ export class DocumentSyncManager implements vscode.Disposable {
 
       const { addedLines, removedLines, changedLines } = computeLineDiff(prevContent, nextContent);
       this.emitLiveEdit(rel, addedLines, removedLines, changedLines, 'editor', nextContent);
+      if (hasImportChange(prevContent, nextContent, changedLines)) {
+        this.postToWebview({
+          type: 'graph:stale',
+          payload: { reason: 'edit', relativePath: rel },
+        });
+      }
     });
 
     this.disposables.push(docChange);
@@ -292,6 +298,28 @@ function computeLineDiff(
   }
 
   return { addedLines, removedLines, changedLines };
+}
+
+function hasImportChange(prev: string, next: string, changedLines: ChangedLine[]): boolean {
+  if (changedLines.length === 0) {
+    return false;
+  }
+  const importRe = /^\s*(import\b|export\b.*\bfrom\b|from\s+\S+\s+import\b|use\s+|mod\s+|.*require\s*\()/;
+  const nextLines = next.split('\n');
+  for (const cl of changedLines.slice(0, 40)) {
+    const line = nextLines[cl.line - 1] ?? '';
+    if (importRe.test(line)) {
+      return true;
+    }
+  }
+  const prevLines = prev.split('\n');
+  for (const cl of changedLines.slice(0, 20)) {
+    const line = prevLines[cl.line - 1] ?? '';
+    if (importRe.test(line)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function computeTextPatch(

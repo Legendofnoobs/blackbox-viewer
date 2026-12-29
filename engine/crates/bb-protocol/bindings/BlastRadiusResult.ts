@@ -5,4 +5,4 @@ import type { TraceStep } from "./TraceStep";
 /**
  * Result payload for `trace/blastRadius`.
  */
-export type BlastRadiusResult = { targetPath: string, steps: Array<TraceStep>, summary: BlastRadiusSummary, };
+export type BlastRadiusResult = { targetPath: string, steps: Array<TraceStep>, summary: BlastRadiusSummary, truncated: boolean, totalReachable: number, };
