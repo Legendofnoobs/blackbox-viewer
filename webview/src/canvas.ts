@@ -1,12 +1,14 @@
-import { Application, Container, Graphics, Text, TextStyle } from 'pixi.js';
+import { Application, Container, Graphics, Sprite, Text, TextStyle, Texture } from 'pixi.js';
 import {
-  CATEGORY_COLORS,
-  CATEGORY_LABELS,
-  SYMBOL_GLYPHS,
+  CARD_HEADER_HEIGHT,
+  CARD_LINE_HEIGHT,
+  CARD_PAD_Y,
+  MAX_PREVIEW_LINES,
   computeGraphLayout,
   type CanvasLayout,
   type LayoutNode,
 } from './layout';
+import { tokenizeLine } from './syntax';
 import type { GraphEdge, GraphNode } from './types';
 
 export type ZoomTier = 'MACRO' | 'MESO' | 'MICRO';
@@ -19,10 +21,8 @@ export interface CanvasCallbacks {
 interface NodeView {
   node: LayoutNode;
   container: Container;
-  card: Graphics;
-  macroGroup: Container;
-  mesoGroup: Container;
-  microGroup: Container;
+  border: Graphics;
+  texture: Texture;
 }
 
 interface ActivePulse {
@@ -33,25 +33,23 @@ interface ActivePulse {
 }
 
 const MIN_ZOOM = 0.08;
-const MAX_ZOOM = 4.0;
+const MAX_ZOOM = 3.5;
 const MACRO_THRESHOLD = 0.42;
 const MICRO_THRESHOLD = 0.9;
-const MAX_VISIBLE_SYMBOLS = 6;
 const PULSE_DURATION_MS = 4500;
+const CARD_RADIUS = 10;
+const CODE_FONT = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
 
 export class BlackboxCanvas {
   private app = new Application();
   private world = new Container();
-  private clusterLayer = new Container();
   private edgeLayer = new Graphics();
   private pulseLayer = new Graphics();
   private nodeLayer = new Container();
   private layout: CanvasLayout | null = null;
-  private clusterViews: { container: Container; x: number; y: number; width: number; height: number }[] = [];
   private nodeViews: NodeView[] = [];
   private activePulses = new Map<string, ActivePulse>();
   private diffBadges = new Map<string, Text>();
-  private cullScheduled = false;
 
   private zoom = 1;
   private currentTier: ZoomTier = 'MESO';
@@ -66,52 +64,7 @@ export class BlackboxCanvas {
   private worldStartX = 0;
   private worldStartY = 0;
   private mounted = false;
-
-  private readonly clusterStyle = new TextStyle({
-    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-    fontSize: 13,
-    fontWeight: '600',
-    fill: 0x94a3b8,
-  });
-
-  private readonly macroTitleStyle = new TextStyle({
-    fontFamily: 'ui-sans-serif, system-ui, -apple-system, sans-serif',
-    fontSize: 18,
-    fontWeight: '700',
-    fill: 0xe6edf3,
-  });
-
-  private readonly titleStyle = new TextStyle({
-    fontFamily: 'ui-sans-serif, system-ui, -apple-system, sans-serif',
-    fontSize: 13,
-    fontWeight: '600',
-    fill: 0xe6edf3,
-  });
-
-  private readonly metaStyle = new TextStyle({
-    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-    fontSize: 10.5,
-    fill: 0x8b949e,
-  });
-
-  private readonly badgeStyle = new TextStyle({
-    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-    fontSize: 9.5,
-    fontWeight: '700',
-    fill: 0xffffff,
-  });
-
-  private readonly symbolStyle = new TextStyle({
-    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-    fontSize: 10.5,
-    fill: 0xc9d1d9,
-  });
-
-  private readonly symbolLineStyle = new TextStyle({
-    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-    fontSize: 9.5,
-    fill: 0x6e7681,
-  });
+  private cullScheduled = false;
 
   constructor(
     private readonly host: HTMLElement,
@@ -125,140 +78,19 @@ export class BlackboxCanvas {
 
     await this.app.init({
       resizeTo: this.host,
-      background: 0x0d1117,
+      background: 0x070709,
       antialias: true,
       autoDensity: true,
       resolution: Math.min(window.devicePixelRatio || 1, 2),
     });
 
     this.host.appendChild(this.app.canvas);
-    this.world.addChild(this.clusterLayer, this.edgeLayer, this.pulseLayer, this.nodeLayer);
+    this.world.addChild(this.nodeLayer, this.edgeLayer, this.pulseLayer);
     this.app.stage.addChild(this.world);
 
     this.app.ticker.add(() => this.tickPulses());
     this.bindInteractions();
     this.mounted = true;
-  }
-
-  public markLiveEdit(relativePath: string, addedLines: number, removedLines: number): void {
-    this.activePulses.set(relativePath, {
-      addedLines,
-      removedLines,
-      startedAt: performance.now(),
-      durationMs: PULSE_DURATION_MS,
-    });
-  }
-
-  public focusNode(relativePath: string): void {
-    if (!this.layout) {
-      return;
-    }
-    const node = this.layout.nodeByPath.get(relativePath);
-    if (!node) {
-      return;
-    }
-    const viewW = this.host.clientWidth || 800;
-    const viewH = this.host.clientHeight || 600;
-    this.zoom = Math.max(1.0, this.zoom);
-    this.world.scale.set(this.zoom);
-    this.world.position.set(
-      viewW / 2 - (node.x + node.width / 2) * this.zoom,
-      viewH / 2 - (node.y + node.height / 2) * this.zoom
-    );
-    this.updateLodTier();
-  }
-
-  private tickPulses(): void {
-    this.pulseLayer.clear();
-    if (!this.layout) {
-      return;
-    }
-
-    // Animate directional flow particles along traced edges
-    if (this.tracedPaths.size > 0 && this.showEdges) {
-      this.flowPhase = (this.flowPhase + 0.012) % 1;
-      for (const edge of this.layout.edges) {
-        if (!this.tracedPaths.has(edge.source) || !this.tracedPaths.has(edge.target)) {
-          continue;
-        }
-        const src = this.layout.nodeByPath.get(edge.source);
-        const dst = this.layout.nodeByPath.get(edge.target);
-        if (!src || !dst) {
-          continue;
-        }
-        const x1 = src.x + src.width;
-        const y1 = src.y + 36;
-        const x2 = dst.x;
-        const y2 = dst.y + 36;
-        const dx = Math.max(48, Math.abs(x2 - x1) * 0.45);
-        const color = edge.kind === 'routeCall' ? 0xf59e0b : 0x38bdf8;
-
-        for (let k = 0; k < 2; k++) {
-          const t = (this.flowPhase + k * 0.5) % 1;
-          const pt = evalCubicBezier(t, x1, y1, x1 + dx, y1, x2 - dx, y2, x2, y2);
-          this.pulseLayer.circle(pt.x, pt.y, 4.5);
-          this.pulseLayer.fill({ color, alpha: 0.95 });
-        }
-      }
-    }
-
-    if (this.activePulses.size === 0) {
-      return;
-    }
-    const now = performance.now();
-    for (const [path, pulse] of this.activePulses.entries()) {
-      const elapsed = now - pulse.startedAt;
-      if (elapsed >= pulse.durationMs) {
-        this.activePulses.delete(path);
-        const badge = this.diffBadges.get(path);
-        if (badge) {
-          badge.destroy();
-          this.diffBadges.delete(path);
-        }
-        continue;
-      }
-      const node = this.layout.nodeByPath.get(path);
-      if (!node) {
-        continue;
-      }
-      const t = elapsed / pulse.durationMs;
-      const wave = 0.5 + 0.5 * Math.sin(elapsed * 0.012);
-      const fade = 1 - t;
-      const expand = 4 + wave * 12;
-
-      this.pulseLayer.roundRect(
-        node.x - expand,
-        node.y - expand,
-        node.width + expand * 2,
-        node.height + expand * 2,
-        12 + expand * 0.4
-      );
-      this.pulseLayer.stroke({
-        color: 0x10b981,
-        width: 3 + wave * 2,
-        alpha: fade * (0.45 + wave * 0.4),
-      });
-
-      let badge = this.diffBadges.get(path);
-      const labelText = `+${pulse.addedLines} -${pulse.removedLines}`;
-      if (!badge) {
-        badge = new Text({
-          text: labelText,
-          style: new TextStyle({
-            fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-            fontSize: 11,
-            fontWeight: '700',
-            fill: 0x34d399,
-          }),
-        });
-        this.nodeLayer.addChild(badge);
-        this.diffBadges.set(path, badge);
-      } else {
-        badge.text = labelText;
-      }
-      badge.position.set(node.x + node.width - badge.width - 8, node.y - 18);
-      badge.alpha = fade;
-    }
   }
 
   public setGraph(nodes: GraphNode[], edges: GraphEdge[]): void {
@@ -291,43 +123,61 @@ export class BlackboxCanvas {
     this.redrawEdges();
   }
 
+  public markLiveEdit(relativePath: string, addedLines: number, removedLines: number): void {
+    this.activePulses.set(relativePath, {
+      addedLines,
+      removedLines,
+      startedAt: performance.now(),
+      durationMs: PULSE_DURATION_MS,
+    });
+  }
+
+  public focusNode(relativePath: string): void {
+    if (!this.layout) {
+      return;
+    }
+    const node = this.layout.nodeByPath.get(relativePath);
+    if (!node) {
+      return;
+    }
+    const viewW = this.host.clientWidth || 800;
+    const viewH = this.host.clientHeight || 600;
+    this.zoom = Math.max(0.95, this.zoom);
+    this.world.scale.set(this.zoom);
+    this.world.position.set(
+      viewW / 2 - (node.x + node.width / 2) * this.zoom,
+      viewH / 2 - (node.y + Math.min(node.height / 2, 220)) * this.zoom
+    );
+    this.updateLodTier();
+  }
+
   public focusFirstMatch(): void {
     if (!this.layout || !this.searchQuery) {
       return;
     }
     const match = this.layout.nodes.find((n) => this.matchesSearch(n.data));
-    if (!match) {
-      return;
+    if (match) {
+      this.focusNode(match.data.file.relativePath);
     }
-    const viewW = this.host.clientWidth || 800;
-    const viewH = this.host.clientHeight || 600;
-    this.zoom = Math.max(1.05, this.zoom);
-    this.world.scale.set(this.zoom);
-    this.world.position.set(
-      viewW / 2 - (match.x + match.width / 2) * this.zoom,
-      viewH / 2 - (match.y + match.height / 2) * this.zoom
-    );
-    this.updateLodTier();
   }
 
   public fitToView(): void {
     if (!this.layout || !this.mounted) {
       return;
     }
-
     const { minX, minY, maxX, maxY } = this.layout.bounds;
     const contentW = Math.max(1, maxX - minX);
     const contentH = Math.max(1, maxY - minY);
     const viewW = this.host.clientWidth || 800;
     const viewH = this.host.clientHeight || 600;
-    const padTop = 78;
-    const pad = 48;
+    const padTop = 70;
+    const pad = 42;
 
     const availW = Math.max(100, viewW - pad * 2);
     const availH = Math.max(100, viewH - padTop - pad);
     const targetZoom = Math.max(
       MIN_ZOOM,
-      Math.min(1.15, Math.min(availW / contentW, availH / contentH))
+      Math.min(1.0, Math.min(availW / contentW, availH / contentH))
     );
 
     this.zoom = targetZoom;
@@ -350,15 +200,7 @@ export class BlackboxCanvas {
   }
 
   private updateLodTier(): void {
-    const nextTier = this.computeTier(this.zoom);
-    if (nextTier !== this.currentTier) {
-      this.currentTier = nextTier;
-      for (const nv of this.nodeViews) {
-        nv.macroGroup.visible = nextTier === 'MACRO';
-        nv.mesoGroup.visible = nextTier !== 'MACRO';
-        nv.microGroup.visible = nextTier === 'MICRO';
-      }
-    }
+    this.currentTier = this.computeTier(this.zoom);
     this.callbacks.onZoomChange(this.zoom, this.currentTier);
     this.scheduleCull();
   }
@@ -380,16 +222,11 @@ export class BlackboxCanvas {
     }
     const viewW = this.host.clientWidth || 800;
     const viewH = this.host.clientHeight || 600;
-    const margin = 180 / Math.max(0.1, this.zoom);
+    const margin = 200 / Math.max(0.1, this.zoom);
     const minX = -this.world.position.x / this.zoom - margin;
     const minY = -this.world.position.y / this.zoom - margin;
     const maxX = (viewW - this.world.position.x) / this.zoom + margin;
     const maxY = (viewH - this.world.position.y) / this.zoom + margin;
-
-    for (const cv of this.clusterViews) {
-      cv.container.visible =
-        cv.x + cv.width >= minX && cv.x <= maxX && cv.y + cv.height >= minY && cv.y <= maxY;
-    }
 
     for (const nv of this.nodeViews) {
       const n = nv.node;
@@ -426,144 +263,127 @@ export class BlackboxCanvas {
   }
 
   private renderScene(): void {
-    this.clusterLayer.removeChildren().forEach((c) => c.destroy({ children: true }));
+    for (const nv of this.nodeViews) {
+      nv.texture.destroy(true);
+    }
     this.nodeLayer.removeChildren().forEach((c) => c.destroy({ children: true }));
     this.edgeLayer.clear();
-    this.clusterViews = [];
     this.nodeViews = [];
 
     if (!this.layout) {
       return;
     }
 
-    for (const cluster of this.layout.clusters) {
-      const container = new Container();
-      const g = new Graphics();
-      g.roundRect(cluster.x, cluster.y, cluster.width, cluster.height, 14);
-      g.fill({ color: 0x161b22, alpha: 0.72 });
-      g.stroke({ color: 0x30363d, width: 1.2 });
-      container.addChild(g);
-
-      const label = new Text({
-        text: `${cluster.label} (${cluster.nodes.length})`,
-        style: this.clusterStyle,
-      });
-      label.position.set(cluster.x + 16, cluster.y + 13);
-      container.addChild(label);
-      this.clusterLayer.addChild(container);
-      this.clusterViews.push({
-        container,
-        x: cluster.x,
-        y: cluster.y,
-        width: cluster.width,
-        height: cluster.height,
-      });
-    }
-
     for (const node of this.layout.nodes) {
-      const view = this.createNodeView(node);
+      const view = this.createCodeCardView(node);
       this.nodeViews.push(view);
       this.nodeLayer.addChild(view.container);
     }
 
-    this.redrawEdges();
     this.applyHighlightState();
+    this.redrawEdges();
   }
 
-  private createNodeView(node: LayoutNode): NodeView {
-    const { data } = node;
+  /**
+   * Renders a full syntax-highlighted file card onto a HiDPI offscreen canvas
+   * and uploads it as a single WebGL textured quad for crisp 60fps zooming.
+   */
+  private createCodeCardView(node: LayoutNode): NodeView {
+    const { data, width, height } = node;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    const offscreen = document.createElement('canvas');
+    offscreen.width = Math.round(width * dpr);
+    offscreen.height = Math.round(height * dpr);
+    const ctx = offscreen.getContext('2d')!;
+    ctx.scale(dpr, dpr);
+
+    // Clip to rounded card frame
+    ctx.save();
+    roundRectPath(ctx, 0, 0, width, height, CARD_RADIUS);
+    ctx.clip();
+
+    // Matte dark code body
+    ctx.fillStyle = '#0d0d10';
+    ctx.fillRect(0, 0, width, height);
+
+    // Subtle header bar
+    ctx.fillStyle = '#141418';
+    ctx.fillRect(0, 0, width, CARD_HEADER_HEIGHT);
+
+    // Header divider hairline
+    ctx.strokeStyle = '#232329';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, CARD_HEADER_HEIGHT + 0.5);
+    ctx.lineTo(width, CARD_HEADER_HEIGHT + 0.5);
+    ctx.stroke();
+
+    // Centered filename in header
+    ctx.fillStyle = '#e4e4e7';
+    ctx.font = `500 12.5px ui-sans-serif, system-ui, -apple-system, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const headerTitle =
+      data.file.name.length > 42 ? `${data.file.name.slice(0, 40)}…` : data.file.name;
+    ctx.fillText(headerTitle, width / 2, CARD_HEADER_HEIGHT / 2 + 0.5);
+
+    // Syntax-highlighted code lines with dimmed line numbers
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.font = `400 10.2px ${CODE_FONT}`;
+
+    const isPython = data.file.language === 'python';
+    const lines = data.previewLines.slice(0, MAX_PREVIEW_LINES);
+    const codeStartX = 40;
+
+    for (let i = 0; i < lines.length; i++) {
+      const y = CARD_HEADER_HEIGHT + CARD_PAD_Y + i * CARD_LINE_HEIGHT;
+
+      // Line number
+      ctx.fillStyle = '#3f3f46';
+      ctx.textAlign = 'right';
+      ctx.fillText(String(i + 1), 30, y);
+
+      // Tokenized code line
+      ctx.textAlign = 'left';
+      let x = codeStartX;
+      const tokens = tokenizeLine(lines[i], isPython);
+      for (const tok of tokens) {
+        if (x > width - 10) {
+          break;
+        }
+        ctx.fillStyle = tok.color;
+        ctx.fillText(tok.text, x, y);
+        x += ctx.measureText(tok.text).width;
+      }
+    }
+
+    if (data.file.lineCount > MAX_PREVIEW_LINES) {
+      const y = CARD_HEADER_HEIGHT + CARD_PAD_Y + (MAX_PREVIEW_LINES - 1) * CARD_LINE_HEIGHT;
+      ctx.fillStyle = 'rgba(13, 13, 16, 0.85)';
+      ctx.fillRect(0, y - 4, width, 24);
+      ctx.fillStyle = '#52525b';
+      ctx.textAlign = 'center';
+      ctx.fillText(`… ${data.file.lineCount - MAX_PREVIEW_LINES} more lines`, width / 2, y);
+    }
+
+    ctx.restore();
+
+    const texture = Texture.from(offscreen);
+    const sprite = new Sprite(texture);
+    sprite.width = width;
+    sprite.height = height;
+
+    const border = new Graphics();
     const container = new Container();
     container.position.set(node.x, node.y);
     container.eventMode = 'static';
     container.cursor = 'pointer';
+    container.addChild(sprite, border);
 
-    const card = new Graphics();
-    container.addChild(card);
-
-    // MACRO tier: big readable filename pill
-    const macroGroup = new Container();
-    const shortName = data.file.name.length > 20 ? `${data.file.name.slice(0, 18)}…` : data.file.name;
-    const macroTitle = new Text({ text: shortName, style: this.macroTitleStyle });
-    macroTitle.position.set(16, node.height / 2 - 12);
-    macroGroup.addChild(macroTitle);
-    macroGroup.visible = this.currentTier === 'MACRO';
-    container.addChild(macroGroup);
-
-    // MESO tier: role badge, filename, meta + dependency counters
-    const mesoGroup = new Container();
-    const accent = CATEGORY_COLORS[data.file.category];
-    const isHidden = data.file.visibility === 'hiddenByDefault';
-
-    const roleLabel = CATEGORY_LABELS[data.file.category];
-    const badgeW = Math.max(34, roleLabel.length * 6.8 + 12);
-    const badgeBg = new Graphics();
-    badgeBg.roundRect(14, 12, badgeW, 16, 4);
-    badgeBg.fill({ color: accent, alpha: isHidden ? 0.35 : 0.9 });
-    mesoGroup.addChild(badgeBg);
-
-    const badgeText = new Text({ text: roleLabel, style: this.badgeStyle });
-    badgeText.position.set(20, 14);
-    mesoGroup.addChild(badgeText);
-
-    if (data.incomingCount > 0 || data.outgoingCount > 0) {
-      const depText = new Text({
-        text: `←${data.incomingCount}  ${data.outgoingCount}→`,
-        style: this.metaStyle,
-      });
-      depText.position.set(node.width - 78, 13);
-      mesoGroup.addChild(depText);
-    }
-
-    const displayName =
-      data.file.name.length > 28 ? `${data.file.name.slice(0, 26)}…` : data.file.name;
-    const title = new Text({ text: displayName, style: this.titleStyle });
-    title.position.set(14, 34);
-    mesoGroup.addChild(title);
-
-    const meta = new Text({
-      text: `${data.file.language} • ${data.file.lineCount}L • ${data.symbols.length} sym`,
-      style: this.metaStyle,
-    });
-    meta.position.set(14, 54);
-    mesoGroup.addChild(meta);
-
-    mesoGroup.visible = this.currentTier !== 'MACRO';
-    container.addChild(mesoGroup);
-
-    // MICRO tier: AST symbols outline inside card
-    const microGroup = new Container();
-    const visibleSyms = data.symbols.slice(0, MAX_VISIBLE_SYMBOLS);
-    if (visibleSyms.length > 0) {
-      const divider = new Graphics();
-      divider.moveTo(12, 76);
-      divider.lineTo(node.width - 12, 76);
-      divider.stroke({ color: 0x30363d, width: 1 });
-      microGroup.addChild(divider);
-
-      visibleSyms.forEach((sym, i) => {
-        const y = 82 + i * 17;
-        const glyph = SYMBOL_GLYPHS[sym.kind] ?? '•';
-        const symName = sym.name.length > 22 ? `${sym.name.slice(0, 20)}…` : sym.name;
-        const symLabel = new Text({
-          text: `${glyph} ${symName}`,
-          style: this.symbolStyle,
-        });
-        symLabel.position.set(14, y);
-        microGroup.addChild(symLabel);
-
-        const lineLabel = new Text({
-          text: `:${sym.startLine}`,
-          style: this.symbolLineStyle,
-        });
-        lineLabel.position.set(node.width - 44, y + 1);
-        microGroup.addChild(lineLabel);
-      });
-    }
-    microGroup.visible = this.currentTier === 'MICRO';
-    container.addChild(microGroup);
-
-    const view: NodeView = { node, container, card, macroGroup, mesoGroup, microGroup };
-    this.drawCard(view, false, false);
+    const view: NodeView = { node, container, border, texture };
+    this.drawBorder(view, false, false, false);
 
     container.on('pointerover', () => {
       this.hoveredPath = data.file.relativePath;
@@ -586,26 +406,20 @@ export class BlackboxCanvas {
     return view;
   }
 
-  private drawCard(view: NodeView, highlighted: boolean, dimmed: boolean): void {
-    const { node, card } = view;
-    const accent = CATEGORY_COLORS[node.data.file.category];
-    const isHidden = node.data.file.visibility === 'hiddenByDefault';
-
-    card.clear();
-    card.roundRect(0, 0, node.width, node.height, 8);
-    card.fill({
-      color: highlighted ? 0x1f2937 : 0x0f141b,
-      alpha: isHidden ? 0.6 : 0.98,
+  private drawBorder(
+    view: NodeView,
+    active: boolean,
+    dimmed: boolean,
+    inTrace: boolean
+  ): void {
+    const { node, border } = view;
+    border.clear();
+    border.roundRect(0, 0, node.width, node.height, CARD_RADIUS);
+    border.stroke({
+      color: inTrace ? 0x38bdf8 : active ? 0x52525b : 0x26262b,
+      width: inTrace ? 1.8 : active ? 1.35 : 1,
     });
-    card.stroke({
-      color: highlighted ? accent : 0x30363d,
-      width: highlighted ? 2.2 : 1,
-    });
-
-    card.roundRect(0, 0, 4.5, node.height, 2);
-    card.fill({ color: accent, alpha: isHidden ? 0.45 : 1 });
-
-    view.container.alpha = dimmed ? 0.2 : 1;
+    view.container.alpha = dimmed ? 0.22 : 1;
   }
 
   private applyHighlightState(): void {
@@ -617,17 +431,38 @@ export class BlackboxCanvas {
       const path = view.node.data.file.relativePath;
       if (hasTrace) {
         const inTrace = this.tracedPaths.has(path);
-        this.drawCard(view, inTrace, !inTrace);
+        this.drawBorder(view, inTrace, !inTrace, inTrace);
       } else if (hasHover) {
         const connected = this.isConnectedToHovered(path);
-        this.drawCard(view, connected, !connected);
+        this.drawBorder(view, connected, !connected, false);
       } else if (hasSearch) {
         const match = this.matchesSearch(view.node.data);
-        this.drawCard(view, match, !match);
+        this.drawBorder(view, match, !match, false);
       } else {
-        this.drawCard(view, false, false);
+        this.drawBorder(view, false, false, false);
       }
     }
+  }
+
+  private edgeEndpoints(edge: GraphEdge, src: LayoutNode, dst: LayoutNode) {
+    const clampedLine = Math.max(1, Math.min(edge.line || 1, MAX_PREVIEW_LINES));
+    const srcY = Math.min(
+      src.y + src.height - 14,
+      src.y + CARD_HEADER_HEIGHT + CARD_PAD_Y + (clampedLine - 0.5) * CARD_LINE_HEIGHT
+    );
+    const dstY = dst.y + CARD_HEADER_HEIGHT / 2;
+
+    const srcCenterX = src.x + src.width / 2;
+    const dstCenterX = dst.x + dst.width / 2;
+    const goingRight = dstCenterX >= srcCenterX;
+
+    const x1 = goingRight ? src.x + src.width : src.x;
+    const x2 = goingRight ? dst.x : dst.x + dst.width;
+    const curve = Math.max(58, Math.abs(x2 - x1) * 0.48);
+    const cx1 = goingRight ? x1 + curve : x1 - curve;
+    const cx2 = goingRight ? x2 - curve : x2 + curve;
+
+    return { x1, y1: srcY, cx1, cy1: srcY, cx2, cy2: dstY, x2, y2: dstY };
   }
 
   private redrawEdges(): void {
@@ -641,11 +476,11 @@ export class BlackboxCanvas {
 
     const viewW = this.host.clientWidth || 800;
     const viewH = this.host.clientHeight || 600;
-    const cullMargin = 200 / Math.max(0.1, this.zoom);
-    const viewMinX = -this.world.position.x / this.zoom - cullMargin;
-    const viewMinY = -this.world.position.y / this.zoom - cullMargin;
-    const viewMaxX = (viewW - this.world.position.x) / this.zoom + cullMargin;
-    const viewMaxY = (viewH - this.world.position.y) / this.zoom + cullMargin;
+    const margin = 220 / Math.max(0.1, this.zoom);
+    const viewMinX = -this.world.position.x / this.zoom - margin;
+    const viewMinY = -this.world.position.y / this.zoom - margin;
+    const viewMaxX = (viewW - this.world.position.x) / this.zoom + margin;
+    const viewMaxY = (viewH - this.world.position.y) / this.zoom + margin;
 
     for (const edge of this.layout.edges) {
       const src = this.layout.nodeByPath.get(edge.source);
@@ -655,58 +490,149 @@ export class BlackboxCanvas {
       }
 
       const isRoute = edge.kind === 'routeCall';
-      const inTrace = hasTrace && this.tracedPaths.has(edge.source) && this.tracedPaths.has(edge.target);
+      const inTrace =
+        hasTrace && this.tracedPaths.has(edge.source) && this.tracedPaths.has(edge.target);
 
-      // Skip edges completely outside the viewport unless part of an active trace spotlight
       if (!inTrace) {
         const srcVis =
-          src.x + src.width >= viewMinX && src.x <= viewMaxX && src.y + src.height >= viewMinY && src.y <= viewMaxY;
+          src.x + src.width >= viewMinX &&
+          src.x <= viewMaxX &&
+          src.y + src.height >= viewMinY &&
+          src.y <= viewMaxY;
         const dstVis =
-          dst.x + dst.width >= viewMinX && dst.x <= viewMaxX && dst.y + dst.height >= viewMinY && dst.y <= viewMaxY;
+          dst.x + dst.width >= viewMinX &&
+          dst.x <= viewMaxX &&
+          dst.y + dst.height >= viewMinY &&
+          dst.y <= viewMaxY;
         if (!srcVis && !dstVis) {
           continue;
         }
       }
-      const isActive =
-        inTrace ||
-        (!hasTrace && hasHover && (edge.source === this.hoveredPath || edge.target === this.hoveredPath));
-      const isOutgoing = hasHover && edge.source === this.hoveredPath;
 
-      const x1 = src.x + src.width;
-      const y1 = src.y + 36;
-      const x2 = dst.x;
-      const y2 = dst.y + 36;
-      const dx = Math.max(48, Math.abs(x2 - x1) * 0.45);
+      const isHoverActive =
+        !hasTrace && hasHover && (edge.source === this.hoveredPath || edge.target === this.hoveredPath);
 
-      let color = isRoute ? 0xf59e0b : 0x475569;
-      let alpha = isRoute ? 0.72 : 0.4;
-      let width = isRoute ? 2.0 : 1.25;
+      let color = isRoute ? 0xd97706 : 0x52525b;
+      let alpha = isRoute ? 0.68 : 0.55;
+      let width = isRoute ? 1.5 : 1.05;
 
       if (hasTrace) {
         if (inTrace) {
-          color = isRoute ? 0xf59e0b : 0x38bdf8;
-          alpha = 0.98;
-          width = isRoute ? 3.2 : 2.6;
-        } else {
-          alpha = 0.06;
-        }
-      } else if (hasHover) {
-        if (isActive) {
-          color = isRoute ? 0xf59e0b : isOutgoing ? 0x38bdf8 : 0xf59e0b;
+          color = isRoute ? 0xfbbf24 : 0x38bdf8;
           alpha = 0.95;
-          width = 2.4;
+          width = isRoute ? 2.4 : 1.9;
         } else {
           alpha = 0.08;
         }
+      } else if (hasHover) {
+        if (isHoverActive) {
+          color = isRoute ? 0xfbbf24 : 0xa1a1aa;
+          alpha = 0.95;
+          width = 1.65;
+        } else {
+          alpha = 0.12;
+        }
       }
 
-      this.edgeLayer.moveTo(x1, y1);
-      this.edgeLayer.bezierCurveTo(x1 + dx, y1, x2 - dx, y2, x2, y2);
+      const ep = this.edgeEndpoints(edge, src, dst);
+      this.edgeLayer.moveTo(ep.x1, ep.y1);
+      this.edgeLayer.bezierCurveTo(ep.cx1, ep.cy1, ep.cx2, ep.cy2, ep.x2, ep.y2);
       this.edgeLayer.stroke({ color, width, alpha });
 
-      // Small directional arrowhead at target
-      this.edgeLayer.poly([x2, y2, x2 - 7, y2 - 4, x2 - 7, y2 + 4]);
+      // Subtle connector port dots at exact source line and target header
+      this.edgeLayer.circle(ep.x1, ep.y1, 2.8);
+      this.edgeLayer.fill({ color: 0x141418, alpha });
+      this.edgeLayer.stroke({ color, width: 1.1, alpha });
+
+      this.edgeLayer.circle(ep.x2, ep.y2, 2.8);
       this.edgeLayer.fill({ color, alpha });
+    }
+  }
+
+  private tickPulses(): void {
+    this.pulseLayer.clear();
+    if (!this.layout) {
+      return;
+    }
+
+    if (this.tracedPaths.size > 0 && this.showEdges) {
+      this.flowPhase = (this.flowPhase + 0.011) % 1;
+      for (const edge of this.layout.edges) {
+        if (!this.tracedPaths.has(edge.source) || !this.tracedPaths.has(edge.target)) {
+          continue;
+        }
+        const src = this.layout.nodeByPath.get(edge.source);
+        const dst = this.layout.nodeByPath.get(edge.target);
+        if (!src || !dst) {
+          continue;
+        }
+        const ep = this.edgeEndpoints(edge, src, dst);
+        const color = edge.kind === 'routeCall' ? 0xfbbf24 : 0x38bdf8;
+        for (let k = 0; k < 2; k++) {
+          const t = (this.flowPhase + k * 0.5) % 1;
+          const pt = evalCubicBezier(t, ep.x1, ep.y1, ep.cx1, ep.cy1, ep.cx2, ep.cy2, ep.x2, ep.y2);
+          this.pulseLayer.circle(pt.x, pt.y, 4);
+          this.pulseLayer.fill({ color, alpha: 0.95 });
+        }
+      }
+    }
+
+    if (this.activePulses.size === 0) {
+      return;
+    }
+    const now = performance.now();
+    for (const [path, pulse] of this.activePulses.entries()) {
+      const elapsed = now - pulse.startedAt;
+      if (elapsed >= pulse.durationMs) {
+        this.activePulses.delete(path);
+        const badge = this.diffBadges.get(path);
+        if (badge) {
+          badge.destroy();
+          this.diffBadges.delete(path);
+        }
+        continue;
+      }
+      const node = this.layout.nodeByPath.get(path);
+      if (!node) {
+        continue;
+      }
+      const t = elapsed / pulse.durationMs;
+      const wave = 0.5 + 0.5 * Math.sin(elapsed * 0.012);
+      const fade = 1 - t;
+      const expand = 3 + wave * 10;
+
+      this.pulseLayer.roundRect(
+        node.x - expand,
+        node.y - expand,
+        node.width + expand * 2,
+        node.height + expand * 2,
+        CARD_RADIUS + expand * 0.4
+      );
+      this.pulseLayer.stroke({
+        color: 0x10b981,
+        width: 2.5 + wave * 1.5,
+        alpha: fade * (0.45 + wave * 0.4),
+      });
+
+      let badge = this.diffBadges.get(path);
+      const labelText = `+${pulse.addedLines} -${pulse.removedLines}`;
+      if (!badge) {
+        badge = new Text({
+          text: labelText,
+          style: new TextStyle({
+            fontFamily: CODE_FONT,
+            fontSize: 11,
+            fontWeight: '700',
+            fill: 0x34d399,
+          }),
+        });
+        this.nodeLayer.addChild(badge);
+        this.diffBadges.set(path, badge);
+      } else {
+        badge.text = labelText;
+      }
+      badge.position.set(node.x + node.width - badge.width - 8, node.y - 18);
+      badge.alpha = fade;
     }
   }
 
@@ -774,6 +700,27 @@ export class BlackboxCanvas {
       }
     });
   }
+}
+
+function roundRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+): void {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
 }
 
 function evalCubicBezier(

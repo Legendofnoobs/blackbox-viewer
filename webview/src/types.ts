@@ -78,6 +78,7 @@ export interface GraphNode {
   file: ScannedFile;
   symbols: SymbolInfo[];
   imports: string[];
+  previewLines: string[];
   outgoingCount: number;
   incomingCount: number;
 }
