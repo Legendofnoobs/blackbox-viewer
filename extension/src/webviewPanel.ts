@@ -20,6 +20,7 @@ type WebviewMessage =
   | { type: 'blast:request'; fromPath: string; includeHidden: boolean }
   | { type: 'symbol:explode'; filePath: string }
   | { type: 'flow:save'; name: string; fromPath: string; mode: 'forward' | 'blast' }
+  | { type: 'flow:delete'; name: string }
   | { type: 'note:set'; relativePath: string; note: string }
   | { type: 'runtime:toggle'; enabled: boolean };
 
@@ -294,6 +295,11 @@ export class BlackboxWebviewPanel {
           fromPath: msg.fromPath,
           mode: msg.mode,
         });
+        this.panel.webview.postMessage({ type: 'workspace:metadata', payload: updated });
+        break;
+      }
+      case 'flow:delete': {
+        const updated = this.metadataStore.deleteFlow(msg.name);
         this.panel.webview.postMessage({ type: 'workspace:metadata', payload: updated });
         break;
       }
