@@ -115,7 +115,27 @@ export class DocumentSyncManager implements vscode.Disposable {
     };
 
     this.watcher.onDidChange(onDiskChange);
-    this.watcher.onDidCreate(onDiskChange);
+    this.watcher.onDidCreate((uri) => {
+      onDiskChange(uri);
+      const rel = this.toRelativePosix(uri.fsPath);
+      if (rel && !this.isNoisePath(rel)) {
+        this.postToWebview({
+          type: 'graph:stale',
+          payload: { reason: 'create', relativePath: rel },
+        });
+      }
+    });
+    this.watcher.onDidDelete((uri) => {
+      const rel = this.toRelativePosix(uri.fsPath);
+      if (!rel || this.isNoisePath(rel)) {
+        return;
+      }
+      this.lastSnapshots.delete(rel);
+      this.postToWebview({
+        type: 'graph:stale',
+        payload: { reason: 'delete', relativePath: rel },
+      });
+    });
   }
 
   private emitLiveEdit(

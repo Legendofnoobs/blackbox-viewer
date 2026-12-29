@@ -87,6 +87,23 @@ export class BlackboxWebviewPanel {
     this.panel.webview.html = this.getHtml();
 
     this.panel.onDidDispose(() => this.dispose(), null, this.disposables);
+    vscode.window.onDidChangeActiveTextEditor(
+      (editor) => {
+        if (!editor || editor.document.uri.scheme !== 'file' || !this.currentRoot) {
+          return;
+        }
+        const rel = path.relative(this.currentRoot, editor.document.uri.fsPath).split(path.sep).join('/');
+        if (!rel || rel.startsWith('..')) {
+          return;
+        }
+        this.panel.webview.postMessage({
+          type: 'editor:active',
+          payload: { relativePath: rel },
+        });
+      },
+      null,
+      this.disposables
+    );
     this.panel.onDidChangeViewState(
       (e) => {
         if (e.webviewPanel.visible) {
