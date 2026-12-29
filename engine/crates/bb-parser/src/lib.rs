@@ -63,6 +63,7 @@ pub fn supports_language(language: Language) -> bool {
 
 /// Parse an in-memory source string using the appropriate Tree-sitter grammar (or HTML extractor).
 pub fn parse_source(source: &str, language: Language, label: &str) -> Result<ParsedFile, ParseError> {
+    let source = source.strip_prefix('\u{FEFF}').unwrap_or(source);
     if language == Language::Html {
         return Ok(extract_html_scripts(source));
     }
@@ -110,6 +111,114 @@ pub fn parse_source(source: &str, language: Language, label: &str) -> Result<Par
     }
 
     Ok(parsed)
+}
+
+/// Extracts intra-file call targets (identifier, member, or JSX tag) using Tree-sitter AST nodes
+/// so comments and string literals never produce false edges.
+pub fn extract_call_sites(source: &str, language: Language) -> Vec<(String, u32)> {
+    let source = source.strip_prefix('\u{FEFF}').unwrap_or(source);
+    let ts_lang = match language {
+        Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+        Language::JavaScript | Language::Jsx => tree_sitter_javascript::LANGUAGE.into(),
+        Language::Python => tree_sitter_python::LANGUAGE.into(),
+        Language::Rust => tree_sitter_rust::LANGUAGE.into(),
+        _ => return Vec::new(),
+    };
+
+    let mut parser = Parser::new();
+    if parser.set_language(&ts_lang).is_err() {
+        return Vec::new();
+    }
+    let Some(tree) = parser.parse(source, None) else {
+        return Vec::new();
+    };
+    let mut sites = Vec::new();
+    collect_call_sites(tree.root_node(), source.as_bytes(), language, &mut sites);
+    sites
+}
+
+fn collect_call_sites(node: Node, source: &[u8], language: Language, out: &mut Vec<(String, u32)>) {
+    let kind = node.kind();
+    match language {
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
+            if kind == "call_expression" {
+                if let Some(func) = node.child_by_field_name("function") {
+                    let name = match func.kind() {
+                        "identifier" => Some(node_text(func, source)),
+                        "member_expression" => func
+                            .child_by_field_name("property")
+                            .map(|p| node_text(p, source)),
+                        _ => None,
+                    };
+                    if let Some(n) = name.filter(|s| s.len() >= 2) {
+                        out.push((n.to_string(), func.start_position().row as u32 + 1));
+                    }
+                }
+            } else if matches!(kind, "jsx_opening_element" | "jsx_self_closing_element") {
+                if let Some(name_node) = node.child_by_field_name("name") {
+                    let name = node_text(name_node, source);
+                    let root = name.split('.').next().unwrap_or(name);
+                    if root.len() >= 2 && is_pascal_case(root) {
+                        out.push((root.to_string(), name_node.start_position().row as u32 + 1));
+                    }
+                }
+            }
+        }
+        Language::Python => {
+            if kind == "call" {
+                if let Some(func) = node.child_by_field_name("function") {
+                    let name = match func.kind() {
+                        "identifier" => Some(node_text(func, source)),
+                        "attribute" => func
+                            .child_by_field_name("attribute")
+                            .map(|p| node_text(p, source)),
+                        _ => None,
+                    };
+                    if let Some(n) = name.filter(|s| s.len() >= 2) {
+                        out.push((n.to_string(), func.start_position().row as u32 + 1));
+                    }
+                }
+            }
+        }
+        Language::Rust => {
+            if kind == "call_expression" {
+                if let Some(func) = node.child_by_field_name("function") {
+                    let name = match func.kind() {
+                        "identifier" => Some(node_text(func, source)),
+                        "field_expression" => func
+                            .child_by_field_name("field")
+                            .map(|p| node_text(p, source)),
+                        "scoped_identifier" => func
+                            .child_by_field_name("name")
+                            .map(|p| node_text(p, source)),
+                        "generic_function" => func
+                            .child_by_field_name("function")
+                            .and_then(|f| match f.kind() {
+                                "identifier" => Some(node_text(f, source)),
+                                "field_expression" => f
+                                    .child_by_field_name("field")
+                                    .map(|p| node_text(p, source)),
+                                "scoped_identifier" => f
+                                    .child_by_field_name("name")
+                                    .map(|p| node_text(p, source)),
+                                _ => None,
+                            }),
+                        _ => None,
+                    };
+                    if let Some(n) = name.filter(|s| s.len() >= 2) {
+                        out.push((n.to_string(), func.start_position().row as u32 + 1));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_call_sites(child, source, language, out);
+    }
 }
 
 fn extract_html_scripts(source: &str) -> ParsedFile {

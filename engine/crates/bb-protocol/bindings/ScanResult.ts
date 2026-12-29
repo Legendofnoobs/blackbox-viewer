@@ -5,4 +5,4 @@ import type { ScannedFile } from "./ScannedFile";
 /**
  * Result payload for `repo/scan`.
  */
-export type ScanResult = { rootPath: string, files: Array<ScannedFile>, stats: ScanStats, };
+export type ScanResult = { rootPath: string, files: Array<ScannedFile>, stats: ScanStats, warnings: Array<string>, };

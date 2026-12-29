@@ -98,6 +98,19 @@ pub struct ScanResult {
     pub root_path: String,
     pub files: Vec<ScannedFile>,
     pub stats: ScanStats,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Parameters for `repo/updateFile` and `repo/removeFile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct FileMutationParams {
+    pub root_path: String,
+    pub file_path: String,
+    #[serde(default)]
+    pub include_hidden: bool,
 }
 
 /// Parameters for `repo/scan`.
@@ -218,6 +231,8 @@ pub struct GraphResult {
     pub edges: Vec<GraphEdge>,
     pub routes: Vec<HttpEndpoint>,
     pub stats: GraphStats,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// HTTP verb normalized for cross-stack route matching.
