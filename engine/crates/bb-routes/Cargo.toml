@@ -1,0 +1,9 @@
+[package]
+name = "bb-routes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bb-protocol.workspace = true
+regex.workspace = true
