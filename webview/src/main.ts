@@ -3,7 +3,7 @@ import { BlackboxCanvas, type ZoomTier } from './canvas';
 import { EditorPortal } from './editorPortal';
 import { CanvasMinimap } from './minimap';
 import type { LayoutMode } from './layout';
-import type { HostMessage, TraceResult } from './types';
+import type { BlastRadiusResult, HostMessage, TraceResult } from './types';
 
 declare function acquireVsCodeApi(): {
   postMessage: (msg: unknown) => void;
@@ -14,10 +14,13 @@ const vscode = acquireVsCodeApi();
 const canvasRoot = document.getElementById('canvas-root')!;
 const nodeActions = document.getElementById('node-actions')!;
 const naTrace = document.getElementById('na-trace')!;
+const naImpact = document.getElementById('na-impact')!;
 const naFold = document.getElementById('na-fold')!;
 const naFocus = document.getElementById('na-focus')!;
 const naSplit = document.getElementById('na-split')!;
 const minimapCanvas = document.getElementById('minimap') as HTMLCanvasElement;
+const toggleChanged = document.getElementById('toggle-changed') as HTMLInputElement;
+const toggleHeatmap = document.getElementById('toggle-heatmap') as HTMLInputElement;
 const toggleFold = document.getElementById('toggle-fold') as HTMLInputElement;
 const editorPortalRoot = document.getElementById('editor-portal')!;
 const engineBadge = document.getElementById('engine-badge')!;
@@ -148,6 +151,18 @@ naTrace.addEventListener('click', (e) => {
   });
 });
 
+naImpact.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (!hoveredActionPath) {
+    return;
+  }
+  vscode.postMessage({
+    type: 'blast:request',
+    fromPath: hoveredActionPath,
+    includeHidden: toggleHidden.checked,
+  });
+});
+
 naFold.addEventListener('click', (e) => {
   e.stopPropagation();
   if (!hoveredActionPath) {
@@ -226,6 +241,54 @@ function renderTraceBar(trace: TraceResult): void {
   traceBar.classList.remove('hidden');
 }
 
+function renderBlastBar(blast: BlastRadiusResult): void {
+  traceBar.innerHTML = '';
+  if (blast.steps.length === 0) {
+    traceBar.classList.add('hidden');
+    canvas.clearTrace();
+    return;
+  }
+
+  canvas.setTracedPaths(
+    blast.steps.map((s) => s.filePath),
+    'blast'
+  );
+
+  const summary = document.createElement('span');
+  summary.className = 'trace-summary';
+  summary.textContent = `Impact: ${blast.summary.totalFiles} files · ${blast.summary.routes} routes · ${blast.summary.uiComponents} UI`;
+  traceBar.appendChild(summary);
+
+  blast.steps.forEach((step, idx) => {
+    if (idx > 0) {
+      const arrow = document.createElement('span');
+      arrow.className = 'trace-arrow';
+      arrow.textContent = '◂';
+      traceBar.appendChild(arrow);
+    }
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'trace-step impact-step';
+    btn.textContent = step.filePath.split('/').pop() ?? step.filePath;
+    btn.title = `${step.filePath} (${step.role})`;
+    btn.addEventListener('click', () => {
+      canvas.focusNode(step.filePath);
+    });
+    traceBar.appendChild(btn);
+  });
+
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'trace-close';
+  closeBtn.textContent = '×';
+  closeBtn.addEventListener('click', () => {
+    traceBar.classList.add('hidden');
+    canvas.clearTrace();
+  });
+  traceBar.appendChild(closeBtn);
+  traceBar.classList.remove('hidden');
+}
+
 window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
   const msg = event.data;
   if (!msg) {
@@ -269,6 +332,10 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
     }
     case 'trace:result': {
       renderTraceBar(msg.payload);
+      break;
+    }
+    case 'blast:result': {
+      renderBlastBar(msg.payload);
       break;
     }
     case 'canvas:restoreCamera': {
@@ -318,6 +385,14 @@ searchInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
     canvas.focusFirstMatch();
   }
+});
+
+toggleChanged.addEventListener('change', () => {
+  canvas.setChangedOnly(toggleChanged.checked);
+});
+
+toggleHeatmap.addEventListener('change', () => {
+  canvas.setHeatmapMode(toggleHeatmap.checked);
 });
 
 toggleFold.addEventListener('change', () => {

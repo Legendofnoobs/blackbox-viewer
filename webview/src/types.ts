@@ -61,6 +61,7 @@ export interface GraphEdge {
   kind: EdgeKind;
   label: string;
   line: number;
+  isCycleEdge: boolean;
 }
 
 export interface ScannedFile {
@@ -81,6 +82,11 @@ export interface GraphNode {
   previewLines: string[];
   outgoingCount: number;
   incomingCount: number;
+  inCycle: boolean;
+  isHub: boolean;
+  isUnreferenced: boolean;
+  churnCount: number;
+  gitStatus: string | null;
 }
 
 export interface GraphStats {
@@ -124,6 +130,19 @@ export interface TraceResult {
   originPath: string;
   steps: TraceStep[];
   matchedRoute: HttpEndpoint | null;
+}
+
+export interface BlastRadiusSummary {
+  totalFiles: number;
+  uiComponents: number;
+  apiClients: number;
+  routes: number;
+}
+
+export interface BlastRadiusResult {
+  targetPath: string;
+  steps: TraceStep[];
+  summary: BlastRadiusSummary;
 }
 
 export interface PingResult {
@@ -174,5 +193,6 @@ export type HostMessage =
   | { type: 'live:edit'; payload: LiveEditPayload }
   | { type: 'diagnostics:update'; payload: FileDiagnosticsPayload[] }
   | { type: 'trace:result'; payload: TraceResult }
+  | { type: 'blast:result'; payload: BlastRadiusResult }
   | { type: 'canvas:restoreCamera' }
   | { type: 'engine:error'; payload: { message: string } };

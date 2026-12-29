@@ -156,6 +156,9 @@ export class BlackboxCanvas {
   private hoveredLine: number | null = null;
   private focusedNeighborPath: string | null = null;
   private tracedPaths = new Set<string>();
+  private traceMode: 'forward' | 'blast' = 'forward';
+  private changedOnly = false;
+  private heatmapMode = false;
   private searchQuery = '';
   private flowPhase = 0;
   private isDragging = false;
@@ -293,12 +296,24 @@ export class BlackboxCanvas {
     this.redrawEdges();
   }
 
-  public setTracedPaths(paths: string[]): void {
+  public setTracedPaths(paths: string[], mode: 'forward' | 'blast' = 'forward'): void {
     this.tracedPaths = new Set(paths);
+    this.traceMode = mode;
     this.focusedNeighborPath = null;
     this.applyHighlightState();
     this.redrawEdges();
     this.emitMinimap();
+  }
+
+  public setChangedOnly(enabled: boolean): void {
+    this.changedOnly = enabled;
+    this.applyHighlightState();
+    this.redrawEdges();
+  }
+
+  public setHeatmapMode(enabled: boolean): void {
+    this.heatmapMode = enabled;
+    this.applyHighlightState();
   }
 
   public clearTrace(): void {
@@ -1122,7 +1137,21 @@ export class BlackboxCanvas {
     ctx.textBaseline = 'middle';
     ctx.font = `500 9.5px ${CODE_FONT}`;
     ctx.fillStyle = '#71717a';
-    const statsText = `← ${data.incomingCount} in  ·  ${data.outgoingCount} out →   ${data.symbols.length} sym   ${data.file.lineCount}L`;
+    const healthParts: string[] = [];
+    if (data.gitStatus) {
+      healthParts.push(data.gitStatus);
+    }
+    if (data.inCycle) {
+      healthParts.push('⟳cycle');
+    }
+    if (data.isHub) {
+      healthParts.push('◎hub');
+    }
+    if (data.isUnreferenced) {
+      healthParts.push('∅unused');
+    }
+    const healthSuffix = healthParts.length > 0 ? `   ${healthParts.join(' ')}` : '';
+    const statsText = `←${data.incomingCount} ${data.outgoingCount}→  ${data.symbols.length}s  ${data.file.lineCount}L${healthSuffix}`;
     ctx.fillText(statsText, 12, footerY + CARD_FOOTER_HEIGHT / 2 + 0.5);
 
     // Footer RIGHT: route endpoint pill if defined in this file
@@ -1171,14 +1200,29 @@ export class BlackboxCanvas {
     const diag = this.diagnosticsByFile.get(node.data.file.relativePath);
     const hasError = (diag?.errorCount ?? 0) > 0;
     const accent = ROLE_ACCENTS[node.data.file.category] ?? 0x52525b;
+    const traceColor = this.traceMode === 'blast' ? 0xfb7185 : 0x38bdf8;
+    const churn = node.data.churnCount;
+    const heatColor =
+      churn >= 6 ? 0xef4444 : churn >= 3 ? 0xf59e0b : churn >= 1 ? 0x38bdf8 : 0x26262e;
+
     border.clear();
     border.roundRect(0, 0, node.width, node.height, CARD_RADIUS);
     border.stroke({
-      color: inTrace ? 0x38bdf8 : hasError ? 0xef4444 : active ? accent : 0x26262e,
-      width: inTrace ? 1.8 : hasError ? 1.35 : active ? 1.35 : 1,
-      alpha: inTrace ? 0.95 : hasError ? 0.72 : active ? 0.8 : 1,
+      color: inTrace
+        ? traceColor
+        : hasError
+          ? 0xef4444
+          : this.heatmapMode
+            ? heatColor
+            : node.data.inCycle
+              ? 0xf43f5e
+              : active
+                ? accent
+                : 0x26262e,
+      width: inTrace ? 1.8 : hasError || node.data.inCycle ? 1.4 : active || this.heatmapMode ? 1.35 : 1,
+      alpha: inTrace ? 0.95 : hasError ? 0.78 : active || this.heatmapMode ? 0.85 : 1,
     });
-    view.container.alpha = dimmed ? 0.2 : 1;
+    view.container.alpha = dimmed ? 0.18 : 1;
   }
 
   private applyHighlightState(): void {
@@ -1191,6 +1235,9 @@ export class BlackboxCanvas {
       if (hasTrace) {
         const inTrace = this.tracedPaths.has(path);
         this.drawBorder(view, inTrace, !inTrace, inTrace);
+      } else if (this.changedOnly) {
+        const changed = view.node.data.gitStatus !== null;
+        this.drawBorder(view, changed, !changed, false);
       } else if (anchor) {
         const connected = this.isConnectedTo(anchor, path);
         this.drawBorder(view, connected, !connected, false);
@@ -1285,13 +1332,14 @@ export class BlackboxCanvas {
           (e) => e.source === this.hoveredPath && e.line === this.hoveredLine
         );
 
-      let color = isRoute ? 0xd97706 : 0x52525b;
-      let alpha = isRoute ? 0.68 : 0.52;
-      let width = isRoute ? 1.5 : 1.05;
+      let color = edge.isCycleEdge ? 0xf43f5e : isRoute ? 0xd97706 : 0x52525b;
+      let alpha = edge.isCycleEdge ? 0.85 : isRoute ? 0.68 : 0.52;
+      let width = edge.isCycleEdge ? 1.7 : isRoute ? 1.5 : 1.05;
 
       if (hasTrace) {
         if (inTrace) {
-          color = isRoute ? 0xfbbf24 : 0x38bdf8;
+          color =
+            this.traceMode === 'blast' ? 0xfb7185 : isRoute ? 0xfbbf24 : 0x38bdf8;
           alpha = 0.95;
           width = isRoute ? 2.4 : 1.9;
         } else {
