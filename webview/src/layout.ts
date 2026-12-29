@@ -124,13 +124,13 @@ function finalizeLayout(
  * 1. FLOW: Left-to-right architectural swimlanes (UI -> API -> Route -> Ctrl -> Service -> Data).
  */
 const FLOW_LAYERS: { id: string; label: string; categories: FileCategory[] }[] = [
-  { id: 'ui', label: '01  UI & ENTRY', categories: ['uiComponent', 'pageOrEntry'] },
-  { id: 'api', label: '02  API CLIENTS', categories: ['apiClient'] },
-  { id: 'route', label: '03  ROUTES', categories: ['routeOrRouter'] },
-  { id: 'ctrl', label: '04  CONTROLLERS', categories: ['controllerOrHandler'] },
-  { id: 'svc', label: '05  SERVICES', categories: ['serviceOrDomain'] },
-  { id: 'data', label: '06  DATA & SCHEMA', categories: ['dataOrSchema'] },
-  { id: 'other', label: '07  SHARED / UTIL', categories: ['utility', 'source', 'config', 'test', 'generated', 'asset', 'docs'] },
+  { id: 'ui', label: 'UI & entry', categories: ['uiComponent', 'pageOrEntry'] },
+  { id: 'api', label: 'API clients', categories: ['apiClient'] },
+  { id: 'route', label: 'Routes', categories: ['routeOrRouter'] },
+  { id: 'ctrl', label: 'Controllers', categories: ['controllerOrHandler'] },
+  { id: 'svc', label: 'Services', categories: ['serviceOrDomain'] },
+  { id: 'data', label: 'Data & schema', categories: ['dataOrSchema'] },
+  { id: 'other', label: 'Shared & utils', categories: ['utility', 'source', 'config', 'test', 'generated', 'asset', 'docs'] },
 ];
 
 function layoutByFlowLayers(nodes: GraphNode[], edges: GraphEdge[]): CanvasLayout {

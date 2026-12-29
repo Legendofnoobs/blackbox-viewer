@@ -270,9 +270,9 @@ export class BlackboxCanvas {
     const labelStyle = new TextStyle({
       fontFamily: CODE_FONT,
       fontSize: 12.5,
-      fontWeight: '700',
-      letterSpacing: 1.5,
-      fill: 0x71717a,
+      fontWeight: '500',
+      letterSpacing: 0,
+      fill: 0x85858b,
     });
 
     for (const s of this.layout.sections) {
@@ -1161,12 +1161,12 @@ export class BlackboxCanvas {
     roundRectPath(ctx, 0, 0, width, height, CARD_RADIUS);
     ctx.clip();
 
-    // Body surface
-    ctx.fillStyle = '#0d0d11';
+    // Body surface (graphite ramp)
+    ctx.fillStyle = '#141415';
     ctx.fillRect(0, 0, width, height);
 
     // Header surface
-    ctx.fillStyle = '#141419';
+    ctx.fillStyle = '#19191b';
     ctx.fillRect(0, 0, width, CARD_HEADER_HEIGHT);
 
     // Subtle top inner highlight sheen (physical elevation)
@@ -1242,8 +1242,8 @@ export class BlackboxCanvas {
     }
 
     if (data.summary) {
-      ctx.fillStyle = '#71717a';
-      ctx.font = 'italic 400 9px ui-sans-serif, system-ui, -apple-system, sans-serif';
+      ctx.fillStyle = '#85858b';
+      ctx.font = '400 9px ui-sans-serif, system-ui, -apple-system, sans-serif';
       ctx.textAlign = 'left';
       ctx.fillText(data.summary.slice(0, 58), 12, CARD_HEADER_HEIGHT + 5.5);
     }
@@ -1402,9 +1402,9 @@ export class BlackboxCanvas {
       }
     }
 
-    // Footer bar
+    // Footer bar (graphite ramp)
     const footerY = height - CARD_FOOTER_HEIGHT;
-    ctx.fillStyle = '#111115';
+    ctx.fillStyle = '#19191b';
     ctx.fillRect(0, footerY, width, CARD_FOOTER_HEIGHT);
     ctx.strokeStyle = '#1f1f27';
     ctx.beginPath();
