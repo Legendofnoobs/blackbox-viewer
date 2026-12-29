@@ -258,9 +258,12 @@ export class BlackboxCanvas {
     for (const s of this.layout.sections) {
       const g = new Graphics();
       if (s.style === 'zone') {
-        g.roundRect(s.x, s.y, s.width, s.height, 14);
-        g.fill({ color: 0xffffff, alpha: 0.015 });
-        g.stroke({ color: 0x202028, width: 1 });
+        const depth = s.depth ?? 0;
+        const fillAlpha = Math.min(0.045, 0.014 + depth * 0.012);
+        const strokeColor = depth === 0 ? 0x2c2c38 : depth === 1 ? 0x252530 : 0x202028;
+        g.roundRect(s.x, s.y, s.width, s.height, Math.max(8, 14 - depth * 2));
+        g.fill({ color: 0xffffff, alpha: fillAlpha });
+        g.stroke({ color: strokeColor, width: depth === 0 ? 1.25 : 1 });
       } else {
         // Subtle column underline header for Flow mode (zero noisy boxes!)
         g.moveTo(s.x + 28, s.y + 30);
