@@ -1,6 +1,7 @@
 import './styles.css';
 import { BlackboxCanvas, type EdgeMode, type NavMode, type QuickFilter, type ZoomTier } from './canvas';
-import { EditorPortal } from './editorPortal';
+import type { EditorPortal } from './editorPortal';
+import type { ScreenRect } from './canvas';
 import { CanvasMinimap } from './minimap';
 import type { LayoutMode } from './layout';
 import type {
@@ -722,28 +723,79 @@ function shortDisambiguatedLabel(filePath: string, allPaths: string[]): string {
   return base;
 }
 
-const editors = new EditorPortal(editorPortalRoot, {
-  onEdit: (relativePath, content) => {
-    vscode.postMessage({ type: 'file:edit', relativePath, content });
+let editorInstance: EditorPortal | null = null;
+let editorLoadPromise: Promise<EditorPortal> | null = null;
+let pendingEditorOrigin: ScreenRect | null = null;
+let pendingEditorTheme: 'dark' | 'light' = 'dark';
+
+function ensureEditorPortal(): Promise<EditorPortal> {
+  if (editorInstance) {
+    return Promise.resolve(editorInstance);
+  }
+  if (!editorLoadPromise) {
+    editorLoadPromise = import('./editorPortal').then(({ EditorPortal: PortalClass }) => {
+      const inst = new PortalClass(editorPortalRoot, {
+        onEdit: (relativePath, content) => {
+          vscode.postMessage({ type: 'file:edit', relativePath, content });
+        },
+        onSave: (relativePath) => {
+          vscode.postMessage({ type: 'file:save', relativePath });
+        },
+        onOpenInTab: (relativePath) => {
+          vscode.postMessage({ type: 'file:open', relativePath });
+        },
+        onTrace: (relativePath) => {
+          inst.close();
+          vscode.postMessage({
+            type: 'trace:request',
+            fromPath: relativePath,
+            includeHidden: toggleHidden.checked,
+          });
+        },
+        onClose: () => {
+          canvas.restoreCamera();
+        },
+      });
+      inst.setTheme(pendingEditorTheme);
+      editorInstance = inst;
+      return inst;
+    });
+  }
+  return editorLoadPromise;
+}
+
+const editors = {
+  setTheme(mode: 'dark' | 'light'): void {
+    pendingEditorTheme = mode;
+    editorInstance?.setTheme(mode);
   },
-  onSave: (relativePath) => {
-    vscode.postMessage({ type: 'file:save', relativePath });
+  setNextOriginRect(rect: ScreenRect): void {
+    pendingEditorOrigin = rect;
+    editorInstance?.setNextOriginRect(rect);
   },
-  onOpenInTab: (relativePath) => {
-    vscode.postMessage({ type: 'file:open', relativePath });
+  isOpen(): boolean {
+    return editorInstance?.isOpen() ?? false;
   },
-  onTrace: (relativePath) => {
-    editors.close();
-    vscode.postMessage({
-      type: 'trace:request',
-      fromPath: relativePath,
-      includeHidden: toggleHidden.checked,
+  openExpanded(payload: Parameters<EditorPortal['openExpanded']>[0]): void {
+    const origin = pendingEditorOrigin;
+    pendingEditorOrigin = null;
+    void ensureEditorPortal().then((inst) => {
+      if (origin) {
+        inst.setNextOriginRect(origin);
+      }
+      inst.openExpanded(payload);
     });
   },
-  onClose: () => {
-    canvas.restoreCamera();
+  applyLiveEdit(payload: Parameters<EditorPortal['applyLiveEdit']>[0]): void {
+    editorInstance?.applyLiveEdit(payload);
   },
-});
+  markSaved(relativePath: string): void {
+    editorInstance?.markSaved(relativePath);
+  },
+  close(): void {
+    editorInstance?.close();
+  },
+};
 
 function clearTransitionState(): void {
   if (transitionTimer !== null) {
@@ -1682,12 +1734,22 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       btnRescan.title = 'Rescan workspace';
 
       const { nodes, edges, routes, stats } = msg.payload;
+      const wasInitialLoad = isInitialGraphLoad;
       const preserveCamera = !isInitialGraphLoad && isPendingRescan;
       isInitialGraphLoad = false;
       isPendingRescan = false;
       currentNodes = nodes;
       currentRoutes = routes;
       currentEdges = edges;
+      if (wasInitialLoad && nodes.length > 500 && !preserveCamera) {
+        layoutButtons.forEach((b) => b.classList.toggle('active', b.dataset.layout === 'groups'));
+        canvas.setLayoutMode('groups');
+        showToast(
+          `Large repo (${nodes.length} files): switched to Groups view for smoother navigation.`,
+          'info',
+          4200
+        );
+      }
       engineDot.title = `${stats.totalNodes} files · ${stats.totalEdges} edges · ${stats.totalSymbols} symbols · ${stats.scanDurationMs + stats.parseDurationMs}ms`;
       hiddenToggleLabel.textContent =
         stats.hiddenFiles > 0 ? `Configs & Tests (+${stats.hiddenFiles})` : 'Configs & Tests';
