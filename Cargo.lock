@@ -84,6 +84,7 @@ dependencies = [
  "bb-scanner",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

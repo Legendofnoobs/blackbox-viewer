@@ -224,7 +224,110 @@ fn write_response(writer: &Arc<Mutex<io::BufWriter<io::Stdout>>>, response: &Jso
     true
 }
 
+fn run_check_cli(args: &[String]) -> i32 {
+    let mut root = ".".to_string();
+    let mut fail_on_cycles = false;
+    let mut fail_on_backwards = false;
+    let mut include_hidden = false;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" => {
+                if let Some(val) = args.get(i + 1) {
+                    root = val.clone();
+                    i += 1;
+                } else {
+                    eprintln!("Error: --root requires a path");
+                    return 2;
+                }
+            }
+            "--fail-on-cycles" => fail_on_cycles = true,
+            "--fail-on-backwards" => fail_on_backwards = true,
+            "--include-hidden" => include_hidden = true,
+            "--json" => json_output = true,
+            "--help" | "-h" => {
+                println!(
+                    "Usage: blackbox-engine check [--root <path>] [--fail-on-cycles] [--fail-on-backwards] [--include-hidden] [--json]"
+                );
+                return 0;
+            }
+            other => {
+                eprintln!("Unknown option: {other}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let graph = match build_repository_graph(Path::new(&root), include_hidden) {
+        Ok(g) => g,
+        Err(err) => {
+            eprintln!("Error building graph: {err}");
+            return 2;
+        }
+    };
+
+    let cycle_files: Vec<String> = graph
+        .nodes
+        .iter()
+        .filter(|n| n.in_cycle)
+        .map(|n| n.file.relative_path.clone())
+        .collect();
+    let backwards_edges: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|e| e.is_backwards_edge)
+        .map(|e| format!("{} -> {}", e.source, e.target))
+        .collect();
+
+    if json_output {
+        let payload = serde_json::json!({
+            "rootPath": graph.root_path,
+            "stats": graph.stats,
+            "cycles": cycle_files,
+            "backwardsEdges": backwards_edges,
+            "warnings": graph.warnings,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+    } else {
+        println!(
+            "Blackbox check: {} files, {} edges, {} symbols, {} routes",
+            graph.stats.total_nodes,
+            graph.stats.total_edges,
+            graph.stats.total_symbols,
+            graph.routes.len()
+        );
+        println!("Cycles: {} files", cycle_files.len());
+        for f in &cycle_files {
+            println!("  [cycle] {f}");
+        }
+        println!("Backwards layering edges: {}", backwards_edges.len());
+        for e in &backwards_edges {
+            println!("  [backwards] {e}");
+        }
+        for w in &graph.warnings {
+            eprintln!("  [warning] {w}");
+        }
+    }
+
+    if (fail_on_cycles && !cycle_files.is_empty())
+        || (fail_on_backwards && !backwards_edges.is_empty())
+    {
+        1
+    } else {
+        0
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("check") {
+        let code = run_check_cli(&args[2..]);
+        std::process::exit(code);
+    }
+
     let stdin = io::stdin();
     let mut reader = io::BufReader::new(stdin.lock());
     let stdout = Arc::new(Mutex::new(io::BufWriter::new(io::stdout())));
@@ -599,5 +702,24 @@ mod tests {
 
         let notification = r#"{"jsonrpc":"2.0","method":"repo/invalidate","params":{"rootPath":"/tmp"}}"#;
         assert!(handle_line(notification).is_none());
+    }
+
+    #[test]
+    fn check_cli_detects_cycles_and_exits_nonzero() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/a.ts"), "import { b } from './b';\nexport const a = b;\n").unwrap();
+        fs::write(root.join("src/b.ts"), "import { a } from './a';\nexport const b = a;\n").unwrap();
+
+        let args = vec![
+            "--root".to_string(),
+            root.display().to_string(),
+            "--fail-on-cycles".to_string(),
+        ];
+        assert_eq!(run_check_cli(&args), 1);
+
+        let pass_args = vec!["--root".to_string(), root.display().to_string()];
+        assert_eq!(run_check_cli(&pass_args), 0);
     }
 }
