@@ -87,6 +87,7 @@ export interface GraphNode {
   isUnreferenced: boolean;
   churnCount: number;
   gitStatus: string | null;
+  summary: string | null;
 }
 
 export interface GraphStats {
@@ -186,6 +187,29 @@ export interface FileDiagnosticsPayload {
   lines: DiagnosticLine[];
 }
 
+export interface SymbolEdge {
+  fromSymbol: string;
+  toSymbol: string;
+  line: number;
+}
+
+export interface ExplodeResult {
+  filePath: string;
+  symbols: SymbolInfo[];
+  edges: SymbolEdge[];
+}
+
+export interface SavedFlow {
+  name: string;
+  fromPath: string;
+  mode: 'forward' | 'blast';
+}
+
+export interface WorkspaceMetadata {
+  savedFlows: SavedFlow[];
+  notes: Record<string, string>;
+}
+
 export type HostMessage =
   | { type: 'engine:status'; payload: PingResult }
   | { type: 'repo:graphResult'; payload: GraphResult }
@@ -194,5 +218,7 @@ export type HostMessage =
   | { type: 'diagnostics:update'; payload: FileDiagnosticsPayload[] }
   | { type: 'trace:result'; payload: TraceResult }
   | { type: 'blast:result'; payload: BlastRadiusResult }
+  | { type: 'symbol:exploded'; payload: ExplodeResult }
+  | { type: 'workspace:metadata'; payload: WorkspaceMetadata }
   | { type: 'canvas:restoreCamera' }
   | { type: 'engine:error'; payload: { message: string } };
