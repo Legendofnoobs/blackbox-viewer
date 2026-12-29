@@ -32,7 +32,7 @@ const cardTheme = EditorView.theme(
   {
     '&': {
       height: '100%',
-      backgroundColor: '#0d0d10',
+      backgroundColor: '#0f0f10',
       color: '#d4d4d8',
       fontSize: '13.5px',
     },
@@ -116,7 +116,7 @@ export class EditorPortal {
     const dirtyDotEl = document.createElement('span');
     dirtyDotEl.className = 'fe-dirty hidden';
     dirtyDotEl.textContent = '●';
-    dirtyDotEl.title = 'Unsaved changes';
+    dirtyDotEl.title = 'Unsaved changes (kept safely open in VS Code buffer)';
     const titleText = document.createElement('span');
     titleText.textContent = payload.relativePath.split('/').pop() ?? payload.relativePath;
     title.append(dirtyDotEl, titleText);

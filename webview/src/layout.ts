@@ -40,11 +40,17 @@ export interface CanvasLayout {
 
 export const CARD_WIDTH = 468;
 export const CARD_HEADER_HEIGHT = 40;
+export const CARD_SUMMARY_HEIGHT = 20;
 export const CARD_FOOTER_HEIGHT = 26;
 export const CARD_PAD_Y = 12;
 export const CARD_LINE_HEIGHT = 14;
 export const MAX_PREVIEW_LINES = 60;
 export const CARD_WRAP_CHARS = 62;
+
+export interface FoldState {
+  globalFold: boolean;
+  foldedPaths: Set<string>;
+}
 
 /**
  * Estimates monospace visual column width (CJK / wide / emoji glyphs count as 2 columns).
@@ -142,9 +148,21 @@ const SECTION_PAD_BOTTOM = 28;
 const SECTION_GAP_X = 64;
 const SECTION_GAP_Y = 64;
 
-function measureCardHeight(node: GraphNode): number {
+function isNodeFolded(node: GraphNode, foldState?: FoldState): boolean {
+  if (!foldState) {
+    return false;
+  }
+  return foldState.globalFold || foldState.foldedPaths.has(node.file.relativePath);
+}
+
+function measureCardHeight(node: GraphNode, foldState?: FoldState): number {
+  const folded = isNodeFolded(node, foldState);
   let visualLines = 0;
-  if (node.previewLines.length > 0) {
+  if (folded) {
+    const importRow = node.imports.length > 0 ? 1 : 0;
+    const symRows = node.symbols.length;
+    visualLines = Math.max(3, Math.min(16, importRow + symRows));
+  } else if (node.previewLines.length > 0) {
     for (const line of node.previewLines) {
       visualLines += wrapCodeLine(line).length;
       if (visualLines >= MAX_PREVIEW_LINES) {
@@ -155,7 +173,7 @@ function measureCardHeight(node: GraphNode): number {
   } else {
     visualLines = node.file.lineCount || 8;
   }
-  const lineCount = Math.max(4, Math.min(MAX_PREVIEW_LINES, visualLines));
+  const lineCount = folded ? visualLines : Math.max(4, Math.min(MAX_PREVIEW_LINES, visualLines));
   return Math.round(
     CARD_HEADER_HEIGHT + CARD_PAD_Y * 2 + lineCount * CARD_LINE_HEIGHT + CARD_FOOTER_HEIGHT
   );
@@ -165,7 +183,8 @@ export function computeGraphLayout(
   nodes: GraphNode[],
   edges: GraphEdge[],
   mode: LayoutMode = 'flow',
-  collapsedFolders: Set<string> = new Set()
+  collapsedFolders: Set<string> = new Set(),
+  foldState?: FoldState
 ): CanvasLayout {
   if (nodes.length === 0) {
     return {
@@ -180,14 +199,14 @@ export function computeGraphLayout(
 
   switch (mode) {
     case 'groups':
-      return layoutByGroups(nodes, edges, collapsedFolders);
+      return layoutByGroups(nodes, edges, collapsedFolders, foldState);
     case 'auto':
-      return layoutByTopology(nodes, edges);
+      return layoutByTopology(nodes, edges, foldState);
     case 'treemap':
       return layoutByTreemap(nodes, edges);
     case 'flow':
     default:
-      return layoutByFlowLayers(nodes, edges);
+      return layoutByFlowLayers(nodes, edges, foldState);
   }
 }
 
@@ -241,25 +260,94 @@ const FLOW_LAYERS: { id: string; label: string; categories: FileCategory[] }[] =
   { id: 'other', label: 'Shared & utils', categories: ['utility', 'source', 'config', 'test', 'generated', 'asset', 'docs'] },
 ];
 
-function layoutByFlowLayers(nodes: GraphNode[], edges: GraphEdge[]): CanvasLayout {
+function layoutByFlowLayers(
+  nodes: GraphNode[],
+  edges: GraphEdge[],
+  foldState?: FoldState
+): CanvasLayout {
   const placed: LayoutNode[] = [];
   const sections: LayoutSection[] = [];
-  let cursorX = 0;
+  const columns: { layer: (typeof FLOW_LAYERS)[number]; group: GraphNode[] }[] = [];
 
   for (const layer of FLOW_LAYERS) {
     const group = nodes
       .filter((n) => layer.categories.includes(n.file.category))
       .sort((a, b) => a.file.relativePath.localeCompare(b.file.relativePath));
-
-    if (group.length === 0) {
-      continue;
+    if (group.length > 0) {
+      columns.push({ layer, group });
     }
+  }
 
+  // Build adjacency maps for barycenter crossing reduction (2 sweeps)
+  const neighbors = new Map<string, string[]>();
+  const addAdj = (a: string, b: string) => {
+    const list = neighbors.get(a);
+    if (list) {
+      list.push(b);
+    } else {
+      neighbors.set(a, [b]);
+    }
+  };
+  for (const e of edges) {
+    if (e.source !== e.target) {
+      addAdj(e.source, e.target);
+      addAdj(e.target, e.source);
+    }
+  }
+
+  const orderIndex = new Map<string, number>();
+  const syncRanks = () => {
+    orderIndex.clear();
+    for (const col of columns) {
+      col.group.forEach((n, idx) => {
+        orderIndex.set(n.file.relativePath, idx / Math.max(1, col.group.length - 1));
+      });
+    }
+  };
+  syncRanks();
+
+  for (let pass = 0; pass < 2; pass++) {
+    const indices =
+      pass % 2 === 0
+        ? columns.map((_, i) => i)
+        : columns.map((_, i) => columns.length - 1 - i);
+    for (const ci of indices) {
+      const col = columns[ci];
+      if (col.group.length <= 1) {
+        continue;
+      }
+      const scored = col.group.map((n, origIdx) => {
+        const adj = neighbors.get(n.file.relativePath);
+        if (!adj || adj.length === 0) {
+          return { n, score: origIdx / Math.max(1, col.group.length - 1) };
+        }
+        let sum = 0;
+        let cnt = 0;
+        for (const other of adj) {
+          const r = orderIndex.get(other);
+          if (r !== undefined) {
+            sum += r;
+            cnt++;
+          }
+        }
+        return {
+          n,
+          score: cnt > 0 ? sum / cnt : origIdx / Math.max(1, col.group.length - 1),
+        };
+      });
+      scored.sort((a, b) => a.score - b.score || a.n.file.relativePath.localeCompare(b.n.file.relativePath));
+      col.group = scored.map((s) => s.n);
+      syncRanks();
+    }
+  }
+
+  let cursorX = 0;
+  for (const { layer, group } of columns) {
     const colW = CARD_WIDTH + SECTION_PAD_X * 2;
     let y = SECTION_PAD_TOP;
 
     for (const data of group) {
-      const h = measureCardHeight(data);
+      const h = measureCardHeight(data, foldState);
       placed.push({
         data,
         x: cursorX + SECTION_PAD_X,
@@ -302,7 +390,8 @@ interface FolderTreeNode {
 function layoutByGroups(
   nodes: GraphNode[],
   edges: GraphEdge[],
-  collapsedFolders: Set<string>
+  collapsedFolders: Set<string>,
+  foldState?: FoldState
 ): CanvasLayout {
   const root: FolderTreeNode = {
     name: 'root',
@@ -485,9 +574,27 @@ function layoutByGroups(
       }
       return a.file.name.localeCompare(b.file.name);
     });
-    const sortedChildren = Array.from(folder.children.values()).sort((a, b) =>
-      a.name.localeCompare(b.name)
-    );
+    // Sort sibling folders by dominant architectural layer rank, then alphabetically
+    const folderRank = (f: FolderTreeNode): number => {
+      const files = collectAllFiles(f);
+      if (files.length === 0) {
+        return 99;
+      }
+      const rankOf = (cat: FileCategory): number => {
+        const idx = FLOW_LAYERS.findIndex((l) => l.categories.includes(cat));
+        return idx >= 0 ? idx : FLOW_LAYERS.length;
+      };
+      const avg = files.reduce((s, n) => s + rankOf(n.file.category), 0) / files.length;
+      return avg;
+    };
+    const sortedChildren = Array.from(folder.children.values()).sort((a, b) => {
+      const ra = folderRank(a);
+      const rb = folderRank(b);
+      if (Math.abs(ra - rb) > 0.2) {
+        return ra - rb;
+      }
+      return a.name.localeCompare(b.name);
+    });
 
     const isRootCheck = isRoot;
     void isRootCheck;
@@ -501,7 +608,7 @@ function layoutByGroups(
       const startX = isRoot ? 0 : SUB_PAD_X;
       for (let i = 0; i < sortedFiles.length; i++) {
         const data = sortedFiles[i];
-        const h = measureCardHeight(data);
+        const h = measureCardHeight(data, foldState);
         let col = 0;
         for (let c = 1; c < cols; c++) {
           if (colHeights[c] < colHeights[col]) {
@@ -656,7 +763,11 @@ function layoutByGroups(
  * 3. AUTO (Topology): Groups connected components into caller->callee islands,
  *    putting unreferenced files in a quiet shelf below.
  */
-function layoutByTopology(nodes: GraphNode[], edges: GraphEdge[]): CanvasLayout {
+function layoutByTopology(
+  nodes: GraphNode[],
+  edges: GraphEdge[],
+  foldState?: FoldState
+): CanvasLayout {
   const byPath = new Map<string, GraphNode>(nodes.map((n) => [n.file.relativePath, n]));
   const adj = new Map<string, Set<string>>();
   const outAdj = new Map<string, Set<string>>();
@@ -766,7 +877,7 @@ function layoutByTopology(nodes: GraphNode[], edges: GraphEdge[]): CanvasLayout 
       const colNodes = byDepth.get(d)!;
       let y = cursorY + SECTION_PAD_TOP;
       for (const data of colNodes) {
-        const h = measureCardHeight(data);
+        const h = measureCardHeight(data, foldState);
         placed.push({ data, x: colX, y, width: CARD_WIDTH, height: h });
         y += h + ROW_GAP_Y;
       }
@@ -778,7 +889,7 @@ function layoutByTopology(nodes: GraphNode[], edges: GraphEdge[]): CanvasLayout 
     const zoneH = maxColH + SECTION_PAD_BOTTOM;
     sections.push({
       id: `island:${idx}`,
-      label: `CONNECTED FLOW ${idx + 1}`,
+      label: `Connected flow ${idx + 1}`,
       count: comp.length,
       x: 0,
       y: cursorY,
@@ -795,7 +906,7 @@ function layoutByTopology(nodes: GraphNode[], edges: GraphEdge[]): CanvasLayout 
     const colHeights = Array(cols).fill(0);
     for (let i = 0; i < orphans.length; i++) {
       const data = orphans[i];
-      const h = measureCardHeight(data);
+      const h = measureCardHeight(data, foldState);
       const col = i % cols;
       placed.push({
         data,
@@ -810,7 +921,7 @@ function layoutByTopology(nodes: GraphNode[], edges: GraphEdge[]): CanvasLayout 
     const zoneH = SECTION_PAD_TOP + Math.max(...colHeights) - ROW_GAP_Y + SECTION_PAD_BOTTOM;
     sections.push({
       id: 'orphans',
-      label: 'STANDALONE / UNREFERENCED',
+      label: 'Standalone & unreferenced',
       count: orphans.length,
       x: 0,
       y: cursorY,

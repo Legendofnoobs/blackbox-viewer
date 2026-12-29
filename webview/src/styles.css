@@ -33,8 +33,30 @@
   --r-md: 8px;
   --r-lg: 12px;
 
+  /* Dynamic HUD height (updated by ResizeObserver) */
+  --hud-height: 56px;
+
   /* Motion */
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:root[data-theme="light"] {
+  --bg-deep: #f4f4f5;
+  --bg-page: #ffffff;
+  --bg-card: #fafafa;
+  --bg-raised: #e4e4e7;
+  --hairline: rgba(24, 24, 27, 0.1);
+  --hairline-strong: rgba(24, 24, 27, 0.18);
+  --text-primary: #18181b;
+  --text-secondary: #52525b;
+  --text-muted: #71717a;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
 * {
@@ -212,6 +234,10 @@ textarea:focus-visible {
 }
 
 .health-pill.pill-cycle::before {
+  background: #f43f5e;
+}
+
+.health-pill.pill-backwards::before {
   background: var(--blast);
 }
 
@@ -596,7 +622,7 @@ textarea:focus-visible {
 /* Toast */
 .toast {
   position: fixed;
-  top: 64px;
+  top: calc(var(--hud-height) + 8px);
   left: 50%;
   transform: translateX(-50%);
   max-width: min(640px, calc(100vw - 24px));
@@ -667,7 +693,7 @@ textarea:focus-visible {
 
 .empty-filter-banner {
   position: fixed;
-  top: 64px;
+  top: calc(var(--hud-height) + 8px);
   left: 50%;
   transform: translateX(-50%);
   padding: 8px 12px;
@@ -758,10 +784,11 @@ textarea:focus-visible {
 /* Inspector drawer */
 .inspector {
   position: fixed;
-  top: 64px;
+  top: calc(var(--hud-height) + 8px);
   right: 12px;
   bottom: 160px;
   width: min(320px, calc(100vw - 24px));
+  transition: bottom 160ms var(--ease);
   display: flex;
   flex-direction: column;
   border-radius: var(--r-lg);
@@ -770,6 +797,54 @@ textarea:focus-visible {
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
   overflow: hidden;
   z-index: 21;
+}
+
+body.minimap-collapsed .inspector {
+  bottom: 56px;
+}
+
+.seg-control {
+  display: inline-flex;
+  align-items: center;
+  width: 100%;
+  height: 28px;
+  padding: 2px;
+  border-radius: var(--r-md);
+  background: var(--bg-deep);
+  border: 1px solid var(--hairline);
+}
+
+.seg-control button {
+  flex: 1;
+  height: 22px;
+  padding: 0 6px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.seg-control button.active {
+  background: var(--bg-raised);
+  color: var(--text-primary);
+}
+
+.spatial-breadcrumb {
+  height: 32px;
+  max-width: 300px;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 10px;
+  border-radius: var(--r-md);
+  background: var(--bg-page);
+  border: 1px solid var(--hairline);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .insp-header {
@@ -944,7 +1019,81 @@ textarea:focus-visible {
 }
 
 .insp-badge-cycle {
+  color: #f43f5e;
+}
+
+.insp-badge-backwards {
   color: var(--blast);
+}
+
+.insp-summary {
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--text-secondary);
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.insp-more-btn {
+  height: 28px;
+  background: transparent;
+  border: 1px dashed var(--hairline-strong);
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.insp-more-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-card);
+}
+
+.insp-export-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.insp-export-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.insp-export-action {
+  font-size: 11px;
+  color: var(--accent);
+  opacity: 0;
+  transition: opacity 120ms var(--ease);
+  flex-shrink: 0;
+}
+
+.insp-export-row:hover .insp-export-action {
+  opacity: 1;
+}
+
+.insp-row-meta {
+  display: block;
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.insp-details summary {
+  cursor: pointer;
+  list-style: none;
+}
+
+.trace-route-badge {
+  color: var(--warning);
+}
+
+.trace-trunc {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 0 6px;
+  white-space: nowrap;
 }
 
 /* Quick Peek Editor Portal */
@@ -956,7 +1105,7 @@ textarea:focus-visible {
   display: flex;
   align-items: stretch;
   justify-content: center;
-  padding: 64px 24px 24px;
+  padding: calc(var(--hud-height) + 8px) 24px 24px;
   transition: background-color 200ms var(--ease);
 }
 
@@ -1340,7 +1489,7 @@ textarea:focus-visible {
 /* Explode modal */
 .explode-modal {
   position: fixed;
-  inset: 64px 24px 24px;
+  inset: calc(var(--hud-height) + 8px) 24px 24px;
   border-radius: var(--r-lg);
   background: var(--bg-page);
   border: 1px solid var(--hairline-strong);
