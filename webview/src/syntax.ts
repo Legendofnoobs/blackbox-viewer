@@ -209,3 +209,108 @@ export function tokenizeLine(
 
   return tokens;
 }
+
+export interface MultiLineState {
+  inBlockComment: boolean;
+  pyTripleQuote: '"""' | "'''" | null;
+}
+
+/**
+ * Stateful multi-line tokenizer wrapper that tracks C-style block comments and
+ * Python triple-quoted docstrings/strings across consecutive source lines.
+ */
+export function tokenizeLineStateful(
+  line: string,
+  language: Language | boolean,
+  theme: ThemeMode,
+  state: MultiLineState
+): SyntaxToken[] {
+  if (!line) {
+    return [];
+  }
+  const s = getCanvasPalette(theme).syntax;
+  const lang: Language =
+    typeof language === 'boolean' ? (language ? 'python' : 'typeScript') : language;
+  const isPython = lang === 'python';
+  const usesSlashComments =
+    lang === 'typeScript' ||
+    lang === 'tsx' ||
+    lang === 'javaScript' ||
+    lang === 'jsx' ||
+    lang === 'rust' ||
+    lang === 'go' ||
+    lang === 'java' ||
+    lang === 'cSharp' ||
+    lang === 'css';
+
+  if (state.inBlockComment) {
+    const endIdx = line.indexOf('*/');
+    if (endIdx < 0) {
+      return [{ text: line, color: s.comment }];
+    }
+    state.inBlockComment = false;
+    const head = line.slice(0, endIdx + 2);
+    const tail = line.slice(endIdx + 2);
+    return [
+      { text: head, color: s.comment },
+      ...(tail ? tokenizeLineStateful(tail, lang, theme, state) : []),
+    ];
+  }
+
+  if (state.pyTripleQuote) {
+    const q = state.pyTripleQuote;
+    const endIdx = line.indexOf(q);
+    if (endIdx < 0) {
+      return [{ text: line, color: s.string }];
+    }
+    state.pyTripleQuote = null;
+    const head = line.slice(0, endIdx + 3);
+    const tail = line.slice(endIdx + 3);
+    return [
+      { text: head, color: s.string },
+      ...(tail ? tokenizeLineStateful(tail, lang, theme, state) : []),
+    ];
+  }
+
+  if (usesSlashComments) {
+    const startIdx = line.indexOf('/*');
+    if (startIdx >= 0 && line.indexOf('*/', startIdx + 2) < 0) {
+      // Avoid triggering on `/*` inside a single-line comment (`//`)
+      const slIdx = line.indexOf('//');
+      if (slIdx < 0 || startIdx < slIdx) {
+        state.inBlockComment = true;
+        const head = line.slice(0, startIdx);
+        const tail = line.slice(startIdx);
+        return [
+          ...(head ? tokenizeLine(head, lang, theme) : []),
+          { text: tail, color: s.comment },
+        ];
+      }
+    }
+  }
+
+  if (isPython) {
+    const idxDouble = line.indexOf('"""');
+    const idxSingle = line.indexOf("'''");
+    const first =
+      idxDouble >= 0 && (idxSingle < 0 || idxDouble < idxSingle)
+        ? { idx: idxDouble, q: '"""' as const }
+        : idxSingle >= 0
+          ? { idx: idxSingle, q: "'''" as const }
+          : null;
+    if (first && line.indexOf(first.q, first.idx + 3) < 0) {
+      const hashIdx = line.indexOf('#');
+      if (hashIdx < 0 || first.idx < hashIdx) {
+        state.pyTripleQuote = first.q;
+        const head = line.slice(0, first.idx);
+        const tail = line.slice(first.idx);
+        return [
+          ...(head ? tokenizeLine(head, lang, theme) : []),
+          { text: tail, color: s.string },
+        ];
+      }
+    }
+  }
+
+  return tokenizeLine(line, lang, theme);
+}
