@@ -4,7 +4,32 @@ use std::time::Instant;
 
 use bb_protocol::{FileCategory, FileVisibility, Language, ScanResult, ScanStats, ScannedFile};
 use ignore::WalkBuilder;
+use serde::Deserialize;
 use thiserror::Error;
+
+/// Optional user configuration loaded from `<root>/.blackboxrc.json`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlackboxConfig {
+    #[serde(default)]
+    pub exclude_dirs: Vec<String>,
+    #[serde(default)]
+    pub exclude_files: Vec<String>,
+    #[serde(default)]
+    pub hide_patterns: Vec<String>,
+    #[serde(default)]
+    pub api_client_names: Vec<String>,
+}
+
+impl BlackboxConfig {
+    pub fn load_from_root(root: &Path) -> Self {
+        let cfg_path = root.join(".blackboxrc.json");
+        let Ok(raw) = fs::read_to_string(cfg_path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum ScanError {
@@ -68,18 +93,36 @@ pub fn scan_repository(root: &Path, include_hidden: bool) -> Result<ScanResult, 
 
     let start = Instant::now();
     let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let config = BlackboxConfig::load_from_root(&canonical_root);
+    let extra_exclude_dirs: Vec<String> = config
+        .exclude_dirs
+        .iter()
+        .map(|s| s.to_lowercase())
+        .collect();
+    let extra_exclude_files: Vec<String> = config
+        .exclude_files
+        .iter()
+        .map(|s| s.to_lowercase())
+        .collect();
+    let hide_patterns: Vec<String> = config
+        .hide_patterns
+        .iter()
+        .map(|s| s.to_lowercase())
+        .collect();
 
     let walker = WalkBuilder::new(&canonical_root)
         .hidden(false)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
-        .filter_entry(|entry| {
+        .filter_entry(move |entry| {
             let file_name = entry.file_name().to_string_lossy().to_lowercase();
             if entry.file_type().is_some_and(|ft| ft.is_dir()) {
-                return !EXCLUDED_DIRS.contains(&file_name.as_str());
+                return !EXCLUDED_DIRS.contains(&file_name.as_str())
+                    && !extra_exclude_dirs.iter().any(|d| d == &file_name);
             }
             !EXCLUDED_FILES.contains(&file_name.as_str())
+                && !extra_exclude_files.iter().any(|f| f == &file_name)
         })
         .build();
 
@@ -111,7 +154,12 @@ pub fn scan_repository(root: &Path, include_hidden: bool) -> Result<ScanResult, 
 
         let size_bytes = result.metadata().map(|m| m.len()).unwrap_or(0);
         let language = detect_language(&name);
-        let (category, visibility) = classify_file(&relative_path, &name, language);
+        let rel_lower = relative_path.to_lowercase();
+        let (category, visibility) = if hide_patterns.iter().any(|p| rel_lower.contains(p)) {
+            (FileCategory::Generated, FileVisibility::HiddenByDefault)
+        } else {
+            classify_file(&relative_path, &name, language)
+        };
 
         match visibility {
             FileVisibility::Shown => shown_files += 1,
@@ -441,5 +489,28 @@ mod tests {
 
         let with_hidden = scan_repository(root, true).unwrap();
         assert_eq!(with_hidden.files.len(), 10);
+    }
+
+    #[test]
+    fn respects_blackboxrc_config() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        write_file(
+            root,
+            ".blackboxrc.json",
+            r#"{"excludeDirs":["storybook-static"],"hidePatterns":["migrations/"]}"#,
+        );
+        write_file(root, "storybook-static/bundle.js", "console.log(1);");
+        write_file(root, "db/migrations/001.sql", "CREATE TABLE t (id INT);");
+        write_file(root, "src/app.ts", "export const ok = true;");
+
+        let shown = scan_repository(root, false).unwrap();
+        assert_eq!(shown.files.len(), 1);
+        assert_eq!(shown.files[0].relative_path, "src/app.ts");
+
+        let all = scan_repository(root, true).unwrap();
+        assert!(!all.files.iter().any(|f| f.relative_path.contains("storybook-static")));
+        assert!(all.files.iter().any(|f| f.relative_path == "db/migrations/001.sql"));
     }
 }
