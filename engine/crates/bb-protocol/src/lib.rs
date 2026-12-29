@@ -168,6 +168,7 @@ pub struct GraphNode {
     pub file: ScannedFile,
     pub symbols: Vec<SymbolInfo>,
     pub imports: Vec<String>,
+    pub preview_lines: Vec<String>,
     pub outgoing_count: u32,
     pub incoming_count: u32,
 }
