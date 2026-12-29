@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { EngineClient } from './engineClient';
 import { DocumentSyncManager } from './documentSync';
+import { DiagnosticsBridge } from './diagnosticsBridge';
 
 type WebviewMessage =
   | { type: 'webview:ready' }
@@ -21,6 +22,7 @@ export class BlackboxWebviewPanel {
   private readonly panel: vscode.WebviewPanel;
   private readonly disposables: vscode.Disposable[] = [];
   private readonly documentSync: DocumentSyncManager;
+  private readonly diagnosticsBridge: DiagnosticsBridge;
   private currentRoot: string;
 
   public static createOrShow(
@@ -61,7 +63,10 @@ export class BlackboxWebviewPanel {
     this.documentSync = new DocumentSyncManager(this.currentRoot, (msg) => {
       this.panel.webview.postMessage(msg);
     });
-    this.disposables.push(this.documentSync);
+    this.diagnosticsBridge = new DiagnosticsBridge(this.currentRoot, (msg) => {
+      this.panel.webview.postMessage(msg);
+    });
+    this.disposables.push(this.documentSync, this.diagnosticsBridge);
 
     this.panel.webview.html = this.getHtml();
 
@@ -122,6 +127,7 @@ export class BlackboxWebviewPanel {
           .getConfiguration('blackbox')
           .get<boolean>('includeHiddenByDefault', false);
         await this.pingAndScan(includeHidden);
+        this.diagnosticsBridge.pushSnapshot();
         break;
       }
       case 'repo:rescan': {
@@ -237,6 +243,7 @@ export class BlackboxWebviewPanel {
   private async scan(includeHidden: boolean): Promise<void> {
     this.currentRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '';
     this.documentSync.setRootPath(this.currentRoot);
+    this.diagnosticsBridge.setRootPath(this.currentRoot);
     if (!this.currentRoot) {
       this.panel.webview.postMessage({
         type: 'engine:error',
