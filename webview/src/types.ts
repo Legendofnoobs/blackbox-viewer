@@ -236,5 +236,7 @@ export type HostMessage =
   | { type: 'workspace:metadata'; payload: WorkspaceMetadata }
   | { type: 'runtime:status'; payload: RuntimeStatusPayload }
   | { type: 'runtime:request'; payload: RuntimeRequestEvent }
+  | { type: 'config:sync'; payload: { includeHidden: boolean } }
+  | { type: 'file:saved'; payload: { relativePath: string } }
   | { type: 'canvas:restoreCamera' }
   | { type: 'engine:error'; payload: { message: string } };

@@ -57,10 +57,13 @@ interface NodeView {
 }
 
 interface ActivePulse {
+  kind: 'edit' | 'runtime';
   addedLines: number;
   removedLines: number;
+  status?: number;
+  durationMs?: number;
   startedAt: number;
-  durationMs: number;
+  pulseDurationMs: number;
 }
 
 const MIN_ZOOM = 0.08;
@@ -397,10 +400,11 @@ export class BlackboxCanvas {
     changedLines: ChangedLine[] = []
   ): void {
     this.activePulses.set(relativePath, {
+      kind: 'edit',
       addedLines,
       removedLines,
       startedAt: performance.now(),
-      durationMs: PULSE_DURATION_MS,
+      pulseDurationMs: PULSE_DURATION_MS,
     });
 
     if (changedLines.length > 0) {
@@ -431,6 +435,19 @@ export class BlackboxCanvas {
         this.rebakeSingleNode(relativePath);
       }
     }
+    this.emitMinimap();
+  }
+
+  public markRuntimeHit(relativePath: string, status: number, durationMs: number): void {
+    this.activePulses.set(relativePath, {
+      kind: 'runtime',
+      addedLines: 0,
+      removedLines: 0,
+      status,
+      durationMs,
+      startedAt: performance.now(),
+      pulseDurationMs: PULSE_DURATION_MS,
+    });
     this.emitMinimap();
   }
 
@@ -756,6 +773,7 @@ export class BlackboxCanvas {
     for (const nv of this.nodeViews) {
       nv.texture.destroy(true);
     }
+    this.diffBadges.clear();
     this.nodeLayer.removeChildren().forEach((c) => c.destroy({ children: true }));
     this.shadowLayer.clear();
     this.edgeLayer.clear();
@@ -811,8 +829,11 @@ export class BlackboxCanvas {
       let nextLine: number | null = null;
       if (local.y > CARD_HEADER_HEIGHT + CARD_PAD_Y && local.y < height - CARD_FOOTER_HEIGHT) {
         const idx = Math.floor((local.y - CARD_HEADER_HEIGHT - CARD_PAD_Y) / CARD_LINE_HEIGHT);
-        if (idx >= 0 && idx < Math.min(data.previewLines.length, MAX_PREVIEW_LINES)) {
-          nextLine = idx + 1;
+        const offset = this.isNodeFolded(data.file.relativePath)
+          ? 0
+          : (this.scrollOffsets.get(data.file.relativePath) ?? 0);
+        if (idx >= 0 && idx < Math.min(data.previewLines.length - offset, MAX_PREVIEW_LINES)) {
+          nextLine = offset + idx + 1;
         }
       }
       if (nextLine !== this.hoveredLine) {
@@ -833,9 +854,14 @@ export class BlackboxCanvas {
       }
     });
     container.on('pointerdown', (e) => {
+      if (e.button !== 0) {
+        return;
+      }
       const local = e.getLocalPosition(container);
       if (local.y <= CARD_HEADER_HEIGHT) {
         e.stopPropagation();
+        this.hoverLineLayer.clear();
+        this.hoveredLine = null;
         this.draggingNode = {
           view,
           startClientX: e.global.x,
@@ -848,7 +874,7 @@ export class BlackboxCanvas {
     });
 
     container.on('pointertap', (e) => {
-      if (this.isDragging || this.draggingNode?.moved) {
+      if (e.button !== 0 || this.isDragging || this.draggingNode?.moved) {
         return;
       }
       const rect = this.getNodeScreenRect(data.file.relativePath);
@@ -860,9 +886,10 @@ export class BlackboxCanvas {
       if (local.y > CARD_HEADER_HEIGHT + CARD_PAD_Y && local.y < height - CARD_FOOTER_HEIGHT) {
         const idx = Math.floor((local.y - CARD_HEADER_HEIGHT - CARD_PAD_Y) / CARD_LINE_HEIGHT);
         if (this.isNodeFolded(data.file.relativePath)) {
-          const sym = data.symbols[Math.max(0, idx - 1)];
-          if (sym) {
-            line = sym.startLine;
+          const symOffset = data.imports.length > 0 ? 1 : 0;
+          const symIdx = idx - symOffset;
+          if (symIdx >= 0 && symIdx < data.symbols.length) {
+            line = data.symbols[symIdx].startLine;
           }
         } else {
           const offset = this.scrollOffsets.get(data.file.relativePath) ?? 0;
@@ -1193,7 +1220,14 @@ export class BlackboxCanvas {
     if (line === null) {
       return;
     }
-    const y = node.y + CARD_HEADER_HEIGHT + CARD_PAD_Y + (line - 1) * CARD_LINE_HEIGHT - 1.5;
+    const offset = this.isNodeFolded(node.data.file.relativePath)
+      ? 0
+      : (this.scrollOffsets.get(node.data.file.relativePath) ?? 0);
+    const visualIdx = line - 1 - offset;
+    if (visualIdx < 0 || visualIdx >= MAX_PREVIEW_LINES) {
+      return;
+    }
+    const y = node.y + CARD_HEADER_HEIGHT + CARD_PAD_Y + visualIdx * CARD_LINE_HEIGHT - 1.5;
     this.hoverLineLayer.rect(node.x + GUTTER_X + 1, y, node.width - GUTTER_X - 2, CARD_LINE_HEIGHT);
     this.hoverLineLayer.fill({ color: 0xffffff, alpha: 0.055 });
   }
@@ -1259,7 +1293,11 @@ export class BlackboxCanvas {
   }
 
   private edgeEndpoints(edge: GraphEdge, src: LayoutNode, dst: LayoutNode) {
-    const clampedLine = Math.max(1, Math.min(edge.line || 1, MAX_PREVIEW_LINES));
+    const offset = this.isNodeFolded(src.data.file.relativePath)
+      ? 0
+      : (this.scrollOffsets.get(src.data.file.relativePath) ?? 0);
+    const visualLine = (edge.line || 1) - offset;
+    const clampedLine = Math.max(1, Math.min(visualLine, MAX_PREVIEW_LINES));
     const srcY = Math.min(
       src.y + src.height - CARD_FOOTER_HEIGHT - 8,
       src.y + CARD_HEADER_HEIGHT + CARD_PAD_Y + (clampedLine - 0.5) * CARD_LINE_HEIGHT
@@ -1431,7 +1469,7 @@ export class BlackboxCanvas {
     const now = performance.now();
     for (const [path, pulse] of this.activePulses.entries()) {
       const elapsed = now - pulse.startedAt;
-      if (elapsed >= pulse.durationMs) {
+      if (elapsed >= pulse.pulseDurationMs) {
         this.activePulses.delete(path);
         const badge = this.diffBadges.get(path);
         if (badge) {
@@ -1444,10 +1482,17 @@ export class BlackboxCanvas {
       if (!node) {
         continue;
       }
-      const t = elapsed / pulse.durationMs;
+      const t = elapsed / pulse.pulseDurationMs;
       const wave = 0.5 + 0.5 * Math.sin(elapsed * 0.012);
       const fade = 1 - t;
       const expand = 3 + wave * 10;
+      const isRuntimeError = pulse.kind === 'runtime' && (pulse.status ?? 200) >= 400;
+      const pulseColor =
+        pulse.kind === 'runtime'
+          ? isRuntimeError
+            ? 0xef4444
+            : 0xfbbf24
+          : 0x10b981;
 
       this.pulseLayer.roundRect(
         node.x - expand,
@@ -1457,27 +1502,37 @@ export class BlackboxCanvas {
         CARD_RADIUS + expand * 0.4
       );
       this.pulseLayer.stroke({
-        color: 0x10b981,
+        color: pulseColor,
         width: 2.5 + wave * 1.5,
         alpha: fade * (0.45 + wave * 0.4),
       });
 
       let badge = this.diffBadges.get(path);
-      const labelText = `+${pulse.addedLines} -${pulse.removedLines}`;
-      if (!badge) {
+      const labelText =
+        pulse.kind === 'runtime'
+          ? `${pulse.status ?? 200} · ${pulse.durationMs ?? 0}ms`
+          : `+${pulse.addedLines} -${pulse.removedLines}`;
+      const textFill =
+        pulse.kind === 'runtime'
+          ? isRuntimeError
+            ? 0xf87171
+            : 0xfbbf24
+          : 0x34d399;
+      if (!badge || badge.destroyed) {
         badge = new Text({
           text: labelText,
           style: new TextStyle({
             fontFamily: CODE_FONT,
             fontSize: 11,
             fontWeight: '700',
-            fill: 0x34d399,
+            fill: textFill,
           }),
         });
         this.nodeLayer.addChild(badge);
         this.diffBadges.set(path, badge);
       } else {
         badge.text = labelText;
+        badge.style.fill = textFill;
       }
       badge.position.set(node.x + node.width - badge.width - 8, node.y - 18);
       badge.alpha = fade;
@@ -1504,19 +1559,24 @@ export class BlackboxCanvas {
       (e: WheelEvent) => {
         e.preventDefault();
 
-        // Shift+Wheel scrolls inside the hovered code card if longer than visible rows
+        // Shift+Wheel scrolls inside the hovered code card (handle macOS deltaX conversion too)
         if (e.shiftKey && this.hoveredPath && !this.isNodeFolded(this.hoveredPath)) {
           const nv = this.nodeViews.find(
             (v) => v.node.data.file.relativePath === this.hoveredPath
           );
           if (nv && nv.node.data.previewLines.length > MAX_PREVIEW_LINES) {
-            const maxOffset = nv.node.data.previewLines.length - MAX_PREVIEW_LINES;
-            const prev = this.scrollOffsets.get(this.hoveredPath) ?? 0;
-            const deltaRows = Math.sign(e.deltaY) * 3;
-            const next = Math.max(0, Math.min(maxOffset, prev + deltaRows));
-            if (next !== prev) {
-              this.scrollOffsets.set(this.hoveredPath, next);
-              this.rebakeSingleNode(this.hoveredPath);
+            const rawDelta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+            if (rawDelta !== 0) {
+              const maxOffset = nv.node.data.previewLines.length - MAX_PREVIEW_LINES;
+              const prev = this.scrollOffsets.get(this.hoveredPath) ?? 0;
+              const deltaRows = Math.sign(rawDelta) * 3;
+              const next = Math.max(0, Math.min(maxOffset, prev + deltaRows));
+              if (next !== prev) {
+                this.scrollOffsets.set(this.hoveredPath, next);
+                this.rebakeSingleNode(this.hoveredPath);
+                this.drawHoverLine(nv.node, this.hoveredLine);
+                this.redrawEdges();
+              }
             }
             return;
           }
@@ -1547,6 +1607,9 @@ export class BlackboxCanvas {
     let movedDistance = 0;
 
     canvas.addEventListener('pointerdown', (e: PointerEvent) => {
+      if (e.button !== 0) {
+        return;
+      }
       pointerDown = true;
       this.isDragging = false;
       movedDistance = 0;
