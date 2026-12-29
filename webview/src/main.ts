@@ -34,9 +34,24 @@ const naTrace = document.getElementById('na-trace')!;
 const naImpact = document.getElementById('na-impact')!;
 const naExplode = document.getElementById('na-explode')!;
 const naNote = document.getElementById('na-note')!;
+const naPeek = document.getElementById('na-peek')!;
+const naCopyPath = document.getElementById('na-copy-path')!;
 const naFold = document.getElementById('na-fold')!;
 const naFocus = document.getElementById('na-focus')!;
 const naSplit = document.getElementById('na-split')!;
+
+const inspector = document.getElementById('inspector')!;
+const inspFilename = document.getElementById('insp-filename')!;
+const inspPath = document.getElementById('insp-path')!;
+const inspClose = document.getElementById('insp-close')!;
+const inspOpen = document.getElementById('insp-open')!;
+const inspPeek = document.getElementById('insp-peek')!;
+const inspSplit = document.getElementById('insp-split')!;
+const inspCopy = document.getElementById('insp-copy')!;
+const inspTrace = document.getElementById('insp-trace')!;
+const inspBlast = document.getElementById('insp-blast')!;
+const inspExplode = document.getElementById('insp-explode')!;
+const inspBody = document.getElementById('insp-body')!;
 
 const engineDot = document.getElementById('engine-dot')!;
 const healthPills = document.getElementById('health-pills')!;
@@ -116,8 +131,237 @@ let transitionTimer: number | null = null;
 let transitionSafetyTimer: number | null = null;
 let isTransitioningToEditor = false;
 let hoveredActionPath: string | null = null;
+let selectedInspectPath: string | null = null;
 let menuOpen = false;
 let hideActionsTimer: number | null = null;
+
+function copyTextWithToast(text: string, label: string): void {
+  navigator.clipboard?.writeText(text).then(
+    () => showToast(`Copied ${label} to clipboard.`, 'info', 1800),
+    () => showToast(text, 'info', 5000)
+  );
+}
+
+function openQuickPeek(relativePath: string): void {
+  const rect = canvas.getNodeScreenRect(relativePath);
+  if (rect) {
+    editors.setNextOriginRect(rect);
+  }
+  vscode.postMessage({ type: 'file:read', relativePath });
+}
+
+function renderInspector(relativePath: string | null): void {
+  selectedInspectPath = relativePath;
+  if (!relativePath) {
+    inspector.classList.add('hidden');
+    return;
+  }
+  const node = canvas.getNodeData(relativePath);
+  if (!node) {
+    inspector.classList.add('hidden');
+    return;
+  }
+
+  inspFilename.textContent = node.file.name;
+  inspPath.textContent = relativePath;
+  inspBody.innerHTML = '';
+
+  // Health & Metadata badges
+  const metaSec = document.createElement('div');
+  metaSec.className = 'insp-section';
+  const metaGrid = document.createElement('div');
+  metaGrid.className = 'insp-meta-grid';
+  const badges: { text: string; cls?: string }[] = [
+    { text: node.file.language },
+    { text: node.file.category },
+    { text: `${node.file.lineCount}L` },
+    { text: `${node.symbols.length} sym` },
+  ];
+  if (node.churnCount > 0) {
+    badges.push({ text: `${node.churnCount} commits (30d)` });
+  }
+  if (node.gitStatus) {
+    badges.push({ text: `git: ${node.gitStatus}` });
+  }
+  if (node.inCycle) {
+    badges.push({ text: '⟳ cycle', cls: 'insp-badge-cycle' });
+  }
+  if (node.isHub) {
+    badges.push({ text: '◎ hub' });
+  }
+  if (node.isUnreferenced) {
+    badges.push({ text: '∅ unused' });
+  }
+  for (const b of badges) {
+    const span = document.createElement('span');
+    span.className = b.cls ? `insp-badge ${b.cls}` : 'insp-badge';
+    span.textContent = b.text;
+    metaGrid.appendChild(span);
+  }
+  metaSec.appendChild(metaGrid);
+  inspBody.appendChild(metaSec);
+
+  // Note section (readable & editable!)
+  const noteSec = document.createElement('div');
+  noteSec.className = 'insp-section';
+  const noteTitle = document.createElement('div');
+  noteTitle.className = 'insp-sec-title';
+  noteTitle.textContent = 'Note';
+  const noteArea = document.createElement('textarea');
+  noteArea.className = 'insp-note-box';
+  noteArea.placeholder = 'Add an architectural note for this file…';
+  noteArea.value = notesMap[relativePath] ?? '';
+  const noteSave = document.createElement('button');
+  noteSave.type = 'button';
+  noteSave.className = 'insp-note-save';
+  noteSave.textContent = 'Save Note';
+  noteSave.addEventListener('click', () => {
+    vscode.postMessage({ type: 'note:set', relativePath, note: noteArea.value });
+    showToast('Note saved.', 'info', 1600);
+  });
+  noteSec.append(noteTitle, noteArea, noteSave);
+  inspBody.appendChild(noteSec);
+
+  // Diagnostics section
+  const diag = canvas.getDiagnosticsForFile(relativePath);
+  if (diag && diag.lines.length > 0) {
+    const diagSec = document.createElement('div');
+    diagSec.className = 'insp-section';
+    const t = document.createElement('div');
+    t.className = 'insp-sec-title';
+    t.textContent = `Diagnostics (${diag.errorCount} err · ${diag.warningCount} warn)`;
+    diagSec.appendChild(t);
+    for (const dl of diag.lines.slice(0, 12)) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `insp-row-btn ${dl.severity === 'error' ? 'insp-diag-err' : 'insp-diag-warn'}`;
+      btn.textContent = `L${dl.line}: ${dl.message}`;
+      btn.addEventListener('click', () => openNodeInNativeEditor(relativePath, dl.line));
+      diagSec.appendChild(btn);
+    }
+    inspBody.appendChild(diagSec);
+  }
+
+  // Routes section
+  const routes = canvas.getRoutesForFile(relativePath);
+  if (routes.length > 0) {
+    const rSec = document.createElement('div');
+    rSec.className = 'insp-section';
+    const t = document.createElement('div');
+    t.className = 'insp-sec-title';
+    t.textContent = `Endpoints (${routes.length})`;
+    rSec.appendChild(t);
+    for (const r of routes) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'insp-row-btn insp-route-tag';
+      btn.textContent = `${r.method} ${r.rawPath} (L${r.line})`;
+      btn.addEventListener('click', () => openNodeInNativeEditor(relativePath, r.line));
+      rSec.appendChild(btn);
+    }
+    inspBody.appendChild(rSec);
+  }
+
+  // Symbols section
+  if (node.symbols.length > 0) {
+    const sSec = document.createElement('div');
+    sSec.className = 'insp-section';
+    const t = document.createElement('div');
+    t.className = 'insp-sec-title';
+    t.textContent = `Symbols (${node.symbols.length})`;
+    sSec.appendChild(t);
+    for (const sym of node.symbols.slice(0, 20)) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'insp-row-btn';
+      btn.textContent = `${sym.exported ? 'export ' : ''}${sym.kind} ${sym.name} (L${sym.startLine})`;
+      btn.addEventListener('click', () => openNodeInNativeEditor(relativePath, sym.startLine));
+      sSec.appendChild(btn);
+    }
+    inspBody.appendChild(sSec);
+  }
+
+  // Connected callers / callees
+  const conn = canvas.getConnectedFiles(relativePath);
+  if (conn.incoming.length > 0 || conn.outgoing.length > 0) {
+    const dSec = document.createElement('div');
+    dSec.className = 'insp-section';
+    const t = document.createElement('div');
+    t.className = 'insp-sec-title';
+    t.textContent = `Dependencies (←${conn.incoming.length} / ${conn.outgoing.length}→)`;
+    dSec.appendChild(t);
+    for (const e of conn.incoming.slice(0, 10)) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'insp-row-btn';
+      btn.textContent = `← ${e.source}`;
+      btn.addEventListener('click', () => {
+        canvas.focusNode(e.source);
+        canvas.setSelectedPath(e.source);
+      });
+      dSec.appendChild(btn);
+    }
+    for (const e of conn.outgoing.slice(0, 10)) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'insp-row-btn';
+      btn.textContent = `→ ${e.target}`;
+      btn.addEventListener('click', () => {
+        canvas.focusNode(e.target);
+        canvas.setSelectedPath(e.target);
+      });
+      dSec.appendChild(btn);
+    }
+    inspBody.appendChild(dSec);
+  }
+
+  inspector.classList.remove('hidden');
+}
+
+inspClose.addEventListener('click', () => canvas.setSelectedPath(null));
+inspOpen.addEventListener('click', () => {
+  if (selectedInspectPath) {
+    openNodeInNativeEditor(selectedInspectPath);
+  }
+});
+inspPeek.addEventListener('click', () => {
+  if (selectedInspectPath) {
+    openQuickPeek(selectedInspectPath);
+  }
+});
+inspSplit.addEventListener('click', () => {
+  if (selectedInspectPath) {
+    vscode.postMessage({ type: 'file:open', relativePath: selectedInspectPath });
+  }
+});
+inspCopy.addEventListener('click', () => {
+  if (selectedInspectPath) {
+    copyTextWithToast(selectedInspectPath, 'path');
+  }
+});
+inspTrace.addEventListener('click', () => {
+  if (selectedInspectPath) {
+    vscode.postMessage({
+      type: 'trace:request',
+      fromPath: selectedInspectPath,
+      includeHidden: toggleHidden.checked,
+    });
+  }
+});
+inspBlast.addEventListener('click', () => {
+  if (selectedInspectPath) {
+    vscode.postMessage({
+      type: 'blast:request',
+      fromPath: selectedInspectPath,
+      includeHidden: toggleHidden.checked,
+    });
+  }
+});
+inspExplode.addEventListener('click', () => {
+  if (selectedInspectPath) {
+    vscode.postMessage({ type: 'symbol:explode', filePath: selectedInspectPath });
+  }
+});
 
 function askInlinePrompt(title: string, initialValue = ''): Promise<string | null> {
   if (activePromptResolve) {
@@ -301,6 +545,25 @@ const canvas = new BlackboxCanvas(canvasRoot, {
   onOpenFile: (relativePath, _rect, line) => {
     openNodeInNativeEditor(relativePath, line);
   },
+  onSelectFile: (relativePath) => {
+    renderInspector(relativePath);
+  },
+  onContextMenu: (relativePath, clientX, clientY) => {
+    closeAllPopovers();
+    hoveredActionPath = relativePath;
+    naFocus.classList.toggle('active', canvas.isFileFocused(relativePath));
+    naFold.querySelector('span')!.textContent = canvas.isFileFolded(relativePath)
+      ? 'Unfold Card'
+      : 'Fold Card';
+    const menuW = 190;
+    const menuH = 290;
+    const menuLeft = Math.max(12, Math.min(window.innerWidth - menuW - 12, clientX));
+    const menuTop = Math.max(54, Math.min(window.innerHeight - menuH - 12, clientY));
+    nodeActions.style.left = `${menuLeft}px`;
+    nodeActions.style.top = `${menuTop}px`;
+    nodeActions.classList.remove('hidden');
+    menuOpen = true;
+  },
   onHoverFile: (relativePath, rect) => {
     if (hideActionsTimer !== null) {
       window.clearTimeout(hideActionsTimer);
@@ -308,6 +571,10 @@ const canvas = new BlackboxCanvas(canvasRoot, {
     }
     if (!menuOpen || hoveredActionPath === relativePath) {
       hoveredActionPath = relativePath;
+      naFocus.classList.toggle('active', canvas.isFileFocused(relativePath));
+      naFold.querySelector('span')!.textContent = canvas.isFileFolded(relativePath)
+        ? 'Unfold Card'
+        : 'Fold Card';
       const btnLeft = Math.max(12, Math.min(window.innerWidth - 36, rect.left + rect.width - 30));
       const btnTop = Math.max(58, rect.top - 26);
       nodeMenuTrigger.style.left = `${btnLeft}px`;
@@ -427,6 +694,26 @@ naExplode.addEventListener('click', (e) => {
   }
   vscode.postMessage({ type: 'symbol:explode', filePath: hoveredActionPath });
   closeNodeMenu(true);
+});
+
+naPeek.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (!hoveredActionPath) {
+    return;
+  }
+  const targetPath = hoveredActionPath;
+  closeNodeMenu(true);
+  openQuickPeek(targetPath);
+});
+
+naCopyPath.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (!hoveredActionPath) {
+    return;
+  }
+  const targetPath = hoveredActionPath;
+  closeNodeMenu(true);
+  copyTextWithToast(targetPath, 'path');
 });
 
 naNote.addEventListener('click', (e) => {
@@ -1009,11 +1296,19 @@ window.addEventListener('keydown', (e) => {
       searchInput.value = '';
       canvas.setSearchQuery('');
       updateSearchUI();
+    } else if (selectedInspectPath) {
+      canvas.setSelectedPath(null);
     }
     return;
   }
 
   if (isTyping || editors.isOpen()) {
+    return;
+  }
+
+  if (e.key === ' ' && selectedInspectPath) {
+    e.preventDefault();
+    openQuickPeek(selectedInspectPath);
     return;
   }
 
