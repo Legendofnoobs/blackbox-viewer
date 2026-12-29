@@ -158,6 +158,8 @@ pub struct GraphEdge {
     pub kind: EdgeKind,
     pub label: String,
     pub line: u32,
+    #[serde(default)]
+    pub is_cycle_edge: bool,
 }
 
 /// Enriched file node returned as part of `repo/graph`.
@@ -171,6 +173,16 @@ pub struct GraphNode {
     pub preview_lines: Vec<String>,
     pub outgoing_count: u32,
     pub incoming_count: u32,
+    #[serde(default)]
+    pub in_cycle: bool,
+    #[serde(default)]
+    pub is_hub: bool,
+    #[serde(default)]
+    pub is_unreferenced: bool,
+    #[serde(default)]
+    pub churn_count: u32,
+    #[serde(default)]
+    pub git_status: Option<String>,
 }
 
 /// Summary statistics for `repo/graph`.
@@ -256,6 +268,27 @@ pub struct TraceResult {
     pub origin_path: String,
     pub steps: Vec<TraceStep>,
     pub matched_route: Option<HttpEndpoint>,
+}
+
+/// Summary metrics for a reverse Blast Radius upstream impact query.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BlastRadiusSummary {
+    pub total_files: u32,
+    pub ui_components: u32,
+    pub api_clients: u32,
+    pub routes: u32,
+}
+
+/// Result payload for `trace/blastRadius`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BlastRadiusResult {
+    pub target_path: String,
+    pub steps: Vec<TraceStep>,
+    pub summary: BlastRadiusSummary,
 }
 
 /// Result payload for `engine/ping`.
