@@ -5,6 +5,7 @@ import { javascript } from '@codemirror/lang-javascript';
 import { python } from '@codemirror/lang-python';
 import { rust } from '@codemirror/lang-rust';
 import { oneDark } from '@codemirror/theme-one-dark';
+import type { ScreenRect } from './canvas';
 import type { FileContentPayload, LiveEditPayload } from './types';
 
 export interface EditorPortalCallbacks {
@@ -12,70 +13,105 @@ export interface EditorPortalCallbacks {
   onSave: (relativePath: string) => void;
   onOpenInTab: (relativePath: string) => void;
   onTrace: (relativePath: string) => void;
+  onClose: (relativePath: string) => void;
 }
 
-interface FloatingEditor {
+interface ActiveEditor {
   relativePath: string;
   el: HTMLElement;
   badgeEl: HTMLElement;
   view: EditorView;
   suppressEmit: boolean;
   debounceTimer: number | null;
-  lastUsed: number;
 }
 
-const MAX_EDITORS = 3;
+const cardTheme = EditorView.theme(
+  {
+    '&': {
+      height: '100%',
+      backgroundColor: '#0d0d10',
+      color: '#d4d4d8',
+      fontSize: '13.5px',
+    },
+    '.cm-scroller': {
+      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+      lineHeight: '1.55',
+    },
+    '.cm-content': {
+      padding: '14px 0',
+    },
+    '.cm-gutters': {
+      backgroundColor: '#0d0d10',
+      color: '#52525b',
+      borderRight: '1px solid #1e1e24',
+    },
+    '.cm-activeLine': {
+      backgroundColor: 'rgba(255, 255, 255, 0.03)',
+    },
+    '.cm-activeLineGutter': {
+      backgroundColor: 'rgba(255, 255, 255, 0.04)',
+      color: '#a1a1aa',
+    },
+  },
+  { dark: true }
+);
 
+/**
+ * Expands the clicked code card itself into a screen-fitting live CodeMirror 6 editor.
+ */
 export class EditorPortal {
-  private editors = new Map<string, FloatingEditor>();
-  private zIndexCounter = 30;
+  private active: ActiveEditor | null = null;
+  private pendingOriginRect: ScreenRect | null = null;
 
   constructor(
     private readonly container: HTMLElement,
     private readonly callbacks: EditorPortalCallbacks
   ) {}
 
-  public openOrFocus(payload: FileContentPayload): void {
-    const existing = this.editors.get(payload.relativePath);
-    if (existing) {
-      this.focusEditor(existing);
-      this.applyExternalContent(existing, payload.content);
+  public setNextOriginRect(rect: ScreenRect): void {
+    this.pendingOriginRect = rect;
+  }
+
+  public isOpen(): boolean {
+    return this.active !== null;
+  }
+
+  public openExpanded(payload: FileContentPayload): void {
+    if (this.active && this.active.relativePath === payload.relativePath) {
+      this.applyExternalContent(this.active, payload.content);
       return;
     }
 
-    if (this.editors.size >= MAX_EDITORS) {
-      let oldest: FloatingEditor | null = null;
-      for (const ed of this.editors.values()) {
-        if (!oldest || ed.lastUsed < oldest.lastUsed) {
-          oldest = ed;
-        }
-      }
-      if (oldest) {
-        this.close(oldest.relativePath);
-      }
-    }
+    // Replace previous editor instantly without firing restoreCamera
+    this.destroyActive();
+
+    const origin = this.pendingOriginRect;
+    this.pendingOriginRect = null;
 
     const el = document.createElement('div');
-    el.className = 'floating-editor';
-    const offset = this.editors.size * 28;
-    el.style.right = `${20 + offset}px`;
-    el.style.bottom = `${20 + offset}px`;
-    el.style.zIndex = String(++this.zIndexCounter);
+    el.className = 'expanded-node-editor';
 
     const header = document.createElement('div');
     header.className = 'fe-header';
 
-    const titleWrap = document.createElement('div');
-    titleWrap.className = 'fe-title-wrap';
+    const leftMeta = document.createElement('div');
+    leftMeta.className = 'fe-left';
 
-    const title = document.createElement('span');
-    title.className = 'fe-title';
-    title.textContent = payload.relativePath;
-    titleWrap.appendChild(title);
+    const backBtn = document.createElement('button');
+    backBtn.className = 'fe-back-btn';
+    backBtn.textContent = '← Canvas';
+    backBtn.title = 'Return to canvas (Esc)';
+    backBtn.addEventListener('click', () => this.close());
+    leftMeta.appendChild(backBtn);
 
     const badgeEl = document.createElement('span');
     badgeEl.className = 'fe-badge hidden';
-    titleWrap.appendChild(badgeEl);
+    leftMeta.appendChild(badgeEl);
+
+    const title = document.createElement('span');
+    title.className = 'fe-title';
+    title.textContent = payload.relativePath.split('/').pop() ?? payload.relativePath;
+    title.title = payload.relativePath;
 
     const actions = document.createElement('div');
     actions.className = 'fe-actions';
@@ -98,25 +134,25 @@ export class EditorPortal {
 
     const closeBtn = document.createElement('button');
     closeBtn.textContent = '×';
-    closeBtn.title = 'Close inline editor';
-    closeBtn.addEventListener('click', () => this.close(payload.relativePath));
+    closeBtn.title = 'Close editor (Esc)';
+    closeBtn.addEventListener('click', () => this.close());
 
     actions.append(traceBtn, saveBtn, tabBtn, closeBtn);
-    header.append(titleWrap, actions);
+    header.append(leftMeta, title, actions);
 
     const body = document.createElement('div');
     body.className = 'fe-body';
 
     el.append(header, body);
     this.container.appendChild(el);
+    this.container.classList.add('portal-open');
 
-    const editorRef: Partial<FloatingEditor> = {
+    const editorRef: Partial<ActiveEditor> = {
       relativePath: payload.relativePath,
       el,
       badgeEl,
       suppressEmit: false,
       debounceTimer: null,
-      lastUsed: Date.now(),
     };
 
     const view = new EditorView({
@@ -125,12 +161,20 @@ export class EditorPortal {
         extensions: [
           basicSetup,
           oneDark,
+          cardTheme,
           languageExtension(payload.relativePath),
           keymap.of([
             {
               key: 'Mod-s',
               run: () => {
                 this.callbacks.onSave(payload.relativePath);
+                return true;
+              },
+            },
+            {
+              key: 'Escape',
+              run: () => {
+                this.close();
                 return true;
               },
             },
@@ -153,48 +197,72 @@ export class EditorPortal {
     });
 
     editorRef.view = view;
-    const editor = editorRef as FloatingEditor;
-    this.editors.set(payload.relativePath, editor);
+    this.active = editorRef as ActiveEditor;
 
-    el.addEventListener('mousedown', () => this.focusEditor(editor));
-    this.enableDragging(el, header);
+    // FLIP-style smooth growth from the clicked node's exact screen rect to full fitted screen
+    if (origin) {
+      const targetRect = el.getBoundingClientRect();
+      const scaleX = Math.max(0.2, origin.width / Math.max(1, targetRect.width));
+      const scaleY = Math.max(0.2, origin.height / Math.max(1, targetRect.height));
+      const dx = origin.left + origin.width / 2 - (targetRect.left + targetRect.width / 2);
+      const dy = origin.top + origin.height / 2 - (targetRect.top + targetRect.height / 2);
+
+      el.style.transition = 'none';
+      el.style.opacity = '0.65';
+      el.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(${scaleX}, ${scaleY})`;
+
+      requestAnimationFrame(() => {
+        el.style.transition =
+          'transform 260ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease-out';
+        el.style.opacity = '1';
+        el.style.transform = 'translate3d(0, 0, 0) scale(1, 1)';
+      });
+    } else {
+      el.style.opacity = '1';
+      el.style.transform = 'translate3d(0, 0, 0) scale(1, 1)';
+    }
+
+    window.setTimeout(() => view.focus(), 180);
   }
 
   public applyLiveEdit(payload: LiveEditPayload): void {
-    const editor = this.editors.get(payload.relativePath);
-    if (!editor) {
+    if (!this.active || this.active.relativePath !== payload.relativePath) {
       return;
     }
-    this.applyExternalContent(editor, payload.content);
-    editor.badgeEl.textContent =
+    this.applyExternalContent(this.active, payload.content);
+    this.active.badgeEl.textContent =
       payload.source === 'disk'
         ? `AI +${payload.addedLines} -${payload.removedLines}`
         : `LIVE +${payload.addedLines} -${payload.removedLines}`;
-    editor.badgeEl.classList.remove('hidden');
+    this.active.badgeEl.classList.remove('hidden');
     window.setTimeout(() => {
-      editor.badgeEl.classList.add('hidden');
+      this.active?.badgeEl.classList.add('hidden');
     }, 3500);
   }
 
-  public close(relativePath: string): void {
-    const editor = this.editors.get(relativePath);
-    if (!editor) {
+  public close(): void {
+    if (!this.active) {
       return;
     }
-    if (editor.debounceTimer !== null) {
-      window.clearTimeout(editor.debounceTimer);
+    const closingPath = this.active.relativePath;
+    this.destroyActive();
+    this.callbacks.onClose(closingPath);
+  }
+
+  private destroyActive(): void {
+    if (!this.active) {
+      return;
     }
-    editor.view.destroy();
-    editor.el.remove();
-    this.editors.delete(relativePath);
+    if (this.active.debounceTimer !== null) {
+      window.clearTimeout(this.active.debounceTimer);
+    }
+    this.active.view.destroy();
+    this.active.el.remove();
+    this.active = null;
+    this.container.classList.remove('portal-open');
   }
 
-  private focusEditor(editor: FloatingEditor): void {
-    editor.lastUsed = Date.now();
-    editor.el.style.zIndex = String(++this.zIndexCounter);
-  }
-
-  private applyExternalContent(editor: FloatingEditor, nextContent: string): void {
+  private applyExternalContent(editor: ActiveEditor, nextContent: string): void {
     const current = editor.view.state.doc.toString();
     if (current === nextContent) {
       return;
@@ -211,43 +279,6 @@ export class EditorPortal {
     } finally {
       editor.suppressEmit = false;
     }
-  }
-
-  private enableDragging(el: HTMLElement, handle: HTMLElement): void {
-    let dragging = false;
-    let startX = 0;
-    let startY = 0;
-    let origLeft = 0;
-    let origTop = 0;
-
-    handle.addEventListener('mousedown', (e) => {
-      if ((e.target as HTMLElement).tagName === 'BUTTON') {
-        return;
-      }
-      dragging = true;
-      const rect = el.getBoundingClientRect();
-      startX = e.clientX;
-      startY = e.clientY;
-      origLeft = rect.left;
-      origTop = rect.top;
-      el.style.left = `${origLeft}px`;
-      el.style.top = `${origTop}px`;
-      el.style.right = 'auto';
-      el.style.bottom = 'auto';
-      e.preventDefault();
-    });
-
-    window.addEventListener('mousemove', (e) => {
-      if (!dragging) {
-        return;
-      }
-      el.style.left = `${origLeft + (e.clientX - startX)}px`;
-      el.style.top = `${Math.max(64, origTop + (e.clientY - startY))}px`;
-    });
-
-    window.addEventListener('mouseup', () => {
-      dragging = false;
-    });
   }
 }
 

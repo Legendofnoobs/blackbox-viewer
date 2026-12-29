@@ -37,16 +37,22 @@ const editors = new EditorPortal(editorPortalRoot, {
     vscode.postMessage({ type: 'file:open', relativePath });
   },
   onTrace: (relativePath) => {
+    editors.close();
     vscode.postMessage({
       type: 'trace:request',
       fromPath: relativePath,
       includeHidden: toggleHidden.checked,
     });
   },
+  onClose: () => {
+    canvas.restoreCamera();
+  },
 });
 
 const canvas = new BlackboxCanvas(canvasRoot, {
-  onOpenFile: (relativePath) => {
+  onOpenFile: (relativePath, originRect) => {
+    editors.setNextOriginRect(originRect);
+    canvas.expandToNode(relativePath);
     vscode.postMessage({ type: 'file:read', relativePath });
   },
   onZoomChange: (zoom, tier: ZoomTier) => {
@@ -131,7 +137,7 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       break;
     }
     case 'file:content': {
-      editors.openOrFocus(msg.payload);
+      editors.openExpanded(msg.payload);
       break;
     }
     case 'live:edit': {
@@ -160,8 +166,24 @@ livePill.addEventListener('click', () => {
   if (!latestEditedPath) {
     return;
   }
-  canvas.focusNode(latestEditedPath);
+  const rect = canvas.getNodeScreenRect(latestEditedPath);
+  if (rect) {
+    editors.setNextOriginRect(rect);
+  }
+  canvas.expandToNode(latestEditedPath);
   vscode.postMessage({ type: 'file:read', relativePath: latestEditedPath });
+});
+
+editorPortalRoot.addEventListener('click', (e) => {
+  if (e.target === editorPortalRoot && editors.isOpen()) {
+    editors.close();
+  }
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && editors.isOpen()) {
+    editors.close();
+  }
 });
 
 searchInput.addEventListener('input', () => {
