@@ -139,13 +139,32 @@ export interface FileContentPayload {
   languageId: string;
 }
 
+export interface ChangedLine {
+  line: number;
+  kind: 'added' | 'modified';
+}
+
 export interface LiveEditPayload {
   relativePath: string;
   addedLines: number;
   removedLines: number;
+  changedLines: ChangedLine[];
   source: 'editor' | 'disk';
   content: string;
   timestamp: number;
+}
+
+export interface DiagnosticLine {
+  line: number;
+  severity: 'error' | 'warning';
+  message: string;
+}
+
+export interface FileDiagnosticsPayload {
+  relativePath: string;
+  errorCount: number;
+  warningCount: number;
+  lines: DiagnosticLine[];
 }
 
 export type HostMessage =
@@ -153,6 +172,7 @@ export type HostMessage =
   | { type: 'repo:graphResult'; payload: GraphResult }
   | { type: 'file:content'; payload: FileContentPayload }
   | { type: 'live:edit'; payload: LiveEditPayload }
+  | { type: 'diagnostics:update'; payload: FileDiagnosticsPayload[] }
   | { type: 'trace:result'; payload: TraceResult }
   | { type: 'canvas:restoreCamera' }
   | { type: 'engine:error'; payload: { message: string } };

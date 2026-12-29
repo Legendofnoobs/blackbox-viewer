@@ -2,10 +2,16 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 
+export interface ChangedLine {
+  line: number;
+  kind: 'added' | 'modified';
+}
+
 export interface LiveEditPayload {
   relativePath: string;
   addedLines: number;
   removedLines: number;
+  changedLines: ChangedLine[];
   source: 'editor' | 'disk';
   content: string;
   timestamp: number;
@@ -61,8 +67,8 @@ export class DocumentSyncManager implements vscode.Disposable {
       const prevContent = this.lastSnapshots.get(rel) ?? nextContent;
       this.lastSnapshots.set(rel, nextContent);
 
-      const { addedLines, removedLines } = estimateLineDelta(prevContent, nextContent, event.contentChanges);
-      this.emitLiveEdit(rel, addedLines, removedLines, 'editor', nextContent);
+      const { addedLines, removedLines, changedLines } = computeLineDiff(prevContent, nextContent);
+      this.emitLiveEdit(rel, addedLines, removedLines, changedLines, 'editor', nextContent);
     });
 
     this.disposables.push(docChange);
@@ -92,8 +98,8 @@ export class DocumentSyncManager implements vscode.Disposable {
           return;
         }
         this.lastSnapshots.set(rel, nextContent);
-        const { addedLines, removedLines } = diffLineCounts(prevContent ?? '', nextContent);
-        this.emitLiveEdit(rel, addedLines, removedLines, 'disk', nextContent);
+        const { addedLines, removedLines, changedLines } = computeLineDiff(prevContent ?? '', nextContent);
+        this.emitLiveEdit(rel, addedLines, removedLines, changedLines, 'disk', nextContent);
       } catch {
         // Ignore transient or deleted files
       }
@@ -107,6 +113,7 @@ export class DocumentSyncManager implements vscode.Disposable {
     relativePath: string,
     addedLines: number,
     removedLines: number,
+    changedLines: ChangedLine[],
     source: 'editor' | 'disk',
     content: string
   ): void {
@@ -114,6 +121,7 @@ export class DocumentSyncManager implements vscode.Disposable {
       relativePath,
       addedLines,
       removedLines,
+      changedLines,
       source,
       content,
       timestamp: Date.now(),
@@ -199,24 +207,10 @@ export class DocumentSyncManager implements vscode.Disposable {
   }
 }
 
-function estimateLineDelta(
+function computeLineDiff(
   prev: string,
-  next: string,
-  changes: readonly vscode.TextDocumentContentChangeEvent[]
-): { addedLines: number; removedLines: number } {
-  if (prev !== next) {
-    return diffLineCounts(prev, next);
-  }
-  let addedLines = 0;
-  let removedLines = 0;
-  for (const ch of changes) {
-    addedLines += ch.text.split('\n').length - 1;
-    removedLines += ch.range.end.line - ch.range.start.line;
-  }
-  return { addedLines: Math.max(0, addedLines), removedLines: Math.max(0, removedLines) };
-}
-
-function diffLineCounts(prev: string, next: string): { addedLines: number; removedLines: number } {
+  next: string
+): { addedLines: number; removedLines: number; changedLines: ChangedLine[] } {
   const a = prev.split('\n');
   const b = next.split('\n');
   const minLen = Math.min(a.length, b.length);
@@ -231,8 +225,18 @@ function diffLineCounts(prev: string, next: string): { addedLines: number; remov
   ) {
     suffix++;
   }
-  return {
-    addedLines: Math.max(0, b.length - prefix - suffix),
-    removedLines: Math.max(0, a.length - prefix - suffix),
-  };
+  const addedLines = Math.max(0, b.length - prefix - suffix);
+  const removedLines = Math.max(0, a.length - prefix - suffix);
+
+  const changedLines: ChangedLine[] = [];
+  const endNew = b.length - suffix;
+  const oldChangedEnd = a.length - suffix;
+  for (let i = prefix; i < endNew && changedLines.length < 120; i++) {
+    changedLines.push({
+      line: i + 1,
+      kind: i < oldChangedEnd ? 'modified' : 'added',
+    });
+  }
+
+  return { addedLines, removedLines, changedLines };
 }
