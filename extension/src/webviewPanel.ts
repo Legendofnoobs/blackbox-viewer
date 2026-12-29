@@ -108,6 +108,12 @@ export class BlackboxWebviewPanel {
       onBlastResult: (result) => {
         this.panel.webview.postMessage({ type: 'blast:result', payload: result });
       },
+      onActivity: (tool, detail) => {
+        this.panel.webview.postMessage({
+          type: 'mcp:activity',
+          payload: { tool, detail, timestamp: Date.now() },
+        });
+      },
     });
     this.disposables.push(
       this.documentSync,

@@ -11,6 +11,7 @@ export interface McpServerHooks {
   onMetadataChanged: () => void;
   onTraceResult: (result: unknown) => void;
   onBlastResult: (result: unknown) => void;
+  onActivity?: (tool: string, detail: string) => void;
 }
 
 const TOOL_DEFINITIONS = [
@@ -213,6 +214,7 @@ export class BlackboxMcpServer implements vscode.Disposable {
         const args = (params.arguments as Record<string, unknown>) ?? {};
         try {
           const data = await this.callTool(toolName, args);
+          this.hooks.onActivity?.(toolName, String(args.filePath ?? ''));
           return {
             jsonrpc: '2.0',
             id,
