@@ -11,6 +11,7 @@ import {
   type LayoutNode,
 } from './layout';
 import { tokenizeLine } from './syntax';
+import { drawLanguageIcon } from './fileIcons';
 import type { MinimapState } from './minimap';
 import type {
   ChangedLine,
@@ -19,7 +20,6 @@ import type {
   GraphEdge,
   GraphNode,
   HttpEndpoint,
-  Language,
 } from './types';
 
 export type ZoomTier = 'MACRO' | 'MESO' | 'MICRO';
@@ -71,17 +71,6 @@ const PULSE_DURATION_MS = 4500;
 const CARD_RADIUS = 10;
 const GUTTER_X = 38;
 const CODE_FONT = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
-
-const LANG_CHIPS: Partial<Record<Language, { label: string; dot: string }>> = {
-  typeScript: { label: 'TS', dot: '#3b82f6' },
-  tsx: { label: 'TSX', dot: '#60a5fa' },
-  javaScript: { label: 'JS', dot: '#eab308' },
-  jsx: { label: 'JSX', dot: '#facc15' },
-  python: { label: 'PY', dot: '#10b981' },
-  rust: { label: 'RS', dot: '#f97316' },
-  go: { label: 'GO', dot: '#06b6d4' },
-  sql: { label: 'SQL', dot: '#a855f7' },
-};
 
 const ROLE_LABELS: Record<FileCategory, string> = {
   uiComponent: 'UI',
@@ -917,37 +906,22 @@ export class BlackboxCanvas {
     ctx.lineTo(width, CARD_HEADER_HEIGHT + 0.5);
     ctx.stroke();
 
-    // Header LEFT: language chip + filename + muted parent directory
-    const chip = LANG_CHIPS[data.file.language] ?? { label: 'SRC', dot: '#71717a' };
-    ctx.fillStyle = '#1d1d24';
-    roundRectPath(ctx, 11, 10, 32, 20, 5);
-    ctx.fill();
-    ctx.strokeStyle = '#2c2c35';
-    ctx.lineWidth = 1;
-    ctx.stroke();
+    // Header LEFT: crisp vector language icon + filename + muted parent directory
+    drawLanguageIcon(ctx, data.file.language, 11, 9, 22);
 
-    ctx.fillStyle = chip.dot;
-    ctx.beginPath();
-    ctx.arc(18, 20, 2.5, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.fillStyle = '#d4d4d8';
-    ctx.font = `700 8.5px ${CODE_FONT}`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText(chip.label, 24, 20.5);
-
     const fileName =
-      data.file.name.length > 26 ? `${data.file.name.slice(0, 24)}…` : data.file.name;
+      data.file.name.length > 28 ? `${data.file.name.slice(0, 26)}…` : data.file.name;
     ctx.fillStyle = '#f4f4f5';
     ctx.font = '600 12.5px ui-sans-serif, system-ui, -apple-system, sans-serif';
-    ctx.fillText(fileName, 51, 15.5);
+    ctx.fillText(fileName, 41, 15.5);
 
     const parentDir = data.file.directory ? `${data.file.directory}/` : '/';
-    const dirDisplay = parentDir.length > 42 ? `…${parentDir.slice(-40)}` : parentDir;
+    const dirDisplay = parentDir.length > 44 ? `…${parentDir.slice(-42)}` : parentDir;
     ctx.fillStyle = '#63636e';
     ctx.font = `400 9.5px ${CODE_FONT}`;
-    ctx.fillText(dirDisplay, 51, 29.5);
+    ctx.fillText(dirDisplay, 41, 29.5);
 
     // Header RIGHT: understated role micro-pill + optional diagnostic badge
     const noteText = this.notesByFile.get(data.file.relativePath);
