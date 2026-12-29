@@ -7,6 +7,7 @@ import { DiagnosticsBridge } from './diagnosticsBridge';
 import { WorkspaceMetadataStore } from './workspaceState';
 import { RuntimeTelemetryServer } from './runtimeServer';
 import { resolveSymbolLinks } from './lspBridge';
+import { BlackboxMcpServer } from './mcpServer';
 
 type WebviewMessage =
   | { type: 'webview:ready' }
@@ -24,7 +25,8 @@ type WebviewMessage =
   | { type: 'flow:delete'; name: string }
   | { type: 'note:set'; relativePath: string; note: string }
   | { type: 'lsp:symbolLinks'; relativePath: string; line: number; symbolName: string }
-  | { type: 'runtime:toggle'; enabled: boolean };
+  | { type: 'runtime:toggle'; enabled: boolean }
+  | { type: 'mcp:toggle'; enabled: boolean };
 
 export class BlackboxWebviewPanel {
   public static current: BlackboxWebviewPanel | undefined;
@@ -35,6 +37,7 @@ export class BlackboxWebviewPanel {
   private readonly diagnosticsBridge: DiagnosticsBridge;
   private readonly metadataStore: WorkspaceMetadataStore;
   private readonly runtimeServer: RuntimeTelemetryServer;
+  private readonly mcpServer: BlackboxMcpServer;
   private currentRoot: string;
   private initialGraphReady = false;
   private pendingTraceUri: vscode.Uri | undefined;
@@ -84,7 +87,30 @@ export class BlackboxWebviewPanel {
     this.runtimeServer = new RuntimeTelemetryServer((event) => {
       this.panel.webview.postMessage({ type: 'runtime:request', payload: event });
     });
-    this.disposables.push(this.documentSync, this.diagnosticsBridge, this.runtimeServer);
+    this.mcpServer = new BlackboxMcpServer(this.engine, this.metadataStore, {
+      getRootPath: () => this.currentRoot,
+      onFocusFile: (relativePath) => {
+        this.panel.webview.postMessage({ type: 'canvas:focusFile', payload: { relativePath } });
+      },
+      onMetadataChanged: () => {
+        this.panel.webview.postMessage({
+          type: 'workspace:metadata',
+          payload: this.metadataStore.load(),
+        });
+      },
+      onTraceResult: (result) => {
+        this.panel.webview.postMessage({ type: 'trace:result', payload: result });
+      },
+      onBlastResult: (result) => {
+        this.panel.webview.postMessage({ type: 'blast:result', payload: result });
+      },
+    });
+    this.disposables.push(
+      this.documentSync,
+      this.diagnosticsBridge,
+      this.runtimeServer,
+      this.mcpServer
+    );
 
     this.panel.webview.html = this.getHtml();
 
@@ -353,6 +379,28 @@ export class BlackboxWebviewPanel {
             this.runtimeServer.stop();
             this.panel.webview.postMessage({
               type: 'runtime:status',
+              payload: { running: false, port },
+            });
+          }
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          this.panel.webview.postMessage({ type: 'engine:error', payload: { message } });
+        }
+        break;
+      }
+      case 'mcp:toggle': {
+        try {
+          if (msg.enabled) {
+            const port = await this.mcpServer.start(4320);
+            this.panel.webview.postMessage({
+              type: 'mcp:status',
+              payload: { running: true, port },
+            });
+          } else {
+            const port = this.mcpServer.getPort();
+            this.mcpServer.stop();
+            this.panel.webview.postMessage({
+              type: 'mcp:status',
               payload: { running: false, port },
             });
           }
