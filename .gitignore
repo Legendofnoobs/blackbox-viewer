@@ -1,0 +1,19 @@
+# Rust
+/target
+**/target/
+
+# Node / pnpm
+node_modules/
+**/node_modules/
+.pnpm-store/
+dist/
+out/
+*.vsix
+
+# Webview / Vite
+webview/dist/
+
+# OS / Editor
+.DS_Store
+.vscode-test/
+*.log
