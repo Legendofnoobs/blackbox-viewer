@@ -71,6 +71,58 @@ export interface PingResult {
   status: string;
 }
 
+export type SymbolKind =
+  | 'function'
+  | 'method'
+  | 'class'
+  | 'struct'
+  | 'interface'
+  | 'enum'
+  | 'component'
+  | 'const';
+
+export interface SymbolInfo {
+  name: string;
+  kind: SymbolKind;
+  startLine: number;
+  endLine: number;
+  exported: boolean;
+}
+
+export type EdgeKind = 'import' | 'call' | 'routeCall';
+
+export interface GraphEdge {
+  source: string;
+  target: string;
+  kind: EdgeKind;
+  label: string;
+  line: number;
+}
+
+export interface GraphNode {
+  file: ScannedFile;
+  symbols: SymbolInfo[];
+  imports: string[];
+  outgoingCount: number;
+  incomingCount: number;
+}
+
+export interface GraphStats {
+  totalNodes: number;
+  hiddenFiles: number;
+  totalEdges: number;
+  totalSymbols: number;
+  scanDurationMs: number;
+  parseDurationMs: number;
+}
+
+export interface GraphResult {
+  rootPath: string;
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  stats: GraphStats;
+}
+
 export interface JsonRpcResponse<T = unknown> {
   jsonrpc: '2.0';
   id: number | string | null;
