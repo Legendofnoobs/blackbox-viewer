@@ -7,6 +7,17 @@
   </head>
   <body>
     <div id="canvas-root"></div>
+
+    <div id="loading-overlay" class="loading-overlay">
+      <div class="loading-spinner"></div>
+      <div id="loading-text" class="loading-text">Scanning repository…</div>
+    </div>
+
+    <div id="empty-filter-banner" class="empty-filter-banner hidden">
+      <span id="empty-filter-text">No files match the active filter.</span>
+      <button id="btn-reset-filters" type="button">Reset filters</button>
+    </div>
+
     <button id="node-menu-trigger" class="node-menu-trigger hidden" type="button" title="Node actions">⋯</button>
     <div id="node-actions" class="node-actions-menu hidden" role="menu">
       <button id="na-trace" type="button" role="menuitem"><span>Trace Flow</span><span class="menu-hint">↗</span></button>
@@ -22,57 +33,122 @@
     <div id="editor-portal"></div>
 
     <header id="hud-top">
-      <div class="hud-group">
-        <span class="brand">BLACKBOX</span>
-        <span id="engine-badge" class="badge badge-loading">Connecting…</span>
-        <span id="stats-label" class="stats">—</span>
-        <button id="live-pill" type="button" class="live-pill hidden" title="Jump to latest AI/editor change"></button>
+      <div class="hud-group hud-left">
+        <span class="brand">
+          <span id="engine-dot" class="engine-dot dot-loading" title="Connecting to Rust engine…"></span>
+          BLACKBOX
+        </span>
+        <span id="health-pills" class="health-pills"></span>
+        <div id="live-pill-wrap" class="live-pill-wrap hidden">
+          <button id="live-pill" type="button" class="live-pill" title="Jump to latest change"></button>
+          <button id="live-pill-dismiss" type="button" class="live-pill-dismiss" title="Dismiss" aria-label="Dismiss notification">×</button>
+        </div>
       </div>
 
-      <div class="hud-group">
-        <input
-          id="search-input"
-          type="search"
-          placeholder="Search files or symbols… (Enter)"
-          autocomplete="off"
-        />
-        <select id="flows-select" class="flows-select hidden" title="Jump to a saved flow bookmark">
-          <option value="">Flows…</option>
-        </select>
+      <div class="hud-group hud-right">
+        <div class="search-wrap">
+          <input
+            id="search-input"
+            type="search"
+            placeholder="Search… (/)"
+            autocomplete="off"
+            aria-label="Search files or symbols"
+          />
+          <span id="search-count" class="search-count hidden"></span>
+          <button id="search-prev" type="button" class="search-nav hidden" title="Previous match (Shift+Enter)" aria-label="Previous match">↑</button>
+          <button id="search-next" type="button" class="search-nav hidden" title="Next match (Enter)" aria-label="Next match">↓</button>
+        </div>
+
         <div class="layout-switch" role="group" aria-label="Canvas layout mode">
           <button type="button" data-layout="flow" class="active" title="Left-to-right architectural layers">Flow</button>
           <button type="button" data-layout="groups" title="Grouped by app / folder">Groups</button>
           <button type="button" data-layout="auto" title="Connected dependency islands">Auto</button>
         </div>
-        <label class="toggle" title="Highlight only git-modified files">
-          <input id="toggle-changed" type="checkbox" />
-          <span>Changed</span>
-        </label>
-        <label class="toggle" title="Color card borders by 30-day commit churn">
-          <input id="toggle-heatmap" type="checkbox" />
-          <span>Heatmap</span>
-        </label>
-        <label class="toggle">
-          <input id="toggle-fold" type="checkbox" />
-          <span>Fold</span>
-        </label>
-        <label class="toggle">
-          <input id="toggle-edges" type="checkbox" checked />
-          <span>Edges</span>
-        </label>
-        <label class="toggle">
-          <input id="toggle-hidden" type="checkbox" />
-          <span>Configs &amp; Tests</span>
-        </label>
-        <button id="btn-live-trace" type="button" class="btn-runtime" title="Toggle localhost:4319 OTLP / dev event listener">Live: Off</button>
-        <button id="btn-fit" type="button" title="Fit all files in view">Fit</button>
-        <button id="btn-rescan" type="button" title="Rescan workspace">Rescan</button>
-        <span id="lod-badge" class="lod">MESO</span>
-        <span id="zoom-label" class="zoom">100%</span>
+
+        <div class="popover-anchor">
+          <button id="btn-view-popover" type="button" class="hud-btn" aria-expanded="false" aria-haspopup="true" title="View, filters, and saved flows">
+            Filters <span id="active-filter-dot" class="filter-dot hidden"></span>
+          </button>
+          <div id="view-popover" class="popover-panel hidden" role="dialog" aria-label="View and Filters">
+            <div class="popover-section">
+              <div class="popover-title">Overlays</div>
+              <label class="switch-row">
+                <span>Dependency Edges</span>
+                <input id="toggle-edges" type="checkbox" checked />
+              </label>
+              <label class="switch-row">
+                <span>Fold All Cards</span>
+                <input id="toggle-fold" type="checkbox" />
+              </label>
+              <label class="switch-row">
+                <span>Churn Heatmap</span>
+                <input id="toggle-heatmap" type="checkbox" />
+              </label>
+              <div id="heatmap-legend" class="heatmap-legend hidden">
+                <span class="leg-item"><span class="leg-dot" style="background:#38bdf8"></span>1–2</span>
+                <span class="leg-item"><span class="leg-dot" style="background:#f59e0b"></span>3–5</span>
+                <span class="leg-item"><span class="leg-dot" style="background:#ef4444"></span>6+</span>
+                <span class="leg-label">commits (30d)</span>
+              </div>
+              <label class="switch-row">
+                <span id="hidden-toggle-label">Configs &amp; Tests</span>
+                <input id="toggle-hidden" type="checkbox" />
+              </label>
+            </div>
+
+            <div class="popover-sep"></div>
+            <div class="popover-section">
+              <div class="popover-title">Quick Filter</div>
+              <div class="chip-grid" id="quick-filter-chips">
+                <button type="button" class="chip active" data-filter="none">All</button>
+                <button type="button" class="chip" data-filter="changed">Modified</button>
+                <button type="button" class="chip" data-filter="errors">Errors</button>
+                <button type="button" class="chip" data-filter="cycles">Cycles</button>
+                <button type="button" class="chip" data-filter="routes">Routes</button>
+                <button type="button" class="chip" data-filter="unused">Unused</button>
+              </div>
+              <div id="language-filter-chips" class="chip-grid hidden"></div>
+            </div>
+
+            <div id="saved-flows-section" class="hidden">
+              <div class="popover-sep"></div>
+              <div class="popover-section">
+                <div class="popover-title">Saved Flows</div>
+                <div id="saved-flows-list" class="saved-flows-list"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="popover-anchor">
+          <button id="btn-live-popover" type="button" class="btn-runtime" aria-expanded="false" aria-haspopup="true" title="Live HTTP / OTLP request tracing">
+            Live: Off
+          </button>
+          <div id="live-popover" class="popover-panel popover-narrow hidden" role="dialog" aria-label="Live Runtime Tracing">
+            <div class="popover-section">
+              <div class="popover-row-between">
+                <span class="popover-title" style="margin:0">Runtime Listener</span>
+                <button id="btn-live-trace" type="button" class="btn-runtime-toggle">Start</button>
+              </div>
+              <p id="live-status-desc" class="popover-desc">
+                Listen on <code>127.0.0.1:4319</code> for dev events (<code>POST /event</code>) or OTLP/HTTP JSON (<code>POST /v1/traces</code>).
+              </p>
+              <button id="btn-copy-curl" type="button" class="popover-copy-btn">Copy curl test command</button>
+            </div>
+          </div>
+        </div>
+
+        <button id="btn-rescan" type="button" class="hud-btn" title="Rescan workspace">Rescan</button>
       </div>
     </header>
 
-    <div id="explode-modal" class="explode-modal hidden"></div>
+    <div id="toast" class="toast hidden" role="status" aria-live="polite">
+      <span id="toast-text"></span>
+      <button id="toast-close" type="button" class="toast-close" aria-label="Dismiss message">×</button>
+    </div>
+
+    <div id="explode-modal" class="explode-modal hidden" role="dialog" aria-modal="true"></div>
+
     <div id="prompt-backdrop" class="prompt-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="prompt-title">
       <div class="prompt-dialog">
         <div id="prompt-title" class="prompt-title">Input</div>
@@ -83,10 +159,54 @@
         </div>
       </div>
     </div>
-    <canvas id="minimap" class="minimap" title="Click or drag to navigate"></canvas>
+
     <div id="edge-pill" class="edge-pill hidden"></div>
+
+    <div id="dock-bottom-left" class="dock-bottom-left">
+      <div class="zoom-controls" role="group" aria-label="Zoom controls">
+        <button id="btn-zoom-out" type="button" title="Zoom out (-)" aria-label="Zoom out">−</button>
+        <button id="zoom-label" type="button" class="zoom-btn" title="Reset zoom to 100%">100%</button>
+        <button id="btn-zoom-in" type="button" title="Zoom in (+)" aria-label="Zoom in">+</button>
+      </div>
+      <button id="btn-fit" type="button" class="dock-btn" title="Fit all files in view (0)">Fit</button>
+      <span id="lod-badge" class="lod" title="Current level of detail tier">MESO</span>
+      <div class="popover-anchor">
+        <button id="btn-help" type="button" class="dock-btn help-btn" aria-expanded="false" aria-label="Shortcuts and legend" title="Shortcuts &amp; legend">?</button>
+        <div id="help-popover" class="popover-panel popover-up hidden" role="dialog" aria-label="Shortcuts and legend">
+          <div class="popover-section">
+            <div class="popover-title">Controls</div>
+            <div class="help-grid">
+              <span>Pan canvas</span><kbd>Drag</kbd>
+              <span>Scroll card</span><kbd>Shift + Wheel</kbd>
+              <span>Search</span><kbd>Cmd/Ctrl+F</kbd> or <kbd>/</kbd>
+              <span>Cycle matches</span><kbd>Enter</kbd> / <kbd>Shift+Enter</kbd>
+              <span>Fit to view</span><kbd>0</kbd>
+              <span>Zoom</span><kbd>+</kbd> / <kbd>−</kbd>
+              <span>Close / clear</span><kbd>Esc</kbd>
+              <span>Return to canvas</span><kbd>Cmd/Ctrl+Alt+B</kbd>
+            </div>
+          </div>
+          <div class="popover-sep"></div>
+          <div class="popover-section">
+            <div class="popover-title">Signals</div>
+            <div class="legend-list">
+              <span><i class="leg-dot" style="background:#38bdf8"></i>Forward Trace</span>
+              <span><i class="leg-dot" style="background:#fb7185"></i>Blast Radius / Cycle</span>
+              <span><i class="leg-dot" style="background:#ef4444"></i>Diagnostic Error</span>
+              <span><i class="leg-dot" style="background:#fbbf24"></i>HTTP Route</span>
+              <span><i class="leg-dot" style="background:#10b981"></i>Live Edit</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div id="trace-bar" class="trace-bar hidden"></div>
-    <div id="toast" class="toast hidden"></div>
+
+    <div id="minimap-wrap" class="minimap-wrap">
+      <button id="btn-minimap-toggle" type="button" class="minimap-toggle" title="Collapse minimap" aria-label="Toggle minimap">×</button>
+      <canvas id="minimap" class="minimap" title="Click or drag to navigate"></canvas>
+    </div>
 
     <script type="module" src="./src/main.ts"></script>
   </body>
