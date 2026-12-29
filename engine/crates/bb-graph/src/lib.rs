@@ -1,9 +1,13 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use bb_parser::{parse_file, ParsedFile};
-use bb_protocol::{EdgeKind, GraphEdge, GraphNode, GraphResult, GraphStats, Language, ScannedFile};
+use bb_protocol::{
+    EdgeKind, GraphEdge, GraphNode, GraphResult, GraphStats, HttpEndpoint, Language, ScannedFile,
+    TraceResult, TraceStep,
+};
+use bb_routes::{extract_file_routes, match_route_edges, ClientHttpCall};
 use bb_scanner::{scan_repository, ScanError};
 use petgraph::graph::{DiGraph, NodeIndex};
 use rayon::prelude::*;
@@ -21,13 +25,14 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
     let root_path = PathBuf::from(&scan.root_path);
 
     let parse_start = Instant::now();
-    let parsed_files: Vec<(ScannedFile, ParsedFile)> = scan
+    let parsed_files: Vec<(ScannedFile, ParsedFile, Vec<ClientHttpCall>, Vec<HttpEndpoint>)> = scan
         .files
         .into_par_iter()
         .map(|file| {
             let full_path = root_path.join(&file.relative_path);
             let parsed = parse_file(&full_path, file.language).unwrap_or_default();
-            (file, parsed)
+            let route_info = extract_file_routes(&root_path, &file);
+            (file, parsed, route_info.client_calls, route_info.backend_routes)
         })
         .collect();
     let parse_duration_ms = parse_start.elapsed().as_millis() as u32;
@@ -35,15 +40,19 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
     // Lookup set of all known repository relative paths
     let path_set: HashSet<String> = parsed_files
         .iter()
-        .map(|(f, _)| f.relative_path.clone())
+        .map(|(f, _, _, _)| f.relative_path.clone())
         .collect();
 
     let mut graph: DiGraph<GraphNode, GraphEdge> = DiGraph::new();
     let mut node_indices: HashMap<String, NodeIndex> = HashMap::new();
     let mut total_symbols: u32 = 0;
+    let mut all_client_calls: Vec<ClientHttpCall> = Vec::new();
+    let mut all_backend_routes: Vec<HttpEndpoint> = Vec::new();
 
-    for (file, parsed) in &parsed_files {
+    for (file, parsed, client_calls, backend_routes) in &parsed_files {
         total_symbols += parsed.symbols.len() as u32;
+        all_client_calls.extend(client_calls.iter().cloned());
+        all_backend_routes.extend(backend_routes.iter().cloned());
         let idx = graph.add_node(GraphNode {
             file: file.clone(),
             symbols: parsed.symbols.clone(),
@@ -54,10 +63,10 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
         node_indices.insert(file.relative_path.clone(), idx);
     }
 
-    let mut seen_edges: HashSet<(String, String)> = HashSet::new();
+    let mut seen_edges: HashSet<(String, String, EdgeKind)> = HashSet::new();
     let mut edges: Vec<GraphEdge> = Vec::new();
 
-    for (file, parsed) in &parsed_files {
+    for (file, parsed, _, _) in &parsed_files {
         let Some(&src_idx) = node_indices.get(&file.relative_path) else {
             continue;
         };
@@ -67,7 +76,7 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
                 if target_path == file.relative_path {
                     continue;
                 }
-                if !seen_edges.insert((file.relative_path.clone(), target_path.clone())) {
+                if !seen_edges.insert((file.relative_path.clone(), target_path.clone(), EdgeKind::Import)) {
                     continue;
                 }
                 if let Some(&dst_idx) = node_indices.get(&target_path) {
@@ -87,6 +96,22 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
         }
     }
 
+    // Add cross-boundary HTTP/API route edges
+    for route_edge in match_route_edges(&all_client_calls, &all_backend_routes) {
+        if !seen_edges.insert((route_edge.source.clone(), route_edge.target.clone(), EdgeKind::RouteCall)) {
+            continue;
+        }
+        if let (Some(&src_idx), Some(&dst_idx)) = (
+            node_indices.get(&route_edge.source),
+            node_indices.get(&route_edge.target),
+        ) {
+            graph.add_edge(src_idx, dst_idx, route_edge.clone());
+            graph[src_idx].outgoing_count += 1;
+            graph[dst_idx].incoming_count += 1;
+            edges.push(route_edge);
+        }
+    }
+
     let nodes: Vec<GraphNode> = graph.node_weights().cloned().collect();
     let stats = GraphStats {
         total_nodes: nodes.len() as u32,
@@ -101,7 +126,85 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
         root_path: scan.root_path,
         nodes,
         edges,
+        routes: all_backend_routes,
         stats,
+    })
+}
+
+/// Traces forward dependencies from `from_path` across imports and cross-boundary HTTP routes.
+pub fn trace_request_from_file(
+    root: &Path,
+    from_path: &str,
+    include_hidden: bool,
+) -> Result<TraceResult, GraphError> {
+    let graph = build_repository_graph(root, include_hidden)?;
+
+    let mut node_map: HashMap<String, &GraphNode> = HashMap::new();
+    for node in &graph.nodes {
+        node_map.insert(node.file.relative_path.clone(), node);
+    }
+
+    let mut outgoing: HashMap<String, Vec<&GraphEdge>> = HashMap::new();
+    for edge in &graph.edges {
+        outgoing.entry(edge.source.clone()).or_default().push(edge);
+    }
+    // Prioritize RouteCall edges first so full-stack traces bridge straight across HTTP boundaries
+    for list in outgoing.values_mut() {
+        list.sort_by_key(|e| if e.kind == EdgeKind::RouteCall { 0 } else { 1 });
+    }
+
+    let mut steps: Vec<TraceStep> = Vec::new();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<(String, Option<&GraphEdge>)> = VecDeque::new();
+    let mut matched_route: Option<HttpEndpoint> = None;
+
+    if node_map.contains_key(from_path) {
+        visited.insert(from_path.to_string());
+        queue.push_back((from_path.to_string(), None));
+    }
+
+    while let Some((current, via_edge)) = queue.pop_front() {
+        if steps.len() >= 16 {
+            break;
+        }
+        let Some(node) = node_map.get(&current) else {
+            continue;
+        };
+
+        let (detail, line, edge_kind) = if let Some(edge) = via_edge {
+            if edge.kind == EdgeKind::RouteCall && matched_route.is_none() {
+                matched_route = graph
+                    .routes
+                    .iter()
+                    .find(|r| r.file_path == current)
+                    .cloned();
+            }
+            (edge.label.clone(), edge.line, Some(edge.kind))
+        } else {
+            ("origin".to_string(), 1, None)
+        };
+
+        steps.push(TraceStep {
+            file_path: current.clone(),
+            role: node.file.category,
+            detail,
+            line,
+            edge_kind,
+        });
+
+        if let Some(edges) = outgoing.get(&current) {
+            for edge in edges {
+                if visited.insert(edge.target.clone()) {
+                    queue.push_back((edge.target.clone(), Some(edge)));
+                }
+            }
+        }
+    }
+
+    Ok(TraceResult {
+        origin_path: from_path.to_string(),
+        steps,
+        matched_route,
     })
 }
 
