@@ -8,6 +8,8 @@ type WebviewMessage =
   | { type: 'webview:ready' }
   | { type: 'repo:rescan'; includeHidden: boolean }
   | { type: 'file:open'; relativePath: string }
+  | { type: 'file:preload'; relativePath: string }
+  | { type: 'file:openInPlace'; relativePath: string }
   | { type: 'file:read'; relativePath: string }
   | { type: 'file:edit'; relativePath: string; content: string }
   | { type: 'file:save'; relativePath: string }
@@ -64,11 +66,53 @@ export class BlackboxWebviewPanel {
     this.panel.webview.html = this.getHtml();
 
     this.panel.onDidDispose(() => this.dispose(), null, this.disposables);
+    this.panel.onDidChangeViewState(
+      (e) => {
+        if (e.webviewPanel.visible) {
+          this.panel.webview.postMessage({ type: 'canvas:restoreCamera' });
+        }
+      },
+      null,
+      this.disposables
+    );
     this.panel.webview.onDidReceiveMessage(
       (msg: WebviewMessage) => this.handleMessage(msg),
       null,
       this.disposables
     );
+  }
+
+  public revealAndRestoreCamera(): void {
+    this.panel.reveal(this.panel.viewColumn ?? vscode.ViewColumn.One);
+    this.panel.webview.postMessage({ type: 'canvas:restoreCamera' });
+  }
+
+  public async traceFileByUri(uri: vscode.Uri): Promise<void> {
+    if (!this.currentRoot) {
+      this.currentRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '';
+    }
+    if (!this.currentRoot) {
+      return;
+    }
+    const rel = path.relative(this.currentRoot, uri.fsPath).split(path.sep).join('/');
+    if (!rel || rel.startsWith('..')) {
+      return;
+    }
+    this.panel.reveal(this.panel.viewColumn ?? vscode.ViewColumn.One);
+    const includeHidden = vscode.workspace
+      .getConfiguration('blackbox')
+      .get<boolean>('includeHiddenByDefault', false);
+    try {
+      const result = await this.engine.traceFromFile({
+        rootPath: this.currentRoot,
+        fromPath: rel,
+        includeHidden,
+      });
+      this.panel.webview.postMessage({ type: 'trace:result', payload: result });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.panel.webview.postMessage({ type: 'engine:error', payload: { message } });
+    }
   }
 
   private async handleMessage(msg: WebviewMessage): Promise<void> {
@@ -91,6 +135,34 @@ export class BlackboxWebviewPanel {
         const target = path.join(this.currentRoot, msg.relativePath);
         const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(target));
         await vscode.window.showTextDocument(doc, vscode.ViewColumn.Beside);
+        break;
+      }
+      case 'file:preload': {
+        if (!this.currentRoot) {
+          return;
+        }
+        const target = path.join(this.currentRoot, msg.relativePath);
+        vscode.workspace.openTextDocument(vscode.Uri.file(target)).then(
+          () => {},
+          () => {}
+        );
+        break;
+      }
+      case 'file:openInPlace': {
+        if (!this.currentRoot) {
+          return;
+        }
+        const target = path.join(this.currentRoot, msg.relativePath);
+        const uri = vscode.Uri.file(target);
+        const existing = vscode.workspace.textDocuments.find(
+          (d) => d.uri.fsPath === uri.fsPath
+        );
+        const doc = existing ?? (await vscode.workspace.openTextDocument(uri));
+        await vscode.window.showTextDocument(doc, {
+          viewColumn: this.panel.viewColumn ?? vscode.ViewColumn.Active,
+          preview: false,
+          preserveFocus: false,
+        });
         break;
       }
       case 'file:read': {
