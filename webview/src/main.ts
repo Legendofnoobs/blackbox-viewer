@@ -1148,7 +1148,9 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       clearToast();
       loadingOverlay.classList.add('hidden');
       btnRescan.classList.remove('spinning');
+      btnRescan.classList.remove('stale');
       btnRescan.textContent = 'Rescan';
+      btnRescan.title = 'Rescan workspace';
 
       const { nodes, edges, routes, stats } = msg.payload;
       currentNodes = nodes;
@@ -1226,6 +1228,17 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       editors.markSaved(msg.payload.relativePath);
       break;
     }
+    case 'graph:stale': {
+      btnRescan.classList.add('stale');
+      btnRescan.title = `Workspace changed (${msg.payload.reason}: ${msg.payload.relativePath}) — click to Rescan`;
+      break;
+    }
+    case 'editor:active': {
+      if (canvas.getNodeData(msg.payload.relativePath)) {
+        canvas.setSelectedPath(msg.payload.relativePath);
+      }
+      break;
+    }
     case 'canvas:restoreCamera': {
       if (isTransitioningToEditor) {
         clearTransitionState();
@@ -1238,7 +1251,9 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
     case 'engine:error': {
       loadingOverlay.classList.add('hidden');
       btnRescan.classList.remove('spinning');
+      btnRescan.classList.remove('stale');
       btnRescan.textContent = 'Rescan';
+      btnRescan.title = 'Rescan workspace';
       showToast(msg.payload.message, 'error');
       break;
     }

@@ -240,6 +240,12 @@ body.transitioning-to-editor #trace-bar {
   pointer-events: none;
 }
 
+.hud-btn.stale {
+  border-color: rgba(251, 191, 36, 0.55);
+  color: #fde68a;
+  background: rgba(251, 191, 36, 0.1);
+}
+
 .filter-dot {
   width: 6px;
   height: 6px;

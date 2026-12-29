@@ -238,5 +238,7 @@ export type HostMessage =
   | { type: 'runtime:request'; payload: RuntimeRequestEvent }
   | { type: 'config:sync'; payload: { includeHidden: boolean } }
   | { type: 'file:saved'; payload: { relativePath: string } }
+  | { type: 'graph:stale'; payload: { reason: 'create' | 'delete'; relativePath: string } }
+  | { type: 'editor:active'; payload: { relativePath: string } }
   | { type: 'canvas:restoreCamera' }
   | { type: 'engine:error'; payload: { message: string } };
