@@ -95,7 +95,34 @@ export interface GraphResult {
   rootPath: string;
   nodes: GraphNode[];
   edges: GraphEdge[];
+  routes: HttpEndpoint[];
   stats: GraphStats;
+}
+
+export type RouteMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'ANY';
+
+export interface HttpEndpoint {
+  method: RouteMethod;
+  rawPath: string;
+  normalizedPath: string;
+  filePath: string;
+  line: number;
+  handlerName: string;
+  framework: string;
+}
+
+export interface TraceStep {
+  filePath: string;
+  role: FileCategory;
+  detail: string;
+  line: number;
+  edgeKind: EdgeKind | null;
+}
+
+export interface TraceResult {
+  originPath: string;
+  steps: TraceStep[];
+  matchedRoute: HttpEndpoint | null;
 }
 
 export interface PingResult {
@@ -125,4 +152,5 @@ export type HostMessage =
   | { type: 'repo:graphResult'; payload: GraphResult }
   | { type: 'file:content'; payload: FileContentPayload }
   | { type: 'live:edit'; payload: LiveEditPayload }
+  | { type: 'trace:result'; payload: TraceResult }
   | { type: 'engine:error'; payload: { message: string } };
