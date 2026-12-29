@@ -11,6 +11,16 @@ export interface RuntimeRequestEvent {
 }
 
 const DEFAULT_PORT = 4319;
+const FALLBACK_START_PORT = 4330;
+const MAX_BODY_BYTES = 256 * 1024;
+
+function isValidLocalHost(hostHeader: string | undefined, port: number): boolean {
+  if (!hostHeader) {
+    return false;
+  }
+  const lower = hostHeader.trim().toLowerCase();
+  return lower === `127.0.0.1:${port}` || lower === `localhost:${port}`;
+}
 
 /**
  * Opt-in localhost-only HTTP receiver (127.0.0.1:4319) accepting lightweight
@@ -20,6 +30,7 @@ export class RuntimeTelemetryServer implements vscode.Disposable {
   private server: http.Server | undefined;
   private running = false;
   private boundPort = DEFAULT_PORT;
+  private startPromise: Promise<number> | null = null;
 
   constructor(private readonly onEvent: (event: RuntimeRequestEvent) => void) {}
 
@@ -35,25 +46,68 @@ export class RuntimeTelemetryServer implements vscode.Disposable {
     if (this.server && this.running) {
       return Promise.resolve(this.boundPort);
     }
+    if (this.startPromise) {
+      return this.startPromise;
+    }
 
-    const tryListen = (port: number, remaining: number): Promise<number> =>
+    const ports = [preferredPort];
+    for (let p = FALLBACK_START_PORT; p < FALLBACK_START_PORT + 10; p++) {
+      if (p !== preferredPort) {
+        ports.push(p);
+      }
+    }
+
+    const tryListen = (idx: number): Promise<number> =>
       new Promise((resolve, reject) => {
+        const port = ports[idx];
         const server = http.createServer((req, res) => {
-          if (req.method !== 'POST') {
-            res.writeHead(405).end();
+          res.setHeader('Content-Type', 'application/json');
+
+          if (!isValidLocalHost(req.headers.host, port)) {
+            res.writeHead(403).end(JSON.stringify({ error: 'Forbidden host header' }));
             return;
           }
-          let body = '';
+          if (req.headers.origin) {
+            res.writeHead(403).end(JSON.stringify({ error: 'Cross-origin requests are not allowed' }));
+            return;
+          }
+          if (req.method !== 'POST') {
+            res.writeHead(405).end(JSON.stringify({ error: 'Use POST /event or POST /v1/traces' }));
+            return;
+          }
+          const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
+          if (!contentType.startsWith('application/json')) {
+            res.writeHead(415).end(JSON.stringify({ error: 'Content-Type must be application/json' }));
+            return;
+          }
+
+          const chunks: Buffer[] = [];
+          let totalBytes = 0;
+          let aborted = false;
+
           req.on('data', (chunk: Buffer) => {
-            body += chunk.toString('utf8');
-            if (body.length > 256 * 1024) {
-              req.destroy();
+            if (aborted) {
+              return;
             }
+            totalBytes += chunk.length;
+            if (totalBytes > MAX_BODY_BYTES) {
+              aborted = true;
+              res.writeHead(413).end(JSON.stringify({ error: 'Payload too large' }));
+              req.destroy();
+              return;
+            }
+            chunks.push(chunk);
           });
+
           req.on('end', () => {
+            if (aborted || res.writableEnded) {
+              return;
+            }
             try {
+              const body = Buffer.concat(chunks).toString('utf8');
               const parsed = JSON.parse(body || '{}');
-              if (req.url?.startsWith('/v1/traces')) {
+              const urlPath = (req.url ?? '').split('?')[0];
+              if (urlPath.startsWith('/v1/traces')) {
                 const events = parseOtlpTraces(parsed);
                 for (const ev of events) {
                   this.onEvent(ev);
@@ -64,18 +118,19 @@ export class RuntimeTelemetryServer implements vscode.Disposable {
                   this.onEvent(ev);
                 }
               }
-              res.writeHead(202, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ ok: true }));
+              res.writeHead(202).end(JSON.stringify({ ok: true }));
             } catch {
-              res.writeHead(400).end(JSON.stringify({ error: 'invalid json' }));
+              if (!res.writableEnded) {
+                res.writeHead(400).end(JSON.stringify({ error: 'invalid json' }));
+              }
             }
           });
         });
 
         server.once('error', (err: NodeJS.ErrnoException) => {
           server.close();
-          if (err.code === 'EADDRINUSE' && remaining > 0) {
-            tryListen(port + 1, remaining - 1).then(resolve, reject);
+          if (err.code === 'EADDRINUSE' && idx + 1 < ports.length) {
+            tryListen(idx + 1).then(resolve, reject);
           } else {
             reject(err);
           }
@@ -88,11 +143,15 @@ export class RuntimeTelemetryServer implements vscode.Disposable {
         });
       });
 
-    return tryListen(preferredPort, 10);
+    this.startPromise = tryListen(0).finally(() => {
+      this.startPromise = null;
+    });
+    return this.startPromise;
   }
 
   public stop(): void {
     if (this.server) {
+      this.server.closeAllConnections?.();
       this.server.close();
       this.server = undefined;
     }
@@ -104,9 +163,16 @@ export class RuntimeTelemetryServer implements vscode.Disposable {
   }
 }
 
-function normalizePath(raw: string): string {
+export function normalizePath(raw: string): string {
   const noQuery = raw.split('?')[0].split('#')[0].trim();
-  const withColon = noQuery
+  let pathOnly = noQuery;
+  if (pathOnly.startsWith('http://') || pathOnly.startsWith('https://')) {
+    const rest = pathOnly.replace(/^https?:\/\//, '');
+    const slashIdx = rest.indexOf('/');
+    pathOnly = slashIdx >= 0 ? rest.slice(slashIdx) : '/';
+  }
+  const withoutBaseVar = pathOnly.replace(/^\$\{[^}]+\}\//, '/');
+  const withColon = withoutBaseVar
     .replace(/\$\{[^}]+\}/g, ':param')
     .replace(/\{[^}]+\}/g, ':param')
     .replace(/\[[^\]]+\]/g, ':param')
@@ -122,6 +188,11 @@ function normalizePath(raw: string): string {
   return out.toLowerCase();
 }
 
+function finiteNumber(value: unknown, fallback: number): number {
+  const num = Number(value);
+  return Number.isFinite(num) ? num : fallback;
+}
+
 function parseSimpleEvent(obj: Record<string, unknown>): RuntimeRequestEvent | null {
   const pathStr = typeof obj.path === 'string' ? obj.path : null;
   if (!pathStr) {
@@ -131,13 +202,13 @@ function parseSimpleEvent(obj: Record<string, unknown>): RuntimeRequestEvent | n
     method: String(obj.method ?? 'GET').toUpperCase(),
     path: pathStr,
     normalizedPath: normalizePath(pathStr),
-    status: Number(obj.status ?? 200),
-    durationMs: Number(obj.durationMs ?? 0),
+    status: finiteNumber(obj.status, 200),
+    durationMs: finiteNumber(obj.durationMs, 0),
     timestamp: Date.now(),
   };
 }
 
-function parseOtlpTraces(obj: Record<string, unknown>): RuntimeRequestEvent[] {
+export function parseOtlpTraces(obj: Record<string, unknown>): RuntimeRequestEvent[] {
   const results: RuntimeRequestEvent[] = [];
   const resourceSpans = Array.isArray(obj.resourceSpans) ? obj.resourceSpans : [];
   for (const rs of resourceSpans) {
@@ -157,18 +228,19 @@ function parseOtlpTraces(obj: Record<string, unknown>): RuntimeRequestEvent[] {
             }
           }
         }
-        const pathStr = attrs.get('http.target') ?? attrs.get('url.path') ?? attrs.get('http.route');
+        // Prefer route template (`http.route`) over concrete URL (`http.target` / `url.path`)
+        const pathStr = attrs.get('http.route') ?? attrs.get('http.target') ?? attrs.get('url.path');
         if (!pathStr) {
           continue;
         }
-        const startNs = Number(span?.startTimeUnixNano ?? 0);
-        const endNs = Number(span?.endTimeUnixNano ?? 0);
+        const startNs = finiteNumber(span?.startTimeUnixNano, 0);
+        const endNs = finiteNumber(span?.endTimeUnixNano, 0);
         const durationMs = endNs > startNs ? Math.round((endNs - startNs) / 1e6) : 0;
         results.push({
           method: (attrs.get('http.method') ?? attrs.get('http.request.method') ?? 'GET').toUpperCase(),
           path: pathStr,
           normalizedPath: normalizePath(pathStr),
-          status: Number(attrs.get('http.status_code') ?? attrs.get('http.response.status_code') ?? 200),
+          status: finiteNumber(attrs.get('http.status_code') ?? attrs.get('http.response.status_code'), 200),
           durationMs,
           timestamp: Date.now(),
         });

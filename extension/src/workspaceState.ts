@@ -12,10 +12,7 @@ export interface WorkspaceMetadata {
   notes: Record<string, string>;
 }
 
-const DEFAULT_METADATA: WorkspaceMetadata = {
-  savedFlows: [],
-  notes: {},
-};
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 export class WorkspaceMetadataStore {
   constructor(private rootPath: string) {}
@@ -30,14 +27,22 @@ export class WorkspaceMetadataStore {
 
   public load(): WorkspaceMetadata {
     if (!this.rootPath) {
-      return { ...DEFAULT_METADATA, savedFlows: [], notes: {} };
+      return { savedFlows: [], notes: {} };
     }
     try {
       const raw = fs.readFileSync(this.filePath(), 'utf8');
       const parsed = JSON.parse(raw) as Partial<WorkspaceMetadata>;
+      const notes: Record<string, string> = {};
+      if (parsed.notes && typeof parsed.notes === 'object' && !Array.isArray(parsed.notes)) {
+        for (const [k, v] of Object.entries(parsed.notes)) {
+          if (k && !FORBIDDEN_KEYS.has(k) && typeof v === 'string') {
+            notes[k] = v;
+          }
+        }
+      }
       return {
         savedFlows: Array.isArray(parsed.savedFlows) ? parsed.savedFlows : [],
-        notes: parsed.notes && typeof parsed.notes === 'object' ? parsed.notes : {},
+        notes,
       };
     } catch {
       return { savedFlows: [], notes: {} };
@@ -49,8 +54,11 @@ export class WorkspaceMetadataStore {
       return;
     }
     const target = this.filePath();
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, JSON.stringify(data, null, 2) + '\n', 'utf8');
+    const dir = path.dirname(target);
+    fs.mkdirSync(dir, { recursive: true });
+    const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, target);
   }
 
   public upsertFlow(flow: SavedFlow): WorkspaceMetadata {
@@ -74,11 +82,15 @@ export class WorkspaceMetadataStore {
 
   public setNote(relativePath: string, note: string): WorkspaceMetadata {
     const data = this.load();
+    const key = relativePath.trim();
+    if (!key || FORBIDDEN_KEYS.has(key)) {
+      return data;
+    }
     const trimmed = note.trim();
     if (trimmed) {
-      data.notes[relativePath] = trimmed;
+      data.notes[key] = trimmed;
     } else {
-      delete data.notes[relativePath];
+      delete data.notes[key];
     }
     this.save(data);
     return data;

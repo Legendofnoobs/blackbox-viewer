@@ -1,5 +1,5 @@
-import * as path from 'node:path';
 import * as vscode from 'vscode';
+import { isNoisePath, resolveWithinRoot, toRelativePosix } from './pathUtils';
 
 export interface LspSymbolLink {
   targetPath: string;
@@ -14,22 +14,8 @@ export interface LspLinksResult {
   links: LspSymbolLink[];
 }
 
-function toRelativePosix(rootPath: string, fsPath: string): string | null {
-  const rel = path.relative(rootPath, fsPath);
-  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
-    return null;
-  }
-  const lower = rel.toLowerCase();
-  if (
-    lower.includes('node_modules') ||
-    lower.startsWith('target/') ||
-    lower.includes('/target/') ||
-    lower.startsWith('dist/') ||
-    lower.includes('/dist/')
-  ) {
-    return null;
-  }
-  return rel.split(path.sep).join('/');
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 /**
@@ -52,7 +38,10 @@ export async function resolveSymbolLinks(
     return empty;
   }
 
-  const fullPath = path.join(rootPath, relativePath);
+  const fullPath = resolveWithinRoot(rootPath, relativePath);
+  if (!fullPath) {
+    return empty;
+  }
   const uri = vscode.Uri.file(fullPath);
 
   let doc: vscode.TextDocument;
@@ -64,7 +53,12 @@ export async function resolveSymbolLinks(
 
   const lineIdx = Math.max(0, Math.min(line - 1, Math.max(0, doc.lineCount - 1)));
   const lineText = doc.lineAt(lineIdx).text;
-  const colIdx = symbolName ? Math.max(0, lineText.indexOf(symbolName)) : 0;
+  let colIdx = 0;
+  if (symbolName) {
+    const wordRe = new RegExp(`\\b${escapeRegExp(symbolName)}\\b`);
+    const match = wordRe.exec(lineText);
+    colIdx = match ? match.index : Math.max(0, lineText.indexOf(symbolName));
+  }
   const pos = new vscode.Position(lineIdx, colIdx);
 
   const seen = new Set<string>();
@@ -82,12 +76,17 @@ export async function resolveSymbolLinks(
         return;
       }
       const targetUri = 'targetUri' in item ? item.targetUri : item.uri;
-      const range = 'targetRange' in item ? item.targetRange : item.range;
+      const range =
+        'targetSelectionRange' in item && item.targetSelectionRange
+          ? item.targetSelectionRange
+          : 'targetRange' in item
+            ? item.targetRange
+            : item.range;
       if (targetUri.scheme !== 'file') {
         continue;
       }
       const rel = toRelativePosix(rootPath, targetUri.fsPath);
-      if (!rel) {
+      if (!rel || isNoisePath(rel)) {
         continue;
       }
       const targetLine = range.start.line + 1;
@@ -103,23 +102,23 @@ export async function resolveSymbolLinks(
     }
   };
 
-  try {
-    const [defs, refs] = await Promise.all([
-      vscode.commands.executeCommand<(vscode.Location | vscode.LocationLink)[]>(
-        'vscode.executeDefinitionProvider',
-        uri,
-        pos
-      ),
-      vscode.commands.executeCommand<vscode.Location[]>(
-        'vscode.executeReferenceProvider',
-        uri,
-        pos
-      ),
-    ]);
-    pushLocs(defs, 'definition');
-    pushLocs(refs, 'reference');
-  } catch {
-    // Gracefully return empty when no language server is active for this file
+  const [defsRes, refsRes] = await Promise.allSettled([
+    vscode.commands.executeCommand<(vscode.Location | vscode.LocationLink)[]>(
+      'vscode.executeDefinitionProvider',
+      uri,
+      pos
+    ),
+    vscode.commands.executeCommand<vscode.Location[]>(
+      'vscode.executeReferenceProvider',
+      uri,
+      pos
+    ),
+  ]);
+  if (defsRes.status === 'fulfilled') {
+    pushLocs(defsRes.value, 'definition');
+  }
+  if (refsRes.status === 'fulfilled') {
+    pushLocs(refsRes.value, 'reference');
   }
 
   return { sourcePath: relativePath, sourceLine: line, symbolName, links };
