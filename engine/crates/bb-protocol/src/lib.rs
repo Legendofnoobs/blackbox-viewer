@@ -160,6 +160,8 @@ pub struct GraphEdge {
     pub line: u32,
     #[serde(default)]
     pub is_cycle_edge: bool,
+    #[serde(default)]
+    pub is_backwards_edge: bool,
 }
 
 /// Enriched file node returned as part of `repo/graph`.
@@ -175,6 +177,8 @@ pub struct GraphNode {
     pub incoming_count: u32,
     #[serde(default)]
     pub in_cycle: bool,
+    #[serde(default)]
+    pub backwards_count: u32,
     #[serde(default)]
     pub is_hub: bool,
     #[serde(default)]
