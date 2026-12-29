@@ -109,6 +109,93 @@ pub struct ScanParams {
     pub include_hidden: bool,
 }
 
+/// Kind of AST symbol extracted from a source file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum SymbolKind {
+    Function,
+    Method,
+    Class,
+    Struct,
+    Interface,
+    Enum,
+    Component,
+    Const,
+}
+
+/// Lightweight symbol metadata shown in Meso/Micro zoom tiers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SymbolInfo {
+    pub name: String,
+    pub kind: SymbolKind,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub exported: bool,
+}
+
+/// Kind of dependency relationship between two files/nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum EdgeKind {
+    Import,
+    Call,
+    RouteCall,
+}
+
+/// Directed edge between two file nodes in the code graph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GraphEdge {
+    /// Source node relative path.
+    pub source: String,
+    /// Target node relative path.
+    pub target: String,
+    pub kind: EdgeKind,
+    pub label: String,
+    pub line: u32,
+}
+
+/// Enriched file node returned as part of `repo/graph`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GraphNode {
+    pub file: ScannedFile,
+    pub symbols: Vec<SymbolInfo>,
+    pub imports: Vec<String>,
+    pub outgoing_count: u32,
+    pub incoming_count: u32,
+}
+
+/// Summary statistics for `repo/graph`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GraphStats {
+    pub total_nodes: u32,
+    pub hidden_files: u32,
+    pub total_edges: u32,
+    pub total_symbols: u32,
+    pub scan_duration_ms: u32,
+    pub parse_duration_ms: u32,
+}
+
+/// Result payload for `repo/graph`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GraphResult {
+    pub root_path: String,
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+    pub stats: GraphStats,
+}
+
 /// Result payload for `engine/ping`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

@@ -2,7 +2,13 @@ import { ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as readline from 'node:readline';
-import type { JsonRpcResponse, PingResult, ScanParams, ScanResult } from './protocol';
+import type {
+  GraphResult,
+  JsonRpcResponse,
+  PingResult,
+  ScanParams,
+  ScanResult,
+} from './protocol';
 
 interface PendingCall {
   resolve: (value: unknown) => void;
@@ -151,6 +157,10 @@ export class EngineClient {
 
   public scanRepository(params: ScanParams): Promise<ScanResult> {
     return this.request<ScanResult>('repo/scan', params);
+  }
+
+  public getGraph(params: ScanParams): Promise<GraphResult> {
+    return this.request<GraphResult>('repo/graph', params);
   }
 
   public dispose(): void {

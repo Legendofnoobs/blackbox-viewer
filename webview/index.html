@@ -14,13 +14,25 @@
         <span id="engine-badge" class="badge badge-loading">Connecting…</span>
         <span id="stats-label" class="stats">—</span>
       </div>
+
       <div class="hud-group">
+        <input
+          id="search-input"
+          type="search"
+          placeholder="Search files or symbols… (Enter)"
+          autocomplete="off"
+        />
+        <label class="toggle">
+          <input id="toggle-edges" type="checkbox" checked />
+          <span>Edges</span>
+        </label>
         <label class="toggle">
           <input id="toggle-hidden" type="checkbox" />
           <span>Configs &amp; Tests</span>
         </label>
         <button id="btn-fit" type="button" title="Fit all files in view">Fit</button>
         <button id="btn-rescan" type="button" title="Rescan workspace">Rescan</button>
+        <span id="lod-badge" class="lod">MESO</span>
         <span id="zoom-label" class="zoom">100%</span>
       </div>
     </header>

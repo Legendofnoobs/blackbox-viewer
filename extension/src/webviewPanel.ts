@@ -106,14 +106,14 @@ export class BlackboxWebviewPanel {
     }
 
     try {
-      const result = await this.engine.scanRepository({
+      const result = await this.engine.getGraph({
         rootPath: this.currentRoot,
         includeHidden,
       });
-      this.panel.webview.postMessage({ type: 'repo:scanResult', payload: result });
+      this.panel.webview.postMessage({ type: 'repo:graphResult', payload: result });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      this.output.appendLine(`[Blackbox] Scan failed: ${message}`);
+      this.output.appendLine(`[Blackbox] Graph build failed: ${message}`);
       this.panel.webview.postMessage({ type: 'engine:error', payload: { message } });
     }
   }

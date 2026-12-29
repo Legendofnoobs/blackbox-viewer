@@ -1,7 +1,7 @@
-import type { FileCategory, ScannedFile } from './types';
+import type { FileCategory, GraphEdge, GraphNode, SymbolKind } from './types';
 
 export interface LayoutNode {
-  file: ScannedFile;
+  data: GraphNode;
   x: number;
   y: number;
   width: number;
@@ -21,19 +21,23 @@ export interface LayoutCluster {
 export interface CanvasLayout {
   clusters: LayoutCluster[];
   nodes: LayoutNode[];
+  nodeByPath: Map<string, LayoutNode>;
+  edges: GraphEdge[];
   bounds: { minX: number; minY: number; maxX: number; maxY: number };
 }
 
-export const NODE_WIDTH = 220;
-export const NODE_HEIGHT = 74;
-const NODE_GAP_X = 20;
-const NODE_GAP_Y = 18;
-const CLUSTER_PAD_X = 22;
-const CLUSTER_PAD_TOP = 42;
-const CLUSTER_PAD_BOTTOM = 22;
-const CLUSTER_GAP_X = 48;
-const CLUSTER_GAP_Y = 48;
-const MAX_ROW_WIDTH = 1600;
+export const NODE_WIDTH = 246;
+export const BASE_NODE_HEIGHT = 82;
+const SYMBOL_ROW_HEIGHT = 17;
+const MAX_VISIBLE_SYMBOLS = 6;
+const NODE_GAP_X = 28;
+const NODE_GAP_Y = 24;
+const CLUSTER_PAD_X = 24;
+const CLUSTER_PAD_TOP = 44;
+const CLUSTER_PAD_BOTTOM = 24;
+const CLUSTER_GAP_X = 64;
+const CLUSTER_GAP_Y = 64;
+const MAX_ROW_WIDTH = 1900;
 
 export const CATEGORY_COLORS: Record<FileCategory, number> = {
   uiComponent: 0x3b82f6,
@@ -55,37 +59,51 @@ export const CATEGORY_COLORS: Record<FileCategory, number> = {
 export const CATEGORY_LABELS: Record<FileCategory, string> = {
   uiComponent: 'UI',
   pageOrEntry: 'ENTRY',
-  apiClient: 'API CLIENT',
+  apiClient: 'API',
   routeOrRouter: 'ROUTE',
   controllerOrHandler: 'CTRL',
-  serviceOrDomain: 'SERVICE',
+  serviceOrDomain: 'SVC',
   dataOrSchema: 'DATA',
   utility: 'UTIL',
   source: 'SRC',
-  config: 'CONFIG',
+  config: 'CFG',
   test: 'TEST',
   generated: 'GEN',
   asset: 'ASSET',
   docs: 'DOCS',
 };
 
-export function computeDirectoryLayout(files: ScannedFile[]): CanvasLayout {
-  if (files.length === 0) {
+export const SYMBOL_GLYPHS: Record<SymbolKind, string> = {
+  function: 'ƒ',
+  method: 'm',
+  class: 'C',
+  struct: 'S',
+  interface: 'I',
+  enum: 'E',
+  component: '◈',
+  const: 'c',
+};
+
+export function computeGraphLayout(nodes: GraphNode[], edges: GraphEdge[]): CanvasLayout {
+  const nodeByPath = new Map<string, LayoutNode>();
+  if (nodes.length === 0) {
     return {
       clusters: [],
       nodes: [],
+      nodeByPath,
+      edges: [],
       bounds: { minX: 0, minY: 0, maxX: 400, maxY: 300 },
     };
   }
 
-  const byDir = new Map<string, ScannedFile[]>();
-  for (const file of files) {
-    const dir = file.directory || '.';
+  const byDir = new Map<string, GraphNode[]>();
+  for (const node of nodes) {
+    const dir = node.file.directory || '.';
     const list = byDir.get(dir);
     if (list) {
-      list.push(file);
+      list.push(node);
     } else {
-      byDir.set(dir, [file]);
+      byDir.set(dir, [node]);
     }
   }
 
@@ -103,11 +121,26 @@ export function computeDirectoryLayout(files: ScannedFile[]): CanvasLayout {
 
   for (const dir of sortedDirs) {
     const group = byDir.get(dir)!;
+    group.sort((a, b) => a.file.name.localeCompare(b.file.name));
+
     const cols = Math.min(4, Math.max(1, Math.ceil(Math.sqrt(group.length))));
     const rows = Math.ceil(group.length / cols);
 
+    // Compute per-node height based on extracted AST symbols (capped)
+    const nodeHeights = group.map((n) => {
+      const symCount = Math.min(n.symbols.length, MAX_VISIBLE_SYMBOLS);
+      return symCount > 0 ? BASE_NODE_HEIGHT + 10 + symCount * SYMBOL_ROW_HEIGHT : BASE_NODE_HEIGHT;
+    });
+
+    const rowHeights: number[] = Array(rows).fill(0);
+    for (let i = 0; i < group.length; i++) {
+      const r = Math.floor(i / cols);
+      rowHeights[r] = Math.max(rowHeights[r], nodeHeights[i]);
+    }
+
     const innerW = cols * NODE_WIDTH + (cols - 1) * NODE_GAP_X;
-    const innerH = rows * NODE_HEIGHT + (rows - 1) * NODE_GAP_Y;
+    const innerH =
+      rowHeights.reduce((sum, h) => sum + h, 0) + Math.max(0, rows - 1) * NODE_GAP_Y;
     const clusterW = innerW + CLUSTER_PAD_X * 2;
     const clusterH = innerH + CLUSTER_PAD_TOP + CLUSTER_PAD_BOTTOM;
 
@@ -117,19 +150,27 @@ export function computeDirectoryLayout(files: ScannedFile[]): CanvasLayout {
       rowHeight = 0;
     }
 
+    const rowOffsets: number[] = [];
+    let accY = 0;
+    for (let r = 0; r < rows; r++) {
+      rowOffsets.push(accY);
+      accY += rowHeights[r] + NODE_GAP_Y;
+    }
+
     const clusterNodes: LayoutNode[] = [];
     for (let i = 0; i < group.length; i++) {
       const col = i % cols;
       const row = Math.floor(i / cols);
-      const node: LayoutNode = {
-        file: group[i],
+      const layoutNode: LayoutNode = {
+        data: group[i],
         x: cursorX + CLUSTER_PAD_X + col * (NODE_WIDTH + NODE_GAP_X),
-        y: cursorY + CLUSTER_PAD_TOP + row * (NODE_HEIGHT + NODE_GAP_Y),
+        y: cursorY + CLUSTER_PAD_TOP + rowOffsets[row],
         width: NODE_WIDTH,
-        height: NODE_HEIGHT,
+        height: nodeHeights[i],
       };
-      clusterNodes.push(node);
-      allNodes.push(node);
+      clusterNodes.push(layoutNode);
+      allNodes.push(layoutNode);
+      nodeByPath.set(group[i].file.relativePath, layoutNode);
     }
 
     clusters.push({
@@ -154,6 +195,8 @@ export function computeDirectoryLayout(files: ScannedFile[]): CanvasLayout {
   return {
     clusters,
     nodes: allNodes,
+    nodeByPath,
+    edges,
     bounds: { minX, minY, maxX, maxY },
   };
 }

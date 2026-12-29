@@ -35,6 +35,34 @@ export type Language =
   | 'sql'
   | 'other';
 
+export type SymbolKind =
+  | 'function'
+  | 'method'
+  | 'class'
+  | 'struct'
+  | 'interface'
+  | 'enum'
+  | 'component'
+  | 'const';
+
+export interface SymbolInfo {
+  name: string;
+  kind: SymbolKind;
+  startLine: number;
+  endLine: number;
+  exported: boolean;
+}
+
+export type EdgeKind = 'import' | 'call' | 'routeCall';
+
+export interface GraphEdge {
+  source: string;
+  target: string;
+  kind: EdgeKind;
+  label: string;
+  line: number;
+}
+
 export interface ScannedFile {
   relativePath: string;
   name: string;
@@ -46,18 +74,28 @@ export interface ScannedFile {
   visibility: FileVisibility;
 }
 
-export interface ScanStats {
-  totalFiles: number;
-  shownFiles: number;
-  hiddenFiles: number;
-  totalLines: number;
-  scanDurationMs: number;
+export interface GraphNode {
+  file: ScannedFile;
+  symbols: SymbolInfo[];
+  imports: string[];
+  outgoingCount: number;
+  incomingCount: number;
 }
 
-export interface ScanResult {
+export interface GraphStats {
+  totalNodes: number;
+  hiddenFiles: number;
+  totalEdges: number;
+  totalSymbols: number;
+  scanDurationMs: number;
+  parseDurationMs: number;
+}
+
+export interface GraphResult {
   rootPath: string;
-  files: ScannedFile[];
-  stats: ScanStats;
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  stats: GraphStats;
 }
 
 export interface PingResult {
@@ -68,5 +106,5 @@ export interface PingResult {
 
 export type HostMessage =
   | { type: 'engine:status'; payload: PingResult }
-  | { type: 'repo:scanResult'; payload: ScanResult }
+  | { type: 'repo:graphResult'; payload: GraphResult }
   | { type: 'engine:error'; payload: { message: string } };
