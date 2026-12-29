@@ -6,7 +6,10 @@ import type { LayoutMode } from './layout';
 import type {
   BlastRadiusResult,
   ExplodeResult,
+  GraphEdge,
   HostMessage,
+  HttpEndpoint,
+  RuntimeRequestEvent,
   SavedFlow,
   TraceResult,
 } from './types';
@@ -43,6 +46,7 @@ const lodBadge = document.getElementById('lod-badge')!;
 const searchInput = document.getElementById('search-input') as HTMLInputElement;
 const toggleEdges = document.getElementById('toggle-edges') as HTMLInputElement;
 const toggleHidden = document.getElementById('toggle-hidden') as HTMLInputElement;
+const btnLiveTrace = document.getElementById('btn-live-trace')!;
 const btnFit = document.getElementById('btn-fit')!;
 const btnRescan = document.getElementById('btn-rescan')!;
 const toast = document.getElementById('toast')!;
@@ -50,6 +54,9 @@ const toast = document.getElementById('toast')!;
 let latestEditedPath: string | null = null;
 let savedFlows: SavedFlow[] = [];
 let notesMap: Record<string, string> = {};
+let runtimeRunning = false;
+let currentRoutes: HttpEndpoint[] = [];
+let currentEdges: GraphEdge[] = [];
 
 const editors = new EditorPortal(editorPortalRoot, {
   onEdit: (relativePath, content) => {
@@ -445,6 +452,8 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
     case 'repo:graphResult': {
       clearError();
       const { nodes, edges, routes, stats } = msg.payload;
+      currentRoutes = routes;
+      currentEdges = edges;
       const totalMs = stats.scanDurationMs + stats.parseDurationMs;
       const routeInfo = routes.length > 0 ? ` • ${routes.length} routes` : '';
       statsLabel.textContent = `${stats.totalNodes} files • ${stats.totalEdges} edges • ${stats.totalSymbols} sym${routeInfo} • ${totalMs}ms`;
@@ -486,6 +495,16 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       notesMap = msg.payload.notes ?? {};
       canvas.setNotes(notesMap);
       renderFlowsSelect(msg.payload.savedFlows ?? []);
+      break;
+    }
+    case 'runtime:status': {
+      runtimeRunning = msg.payload.running;
+      btnLiveTrace.textContent = runtimeRunning ? `Live: :${msg.payload.port}` : 'Live: Off';
+      btnLiveTrace.classList.toggle('running', runtimeRunning);
+      break;
+    }
+    case 'runtime:request': {
+      handleRuntimeRequest(msg.payload);
       break;
     }
     case 'canvas:restoreCamera': {
@@ -559,6 +578,37 @@ toggleHidden.addEventListener('change', () => {
 
 btnRescan.addEventListener('click', () => {
   vscode.postMessage({ type: 'repo:rescan', includeHidden: toggleHidden.checked });
+});
+
+function handleRuntimeRequest(ev: RuntimeRequestEvent): void {
+  const matchedRoutes = currentRoutes.filter(
+    (r) =>
+      r.normalizedPath === ev.normalizedPath &&
+      (r.method === 'ANY' || r.method === ev.method)
+  );
+  const pathSet = new Set<string>();
+  for (const r of matchedRoutes) {
+    pathSet.add(r.filePath);
+    for (const e of currentEdges) {
+      if (e.kind === 'routeCall' && e.target === r.filePath) {
+        pathSet.add(e.source);
+      }
+    }
+  }
+
+  livePill.textContent = `${ev.method} ${ev.path} · ${ev.status} · ${ev.durationMs}ms`;
+  livePill.classList.remove('hidden');
+
+  if (pathSet.size > 0) {
+    canvas.setTracedPaths(Array.from(pathSet), ev.status >= 400 ? 'blast' : 'forward');
+    for (const p of pathSet) {
+      canvas.markLiveEdit(p, ev.status, ev.durationMs);
+    }
+  }
+}
+
+btnLiveTrace.addEventListener('click', () => {
+  vscode.postMessage({ type: 'runtime:toggle', enabled: !runtimeRunning });
 });
 
 btnFit.addEventListener('click', () => {

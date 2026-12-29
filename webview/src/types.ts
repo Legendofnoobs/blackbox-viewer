@@ -210,6 +210,20 @@ export interface WorkspaceMetadata {
   notes: Record<string, string>;
 }
 
+export interface RuntimeRequestEvent {
+  method: string;
+  path: string;
+  normalizedPath: string;
+  status: number;
+  durationMs: number;
+  timestamp: number;
+}
+
+export interface RuntimeStatusPayload {
+  running: boolean;
+  port: number;
+}
+
 export type HostMessage =
   | { type: 'engine:status'; payload: PingResult }
   | { type: 'repo:graphResult'; payload: GraphResult }
@@ -220,5 +234,7 @@ export type HostMessage =
   | { type: 'blast:result'; payload: BlastRadiusResult }
   | { type: 'symbol:exploded'; payload: ExplodeResult }
   | { type: 'workspace:metadata'; payload: WorkspaceMetadata }
+  | { type: 'runtime:status'; payload: RuntimeStatusPayload }
+  | { type: 'runtime:request'; payload: RuntimeRequestEvent }
   | { type: 'canvas:restoreCamera' }
   | { type: 'engine:error'; payload: { message: string } };
