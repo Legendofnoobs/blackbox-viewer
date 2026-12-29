@@ -171,6 +171,9 @@ export class BlackboxCanvas {
   private onWindowPointerMove: ((e: PointerEvent) => void) | null = null;
   private onWindowPointerUp: (() => void) | null = null;
   private onWindowBlur: (() => void) | null = null;
+  private onWindowKeyDown: ((e: KeyboardEvent) => void) | null = null;
+  private onWindowKeyUp: ((e: KeyboardEvent) => void) | null = null;
+  private spacePanActive = false;
   private onContextLost: ((e: Event) => void) | null = null;
   private onContextRestored: (() => void) | null = null;
   private reducedMotionQuery: MediaQueryList | null = null;
@@ -406,6 +409,12 @@ export class BlackboxCanvas {
     }
     if (this.onWindowBlur) {
       window.removeEventListener('blur', this.onWindowBlur);
+    }
+    if (this.onWindowKeyDown) {
+      window.removeEventListener('keydown', this.onWindowKeyDown);
+    }
+    if (this.onWindowKeyUp) {
+      window.removeEventListener('keyup', this.onWindowKeyUp);
     }
     for (const nv of this.nodeViews) {
       this.destroyNodeViewTextures(nv);
@@ -659,15 +668,25 @@ export class BlackboxCanvas {
   }
 
   public exportCanvasAsPng(): string | null {
-    if (!this.mounted) {
+    if (!this.mounted || this.contextLost) {
       return null;
     }
     const prevBgColor = this.app.renderer.background.color;
     try {
       this.app.renderer.background.color = getCanvasPalette(this.theme).bgDeepNum;
       this.app.renderer.background.alpha = 1;
-      this.app.renderer.render(this.app.stage);
-      const dataUrl = this.app.canvas.toDataURL('image/png');
+      const extractor = this.app.renderer.extract;
+      let dataUrl: string;
+      if (extractor && typeof extractor.canvas === 'function') {
+        const extracted = extractor.canvas({
+          target: this.app.stage,
+          clearColor: getCanvasPalette(this.theme).bgDeepNum,
+        });
+        dataUrl = (extracted as HTMLCanvasElement).toDataURL('image/png');
+      } else {
+        this.app.renderer.render(this.app.stage);
+        dataUrl = this.app.canvas.toDataURL('image/png');
+      }
       this.app.renderer.background.color = prevBgColor;
       this.app.renderer.background.alpha = 0;
       this.app.renderer.render(this.app.stage);
@@ -1966,7 +1985,7 @@ export class BlackboxCanvas {
       }
     });
     container.on('pointerdown', (e) => {
-      if (e.button !== 0 || node.isFolder) {
+      if (e.button !== 0 || node.isFolder || this.spacePanActive) {
         return;
       }
       const local = e.getLocalPosition(container);
@@ -3638,16 +3657,44 @@ export class BlackboxCanvas {
       pointerDown = false;
       this.isDragging = false;
       this.draggingNode = null;
+      this.spacePanActive = false;
       canvas.style.cursor = 'grab';
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== 'Space' || e.repeat) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.tagName === 'SELECT' ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+      this.spacePanActive = true;
+      canvas.style.cursor = 'grab';
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') {
+        this.spacePanActive = false;
+      }
     };
 
     this.onWindowPointerMove = onMove;
     this.onWindowPointerUp = onUp;
     this.onWindowBlur = onBlur;
+    this.onWindowKeyDown = onKeyDown;
+    this.onWindowKeyUp = onKeyUp;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);
     window.addEventListener('blur', onBlur);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
   }
 }
 
