@@ -11,7 +11,15 @@ import {
   type LayoutNode,
 } from './layout';
 import { tokenizeLine } from './syntax';
-import type { FileCategory, GraphEdge, GraphNode, HttpEndpoint, Language } from './types';
+import type {
+  ChangedLine,
+  FileCategory,
+  FileDiagnosticsPayload,
+  GraphEdge,
+  GraphNode,
+  HttpEndpoint,
+  Language,
+} from './types';
 
 export type ZoomTier = 'MACRO' | 'MESO' | 'MICRO';
 
@@ -22,10 +30,18 @@ export interface ScreenRect {
   height: number;
 }
 
+export interface EdgePillInfo {
+  label: string;
+  x: number;
+  y: number;
+  isRoute: boolean;
+}
+
 export interface CanvasCallbacks {
   onOpenFile: (relativePath: string, originRect: ScreenRect, line?: number) => void;
   onHoverFile?: (relativePath: string, rect: ScreenRect) => void;
   onHoverLeave?: () => void;
+  onEdgePill?: (pill: EdgePillInfo | null) => void;
   onZoomChange: (zoom: number, tier: ZoomTier) => void;
 }
 
@@ -105,6 +121,7 @@ export class BlackboxCanvas {
   private sectionLayer = new Container();
   private shadowLayer = new Graphics();
   private edgeLayer = new Graphics();
+  private hoverLineLayer = new Graphics();
   private pulseLayer = new Graphics();
   private nodeLayer = new Container();
   private layout: CanvasLayout | null = null;
@@ -112,6 +129,9 @@ export class BlackboxCanvas {
   private rawEdges: GraphEdge[] = [];
   private layoutMode: LayoutMode = 'flow';
   private routesByFile = new Map<string, HttpEndpoint[]>();
+  private diagnosticsByFile = new Map<string, FileDiagnosticsPayload>();
+  private changedLinesByFile = new Map<string, ChangedLine[]>();
+  private changedLineTimers = new Map<string, number>();
   private nodeViews: NodeView[] = [];
   private activePulses = new Map<string, ActivePulse>();
   private diffBadges = new Map<string, Text>();
@@ -120,6 +140,7 @@ export class BlackboxCanvas {
   private currentTier: ZoomTier = 'MESO';
   private showEdges = true;
   private hoveredPath: string | null = null;
+  private hoveredLine: number | null = null;
   private focusedNeighborPath: string | null = null;
   private tracedPaths = new Set<string>();
   private searchQuery = '';
@@ -158,6 +179,7 @@ export class BlackboxCanvas {
       this.sectionLayer,
       this.shadowLayer,
       this.nodeLayer,
+      this.hoverLineLayer,
       this.edgeLayer,
       this.pulseLayer
     );
@@ -283,13 +305,74 @@ export class BlackboxCanvas {
     return this.focusedNeighborPath === relativePath;
   }
 
-  public markLiveEdit(relativePath: string, addedLines: number, removedLines: number): void {
+  public markLiveEdit(
+    relativePath: string,
+    addedLines: number,
+    removedLines: number,
+    content?: string,
+    changedLines: ChangedLine[] = []
+  ): void {
     this.activePulses.set(relativePath, {
       addedLines,
       removedLines,
       startedAt: performance.now(),
       durationMs: PULSE_DURATION_MS,
     });
+
+    if (changedLines.length > 0) {
+      this.changedLinesByFile.set(relativePath, changedLines);
+      const prevTimer = this.changedLineTimers.get(relativePath);
+      if (prevTimer !== undefined) {
+        window.clearTimeout(prevTimer);
+      }
+      this.changedLineTimers.set(
+        relativePath,
+        window.setTimeout(() => {
+          this.changedLinesByFile.delete(relativePath);
+          this.changedLineTimers.delete(relativePath);
+          this.rebakeSingleNode(relativePath);
+        }, 15000)
+      );
+    }
+
+    if (content !== undefined) {
+      const nv = this.nodeViews.find((v) => v.node.data.file.relativePath === relativePath);
+      if (nv) {
+        const lines = content.split('\n');
+        nv.node.data.file.lineCount = lines.length;
+        nv.node.data.previewLines = lines.slice(0, 80).map((l) => {
+          const expanded = l.replace(/\t/g, '  ');
+          return expanded.length > 120 ? expanded.slice(0, 120) : expanded;
+        });
+        this.rebakeSingleNode(relativePath);
+      }
+    }
+  }
+
+  public setDiagnostics(entries: FileDiagnosticsPayload[]): void {
+    const affected = new Set<string>(this.diagnosticsByFile.keys());
+    this.diagnosticsByFile.clear();
+    for (const entry of entries) {
+      this.diagnosticsByFile.set(entry.relativePath, entry);
+      affected.add(entry.relativePath);
+    }
+    for (const path of affected) {
+      this.rebakeSingleNode(path);
+    }
+    this.applyHighlightState();
+  }
+
+  private rebakeSingleNode(relativePath: string): void {
+    const nv = this.nodeViews.find((v) => v.node.data.file.relativePath === relativePath);
+    if (!nv) {
+      return;
+    }
+    const target = this.desiredRasterScale(nv.node.width, nv.node.height);
+    const nextTex = this.renderCardTexture(nv.node, target);
+    nv.sprite.texture = nextTex;
+    nv.texture.destroy(true);
+    nv.texture = nextTex;
+    nv.rasterScale = target;
   }
 
   public getNodeScreenRect(relativePath: string): ScreenRect | null {
@@ -623,10 +706,31 @@ export class BlackboxCanvas {
       this.applyHighlightState();
       this.redrawEdges();
     });
+    container.on('pointermove', (e) => {
+      if (this.isDragging || this.hoveredPath !== data.file.relativePath) {
+        return;
+      }
+      const local = e.getLocalPosition(container);
+      let nextLine: number | null = null;
+      if (local.y > CARD_HEADER_HEIGHT + CARD_PAD_Y && local.y < height - CARD_FOOTER_HEIGHT) {
+        const idx = Math.floor((local.y - CARD_HEADER_HEIGHT - CARD_PAD_Y) / CARD_LINE_HEIGHT);
+        if (idx >= 0 && idx < Math.min(data.previewLines.length, MAX_PREVIEW_LINES)) {
+          nextLine = idx + 1;
+        }
+      }
+      if (nextLine !== this.hoveredLine) {
+        this.hoveredLine = nextLine;
+        this.drawHoverLine(node, nextLine);
+        this.redrawEdges();
+      }
+    });
     container.on('pointerout', () => {
       if (this.hoveredPath === data.file.relativePath) {
         this.hoveredPath = null;
+        this.hoveredLine = null;
+        this.hoverLineLayer.clear();
         this.callbacks.onHoverLeave?.();
+        this.callbacks.onEdgePill?.(null);
         this.applyHighlightState();
         this.redrawEdges();
       }
@@ -723,7 +827,8 @@ export class BlackboxCanvas {
     ctx.font = `400 9.5px ${CODE_FONT}`;
     ctx.fillText(dirDisplay, 51, 29.5);
 
-    // Header RIGHT: understated role micro-pill
+    // Header RIGHT: understated role micro-pill + optional diagnostic badge
+    const diag = this.diagnosticsByFile.get(data.file.relativePath);
     const roleText = ROLE_LABELS[data.file.category];
     ctx.font = `700 8.5px ${CODE_FONT}`;
     const pillW = ctx.measureText(roleText).width + 12;
@@ -738,6 +843,22 @@ export class BlackboxCanvas {
     ctx.textAlign = 'center';
     ctx.fillText(roleText, pillX + pillW / 2, 20.5);
 
+    if (diag && (diag.errorCount > 0 || diag.warningCount > 0)) {
+      const isErr = diag.errorCount > 0;
+      const dLabel = isErr ? `● ${diag.errorCount}` : `● ${diag.warningCount}`;
+      ctx.font = `700 8.5px ${CODE_FONT}`;
+      const dw = ctx.measureText(dLabel).width + 10;
+      const dx = pillX - dw - 6;
+      ctx.fillStyle = isErr ? 'rgba(239, 68, 68, 0.16)' : 'rgba(245, 158, 11, 0.16)';
+      roundRectPath(ctx, dx, 11, dw, 18, 4);
+      ctx.fill();
+      ctx.strokeStyle = isErr ? 'rgba(239, 68, 68, 0.45)' : 'rgba(245, 158, 11, 0.45)';
+      ctx.stroke();
+      ctx.fillStyle = isErr ? '#f87171' : '#fbbf24';
+      ctx.textAlign = 'center';
+      ctx.fillText(dLabel, dx + dw / 2, 20.5);
+    }
+
     // Gutter divider hairline
     const codeTop = CARD_HEADER_HEIGHT;
     const codeBottom = height - CARD_FOOTER_HEIGHT;
@@ -747,12 +868,24 @@ export class BlackboxCanvas {
     ctx.lineTo(GUTTER_X + 0.5, codeBottom);
     ctx.stroke();
 
-    // Build line highlight maps (routes = amber tint, exported symbols = subtle tint)
+    // Build line highlight maps (diagnostics, live AI diffs, routes, exported symbols)
     const fileRoutes = this.routesByFile.get(data.file.relativePath) ?? [];
     const routeLineSet = new Set<number>(fileRoutes.map((r) => r.line));
     const exportLineSet = new Set<number>(
       data.symbols.filter((s) => s.exported).map((s) => s.startLine)
     );
+    const diagByLine = new Map<number, 'error' | 'warning'>();
+    if (diag) {
+      for (const dl of diag.lines) {
+        if (diagByLine.get(dl.line) !== 'error') {
+          diagByLine.set(dl.line, dl.severity);
+        }
+      }
+    }
+    const changedByLine = new Map<number, 'added' | 'modified'>();
+    for (const cl of this.changedLinesByFile.get(data.file.relativePath) ?? []) {
+      changedByLine.set(cl.line, cl.kind);
+    }
 
     // Code lines
     ctx.textBaseline = 'top';
@@ -764,8 +897,26 @@ export class BlackboxCanvas {
     for (let i = 0; i < lines.length; i++) {
       const lineNo = i + 1;
       const y = CARD_HEADER_HEIGHT + CARD_PAD_Y + i * CARD_LINE_HEIGHT;
+      const diagSev = diagByLine.get(lineNo);
+      const changedKind = changedByLine.get(lineNo);
 
-      if (routeLineSet.has(lineNo)) {
+      if (diagSev === 'error') {
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.14)';
+        ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
+        ctx.fillStyle = '#ef4444';
+        ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
+      } else if (changedKind) {
+        ctx.fillStyle =
+          changedKind === 'added' ? 'rgba(16, 185, 129, 0.13)' : 'rgba(56, 189, 248, 0.12)';
+        ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
+        ctx.fillStyle = changedKind === 'added' ? '#10b981' : '#38bdf8';
+        ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
+      } else if (diagSev === 'warning') {
+        ctx.fillStyle = 'rgba(245, 158, 11, 0.1)';
+        ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
+        ctx.fillStyle = '#f59e0b';
+        ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
+      } else if (routeLineSet.has(lineNo)) {
         ctx.fillStyle = 'rgba(217, 119, 6, 0.12)';
         ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
         ctx.fillStyle = '#d97706';
@@ -776,7 +927,14 @@ export class BlackboxCanvas {
       }
 
       // Line number
-      ctx.fillStyle = routeLineSet.has(lineNo) ? '#d97706' : '#3f3f46';
+      ctx.fillStyle =
+        diagSev === 'error'
+          ? '#f87171'
+          : changedKind === 'added'
+            ? '#34d399'
+            : routeLineSet.has(lineNo)
+              ? '#d97706'
+              : '#3f3f46';
       ctx.textAlign = 'right';
       ctx.fillText(String(lineNo), GUTTER_X - 8, y);
 
@@ -845,6 +1003,16 @@ export class BlackboxCanvas {
     return Texture.from(offscreen);
   }
 
+  private drawHoverLine(node: LayoutNode, line: number | null): void {
+    this.hoverLineLayer.clear();
+    if (line === null) {
+      return;
+    }
+    const y = node.y + CARD_HEADER_HEIGHT + CARD_PAD_Y + (line - 1) * CARD_LINE_HEIGHT - 1.5;
+    this.hoverLineLayer.rect(node.x + GUTTER_X + 1, y, node.width - GUTTER_X - 2, CARD_LINE_HEIGHT);
+    this.hoverLineLayer.fill({ color: 0xffffff, alpha: 0.055 });
+  }
+
   private drawBorder(
     view: NodeView,
     active: boolean,
@@ -852,13 +1020,15 @@ export class BlackboxCanvas {
     inTrace: boolean
   ): void {
     const { node, border } = view;
+    const diag = this.diagnosticsByFile.get(node.data.file.relativePath);
+    const hasError = (diag?.errorCount ?? 0) > 0;
     const accent = ROLE_ACCENTS[node.data.file.category] ?? 0x52525b;
     border.clear();
     border.roundRect(0, 0, node.width, node.height, CARD_RADIUS);
     border.stroke({
-      color: inTrace ? 0x38bdf8 : active ? accent : 0x26262e,
-      width: inTrace ? 1.8 : active ? 1.35 : 1,
-      alpha: inTrace ? 0.95 : active ? 0.8 : 1,
+      color: inTrace ? 0x38bdf8 : hasError ? 0xef4444 : active ? accent : 0x26262e,
+      width: inTrace ? 1.8 : hasError ? 1.35 : active ? 1.35 : 1,
+      alpha: inTrace ? 0.95 : hasError ? 0.72 : active ? 0.8 : 1,
     });
     view.container.alpha = dimmed ? 0.2 : 1;
   }
@@ -922,6 +1092,7 @@ export class BlackboxCanvas {
     const viewMinY = -this.world.position.y / this.zoom - margin;
     const viewMaxX = (viewW - this.world.position.x) / this.zoom + margin;
     const viewMaxY = (viewH - this.world.position.y) / this.zoom + margin;
+    let matchedPill: EdgePillInfo | null = null;
 
     for (const edge of this.layout.edges) {
       const src = this.layout.nodeByPath.get(edge.source);
@@ -952,6 +1123,19 @@ export class BlackboxCanvas {
 
       const isAnchorActive =
         !hasTrace && anchor !== null && (edge.source === anchor || edge.target === anchor);
+      const lineMatch =
+        !hasTrace &&
+        this.hoveredPath !== null &&
+        this.hoveredLine !== null &&
+        edge.source === this.hoveredPath &&
+        edge.line === this.hoveredLine;
+      const isolateSingleLine =
+        !hasTrace &&
+        this.hoveredPath !== null &&
+        this.hoveredLine !== null &&
+        this.layout.edges.some(
+          (e) => e.source === this.hoveredPath && e.line === this.hoveredLine
+        );
 
       let color = isRoute ? 0xd97706 : 0x52525b;
       let alpha = isRoute ? 0.68 : 0.52;
@@ -962,6 +1146,14 @@ export class BlackboxCanvas {
           color = isRoute ? 0xfbbf24 : 0x38bdf8;
           alpha = 0.95;
           width = isRoute ? 2.4 : 1.9;
+        } else {
+          alpha = 0.08;
+        }
+      } else if (isolateSingleLine) {
+        if (lineMatch) {
+          color = isRoute ? 0xfbbf24 : 0x38bdf8;
+          alpha = 1;
+          width = 2.4;
         } else {
           alpha = 0.08;
         }
@@ -986,7 +1178,19 @@ export class BlackboxCanvas {
 
       this.edgeLayer.circle(ep.x2, ep.y2, 2.8);
       this.edgeLayer.fill({ color, alpha });
+
+      if (lineMatch) {
+        const mid = evalCubicBezier(0.5, ep.x1, ep.y1, ep.cx1, ep.cy1, ep.cx2, ep.cy2, ep.x2, ep.y2);
+        matchedPill = {
+          label: edge.label,
+          x: mid.x * this.zoom + this.world.position.x,
+          y: mid.y * this.zoom + this.world.position.y,
+          isRoute,
+        };
+      }
     }
+
+    this.callbacks.onEdgePill?.(matchedPill);
   }
 
   private tickPulses(): void {
@@ -1082,7 +1286,10 @@ export class BlackboxCanvas {
     canvas.addEventListener('pointerleave', () => {
       if (this.hoveredPath !== null) {
         this.hoveredPath = null;
+        this.hoveredLine = null;
+        this.hoverLineLayer.clear();
         this.callbacks.onHoverLeave?.();
+        this.callbacks.onEdgePill?.(null);
         this.applyHighlightState();
         this.redrawEdges();
       }

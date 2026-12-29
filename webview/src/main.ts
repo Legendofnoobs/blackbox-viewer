@@ -19,6 +19,7 @@ const editorPortalRoot = document.getElementById('editor-portal')!;
 const engineBadge = document.getElementById('engine-badge')!;
 const statsLabel = document.getElementById('stats-label')!;
 const livePill = document.getElementById('live-pill')!;
+const edgePill = document.getElementById('edge-pill')!;
 const traceBar = document.getElementById('trace-bar')!;
 const zoomLabel = document.getElementById('zoom-label')!;
 const lodBadge = document.getElementById('lod-badge')!;
@@ -95,6 +96,17 @@ const canvas = new BlackboxCanvas(canvasRoot, {
     hideActionsTimer = window.setTimeout(() => {
       nodeActions.classList.add('hidden');
     }, 180);
+  },
+  onEdgePill: (pill) => {
+    if (!pill) {
+      edgePill.classList.add('hidden');
+      return;
+    }
+    edgePill.textContent = pill.label;
+    edgePill.style.left = `${pill.x}px`;
+    edgePill.style.top = `${pill.y}px`;
+    edgePill.classList.toggle('route-pill', pill.isRoute);
+    edgePill.classList.remove('hidden');
   },
   onZoomChange: (zoom, tier: ZoomTier) => {
     zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
@@ -222,14 +234,18 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       break;
     }
     case 'live:edit': {
-      const { relativePath, addedLines, removedLines, source } = msg.payload;
+      const { relativePath, addedLines, removedLines, source, content, changedLines } = msg.payload;
       latestEditedPath = relativePath;
-      canvas.markLiveEdit(relativePath, addedLines, removedLines);
+      canvas.markLiveEdit(relativePath, addedLines, removedLines, content, changedLines);
       editors.applyLiveEdit(msg.payload);
       const name = relativePath.split('/').pop() ?? relativePath;
       const tag = source === 'disk' ? 'AI' : 'LIVE';
       livePill.textContent = `${tag}: ${name} (+${addedLines} -${removedLines})`;
       livePill.classList.remove('hidden');
+      break;
+    }
+    case 'diagnostics:update': {
+      canvas.setDiagnostics(msg.payload);
       break;
     }
     case 'trace:result': {
