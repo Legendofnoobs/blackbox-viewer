@@ -116,7 +116,7 @@ export function wrapCodeLine(line: string, maxChars: number = CARD_WRAP_CHARS): 
   while (remaining.length > 0) {
     const limit = first ? maxChars : Math.max(20, maxChars - visualLength(contIndent));
     if (visualLength(remaining) <= limit) {
-      chunks.push(first ? remaining : `${contIndent}${remaining}`);
+      chunks.push(first ? remaining : `${contIndent}${remaining.trimStart()}`);
       break;
     }
     const { head } = sliceByCols(remaining, limit);
@@ -178,6 +178,8 @@ function measureCardHeight(node: GraphNode, foldState?: FoldState): number {
     CARD_HEADER_HEIGHT + CARD_PAD_Y * 2 + lineCount * CARD_LINE_HEIGHT + CARD_FOOTER_HEIGHT
   );
 }
+
+export { measureCardHeight };
 
 export function computeGraphLayout(
   nodes: GraphNode[],
@@ -296,13 +298,17 @@ function layoutByFlowLayers(
   }
 
   const orderIndex = new Map<string, number>();
+  const nodeColIndex = new Map<string, number>();
   const syncRanks = () => {
     orderIndex.clear();
-    for (const col of columns) {
+    nodeColIndex.clear();
+    columns.forEach((col, ci) => {
       col.group.forEach((n, idx) => {
-        orderIndex.set(n.file.relativePath, idx / Math.max(1, col.group.length - 1));
+        const rank = col.group.length === 1 ? 0.5 : idx / (col.group.length - 1);
+        orderIndex.set(n.file.relativePath, rank);
+        nodeColIndex.set(n.file.relativePath, ci);
       });
-    }
+    });
   };
   syncRanks();
 
@@ -318,12 +324,17 @@ function layoutByFlowLayers(
       }
       const scored = col.group.map((n, origIdx) => {
         const adj = neighbors.get(n.file.relativePath);
+        const fallback = col.group.length === 1 ? 0.5 : origIdx / (col.group.length - 1);
         if (!adj || adj.length === 0) {
-          return { n, score: origIdx / Math.max(1, col.group.length - 1) };
+          return { n, score: fallback };
         }
         let sum = 0;
         let cnt = 0;
         for (const other of adj) {
+          // Ignore same-column neighbors during barycenter scoring
+          if (nodeColIndex.get(other) === ci) {
+            continue;
+          }
           const r = orderIndex.get(other);
           if (r !== undefined) {
             sum += r;
@@ -332,7 +343,7 @@ function layoutByFlowLayers(
         }
         return {
           n,
-          score: cnt > 0 ? sum / cnt : origIdx / Math.max(1, col.group.length - 1),
+          score: cnt > 0 ? sum / cnt : fallback,
         };
       });
       scored.sort((a, b) => a.score - b.score || a.n.file.relativePath.localeCompare(b.n.file.relativePath));
@@ -595,9 +606,6 @@ function layoutByGroups(
       }
       return a.name.localeCompare(b.name);
     });
-
-    const isRootCheck = isRoot;
-    void isRootCheck;
     let contentW = 0;
     let cursorY = isRoot ? 0 : SUB_PAD_TOP;
 
@@ -837,24 +845,30 @@ function layoutByTopology(
     }
 
     const depth = new Map<string, number>();
-    const q: string[] = [];
-    for (const r of roots) {
-      depth.set(r, 0);
-      q.push(r);
-    }
-    while (q.length > 0) {
-      const curr = q.shift()!;
-      const d = depth.get(curr)!;
-      for (const nxt of outAdj.get(curr)!) {
-        if (compPaths.has(nxt) && !depth.has(nxt)) {
-          depth.set(nxt, d + 1);
-          q.push(nxt);
+    const bfsFrom = (seeds: string[]) => {
+      const q: string[] = [];
+      for (const r of seeds) {
+        if (!depth.has(r)) {
+          depth.set(r, 0);
+          q.push(r);
         }
       }
-    }
+      while (q.length > 0) {
+        const curr = q.shift()!;
+        const d = depth.get(curr)!;
+        for (const nxt of outAdj.get(curr)!) {
+          if (compPaths.has(nxt) && !depth.has(nxt)) {
+            depth.set(nxt, d + 1);
+            q.push(nxt);
+          }
+        }
+      }
+    };
+    bfsFrom(roots);
+    // Traverse any remaining cycle-rooted chains instead of collapsing them all into depth 0
     for (const n of comp) {
       if (!depth.has(n.file.relativePath)) {
-        depth.set(n.file.relativePath, 0);
+        bfsFrom([n.file.relativePath]);
       }
     }
 
@@ -947,7 +961,10 @@ function layoutByTreemap(nodes: GraphNode[], edges: GraphEdge[]): CanvasLayout {
   const totalH = Math.max(960, Math.round(totalW * 0.62));
   const gap = 14;
 
-  const weightOf = (n: GraphNode): number => Math.max(20, n.file.lineCount || 20);
+  // Apply a minimum relative weight floor so tiny files still get readable non-overlapping slots
+  const maxLines = Math.max(1, sorted[0]?.file.lineCount || 1);
+  const floorWeight = Math.max(20, Math.round(maxLines * 0.08));
+  const weightOf = (n: GraphNode): number => Math.max(floorWeight, n.file.lineCount || 20);
 
   const partition = (
     items: GraphNode[],
@@ -961,12 +978,13 @@ function layoutByTreemap(nodes: GraphNode[], edges: GraphEdge[]): CanvasLayout {
     }
     if (items.length === 1) {
       const data = items[0];
+      // Never expand leaf width/height beyond its assigned partition box (prevents overlap)
       placed.push({
         data,
         x: Math.round(x + gap / 2),
         y: Math.round(y + gap / 2),
-        width: Math.max(180, Math.round(w - gap)),
-        height: Math.max(96, Math.round(h - gap)),
+        width: Math.max(48, Math.round(w - gap)),
+        height: Math.max(40, Math.round(h - gap)),
       });
       return;
     }

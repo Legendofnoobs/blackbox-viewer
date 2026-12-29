@@ -52,6 +52,48 @@
   --text-muted: #71717a;
 }
 
+:root[data-theme="light"] html,
+:root[data-theme="light"] body,
+:root[data-theme="light"] #canvas-root {
+  background-image: radial-gradient(rgba(24, 24, 27, 0.08) 1px, transparent 1px);
+}
+
+:root[data-theme="light"] .insp-actions .insp-primary:hover,
+:root[data-theme="light"] .prompt-ok:hover {
+  background: #27272a;
+}
+
+:root[data-theme="light"] .diff-add {
+  background: rgba(22, 163, 74, 0.14);
+  color: #14532d;
+}
+
+:root[data-theme="light"] .diff-del {
+  background: rgba(220, 38, 38, 0.14);
+  color: #7f1d1d;
+}
+
+#hud-top.popover-open,
+.dock-bottom-left.popover-open {
+  z-index: 35;
+}
+
+.toast-action {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: var(--r-sm);
+  white-space: nowrap;
+}
+
+.toast-action:hover {
+  background: rgba(56, 189, 248, 0.2);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
@@ -85,7 +127,12 @@ body,
 
 body.transitioning-to-editor #canvas-root,
 body.transitioning-to-editor #hud-top,
-body.transitioning-to-editor #trace-bar {
+body.transitioning-to-editor #trace-bar,
+body.transitioning-to-editor .inspector,
+body.transitioning-to-editor .dock-bottom-left,
+body.transitioning-to-editor .minimap-wrap,
+body.transitioning-to-editor .empty-filter-banner,
+body.transitioning-to-editor .toast {
   opacity: 0;
 }
 

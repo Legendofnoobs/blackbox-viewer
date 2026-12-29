@@ -1,5 +1,5 @@
 import { basicSetup } from 'codemirror';
-import { EditorState, type Extension } from '@codemirror/state';
+import { Compartment, EditorState, type Extension } from '@codemirror/state';
 import { EditorView, keymap } from '@codemirror/view';
 import { javascript } from '@codemirror/lang-javascript';
 import { python } from '@codemirror/lang-python';
@@ -25,10 +25,12 @@ interface ActiveEditor {
   suppressEmit: boolean;
   isDirty: boolean;
   debounceTimer: number | null;
+  focusTimer: number | null;
+  badgeTimer: number | null;
   pendingDoc: string | null;
 }
 
-const cardTheme = EditorView.theme(
+const darkCardTheme = EditorView.theme(
   {
     '&': {
       height: '100%',
@@ -59,17 +61,61 @@ const cardTheme = EditorView.theme(
   { dark: true }
 );
 
+const lightCardTheme = EditorView.theme(
+  {
+    '&': {
+      height: '100%',
+      backgroundColor: '#ffffff',
+      color: '#18181b',
+      fontSize: '13.5px',
+    },
+    '.cm-scroller': {
+      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+      lineHeight: '1.55',
+    },
+    '.cm-content': {
+      padding: '14px 0',
+    },
+    '.cm-gutters': {
+      backgroundColor: '#f4f4f5',
+      color: '#71717a',
+      borderRight: '1px solid #e4e4e7',
+    },
+    '.cm-activeLine': {
+      backgroundColor: 'rgba(24, 24, 27, 0.04)',
+    },
+    '.cm-activeLineGutter': {
+      backgroundColor: 'rgba(24, 24, 27, 0.06)',
+      color: '#3f3f46',
+    },
+  },
+  { dark: false }
+);
+
 /**
  * Expands the clicked code card itself into a screen-fitting live CodeMirror 6 editor.
  */
 export class EditorPortal {
   private active: ActiveEditor | null = null;
   private pendingOriginRect: ScreenRect | null = null;
+  private themeCompartment = new Compartment();
+  private themeMode: 'dark' | 'light' = 'dark';
 
   constructor(
     private readonly container: HTMLElement,
     private readonly callbacks: EditorPortalCallbacks
   ) {}
+
+  public setTheme(mode: 'dark' | 'light'): void {
+    this.themeMode = mode;
+    if (this.active) {
+      this.active.view.dispatch({
+        effects: this.themeCompartment.reconfigure(
+          mode === 'light' ? [lightCardTheme] : [oneDark, darkCardTheme]
+        ),
+      });
+    }
+  }
 
   public setNextOriginRect(rect: ScreenRect): void {
     this.pendingOriginRect = rect;
@@ -85,7 +131,8 @@ export class EditorPortal {
       return;
     }
 
-    // Replace previous editor instantly without firing restoreCamera
+    // Flush any pending debounced edits from the previous file before replacing it
+    this.flushPendingEdit();
     this.destroyActive();
 
     const origin = this.pendingOriginRect;
@@ -145,7 +192,10 @@ export class EditorPortal {
     const tabBtn = document.createElement('button');
     tabBtn.textContent = 'Tab ↗';
     tabBtn.title = 'Open in VS Code tab';
-    tabBtn.addEventListener('click', () => this.callbacks.onOpenInTab(payload.relativePath));
+    tabBtn.addEventListener('click', () => {
+      this.flushPendingEdit();
+      this.callbacks.onOpenInTab(payload.relativePath);
+    });
 
     const closeBtn = document.createElement('button');
     closeBtn.textContent = '×';
@@ -170,6 +220,8 @@ export class EditorPortal {
       suppressEmit: false,
       isDirty: false,
       debounceTimer: null,
+      focusTimer: null,
+      badgeTimer: null,
       pendingDoc: null,
     };
 
@@ -178,8 +230,9 @@ export class EditorPortal {
         doc: payload.content,
         extensions: [
           basicSetup,
-          oneDark,
-          cardTheme,
+          this.themeCompartment.of(
+            this.themeMode === 'light' ? [lightCardTheme] : [oneDark, darkCardTheme]
+          ),
           languageExtension(payload.relativePath),
           keymap.of([
             {
@@ -223,7 +276,6 @@ export class EditorPortal {
     editorRef.view = view;
     this.active = editorRef as ActiveEditor;
 
-    // FLIP-style smooth growth from the clicked node's exact screen rect to full fitted screen
     if (origin) {
       const targetRect = el.getBoundingClientRect();
       const scaleX = Math.max(0.2, origin.width / Math.max(1, targetRect.width));
@@ -246,22 +298,45 @@ export class EditorPortal {
       el.style.transform = 'translate3d(0, 0, 0) scale(1, 1)';
     }
 
-    window.setTimeout(() => view.focus(), 180);
+    editorRef.focusTimer = window.setTimeout(() => {
+      editorRef.focusTimer = null;
+      if (this.active === editorRef) {
+        view.focus();
+      }
+    }, 180);
+  }
+
+  private showBadge(editor: ActiveEditor, text: string, durationMs: number): void {
+    if (editor.badgeTimer !== null) {
+      window.clearTimeout(editor.badgeTimer);
+      editor.badgeTimer = null;
+    }
+    editor.badgeEl.textContent = text;
+    editor.badgeEl.classList.remove('hidden');
+    editor.badgeTimer = window.setTimeout(() => {
+      editor.badgeTimer = null;
+      if (this.active === editor) {
+        editor.badgeEl.classList.add('hidden');
+      }
+    }, durationMs);
   }
 
   public applyLiveEdit(payload: LiveEditPayload): void {
     if (!this.active || this.active.relativePath !== payload.relativePath) {
       return;
     }
+    // Cancel any stale pending debounced emit so we never overwrite newer external content
+    if (this.active.debounceTimer !== null) {
+      window.clearTimeout(this.active.debounceTimer);
+      this.active.debounceTimer = null;
+    }
+    this.active.pendingDoc = null;
     this.applyExternalContent(this.active, payload.content);
-    this.active.badgeEl.textContent =
+    const label =
       payload.source === 'disk'
         ? `AI +${payload.addedLines} -${payload.removedLines}`
         : `LIVE +${payload.addedLines} -${payload.removedLines}`;
-    this.active.badgeEl.classList.remove('hidden');
-    window.setTimeout(() => {
-      this.active?.badgeEl.classList.add('hidden');
-    }, 3500);
+    this.showBadge(this.active, label, 3500);
   }
 
   public markSaved(relativePath: string): void {
@@ -270,13 +345,7 @@ export class EditorPortal {
     }
     this.active.isDirty = false;
     this.active.dirtyDotEl.classList.add('hidden');
-    this.active.badgeEl.textContent = 'Saved';
-    this.active.badgeEl.classList.remove('hidden');
-    window.setTimeout(() => {
-      if (this.active?.badgeEl.textContent === 'Saved') {
-        this.active.badgeEl.classList.add('hidden');
-      }
-    }, 1800);
+    this.showBadge(this.active, 'Saved', 1800);
   }
 
   public flushPendingEdit(): void {
@@ -313,6 +382,14 @@ export class EditorPortal {
       window.clearTimeout(this.active.debounceTimer);
       this.active.debounceTimer = null;
     }
+    if (this.active.focusTimer !== null) {
+      window.clearTimeout(this.active.focusTimer);
+      this.active.focusTimer = null;
+    }
+    if (this.active.badgeTimer !== null) {
+      window.clearTimeout(this.active.badgeTimer);
+      this.active.badgeTimer = null;
+    }
     this.active.view.destroy();
     this.active.el.remove();
     this.active = null;
@@ -324,7 +401,6 @@ export class EditorPortal {
     if (current === nextContent) {
       return;
     }
-    // Compute minimal prefix/suffix patch to preserve cursor, selection & undo history
     const minLen = Math.min(current.length, nextContent.length);
     let start = 0;
     while (start < minLen && current.charCodeAt(start) === nextContent.charCodeAt(start)) {
@@ -353,13 +429,13 @@ export class EditorPortal {
 
 function languageExtension(relativePath: string): Extension {
   const lower = relativePath.toLowerCase();
-  if (lower.endsWith('.ts') || lower.endsWith('.tsx')) {
+  if (lower.endsWith('.ts') || lower.endsWith('.tsx') || lower.endsWith('.mts') || lower.endsWith('.cts')) {
     return javascript({ typescript: true, jsx: lower.endsWith('.tsx') });
   }
-  if (lower.endsWith('.js') || lower.endsWith('.jsx') || lower.endsWith('.mjs')) {
+  if (lower.endsWith('.js') || lower.endsWith('.jsx') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) {
     return javascript({ typescript: false, jsx: lower.endsWith('.jsx') });
   }
-  if (lower.endsWith('.py')) {
+  if (lower.endsWith('.py') || lower.endsWith('.pyi')) {
     return python();
   }
   if (lower.endsWith('.rs')) {

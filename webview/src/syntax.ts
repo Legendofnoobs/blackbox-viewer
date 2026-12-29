@@ -42,6 +42,22 @@ const GO_KEYWORDS = new Set([
   'go', 'defer', 'select', 'fallthrough', 'nil', 'true', 'false',
 ]);
 
+const JAVA_KEYWORDS = new Set([
+  'package', 'import', 'public', 'private', 'protected', 'class', 'interface', 'enum',
+  'extends', 'implements', 'static', 'final', 'abstract', 'void', 'new', 'return',
+  'if', 'else', 'for', 'while', 'do', 'switch', 'case', 'default', 'break', 'continue',
+  'try', 'catch', 'finally', 'throw', 'throws', 'this', 'super', 'null', 'true', 'false',
+  'boolean', 'int', 'long', 'double', 'float', 'var', 'record',
+]);
+
+const CSHARP_KEYWORDS = new Set([
+  'using', 'namespace', 'public', 'private', 'protected', 'internal', 'class', 'struct',
+  'interface', 'enum', 'record', 'static', 'readonly', 'const', 'async', 'await', 'var',
+  'void', 'new', 'return', 'if', 'else', 'for', 'foreach', 'in', 'while', 'switch',
+  'case', 'default', 'break', 'continue', 'try', 'catch', 'finally', 'throw', 'this',
+  'base', 'null', 'true', 'false', 'string', 'int', 'bool', 'decimal',
+]);
+
 const SQL_KEYWORDS = new Set([
   'SELECT', 'FROM', 'WHERE', 'JOIN', 'LEFT', 'RIGHT', 'INNER', 'OUTER', 'ON', 'AS',
   'INSERT', 'INTO', 'VALUES', 'UPDATE', 'SET', 'DELETE', 'CREATE', 'TABLE', 'INDEX',
@@ -53,22 +69,46 @@ const SQL_KEYWORDS = new Set([
   'and', 'or', 'order', 'by', 'group', 'having', 'limit', 'offset', 'distinct',
 ]);
 
-const TOKEN_RE =
-  /(\/\/.*$|\/\*.*?\*\/|#.*$)|('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)|(\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+const TOKEN_RE_SLASH =
+  /(\/\/.*$|\/\*.*?\*\/)|('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)|(\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+
+const TOKEN_RE_RUST =
+  /(\/\/.*$|\/\*.*?\*\/)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])')|(\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+
+const TOKEN_RE_PYTHON =
+  /(#.*$)|('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")|(\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+
+const TOKEN_RE_SQL =
+  /(--.*$|\/\*.*?\*\/)|('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")|(\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
 
 /**
- * Language-aware single-line syntax tokenizer tuned for the muted dark-mode code card aesthetic.
+ * Language-aware single-line syntax tokenizer tuned for dark and light code cards.
  */
-export function tokenizeLine(line: string, language: Language | boolean = 'typeScript'): SyntaxToken[] {
+export function tokenizeLine(
+  line: string,
+  language: Language | boolean = 'typeScript',
+  theme: 'dark' | 'light' = 'dark'
+): SyntaxToken[] {
   if (!line) {
     return [];
   }
+
+  const isLight = theme === 'light';
+  const cDefault = isLight ? '#27272a' : COLOR_DEFAULT;
+  const cKeyword = isLight ? '#b91c1c' : COLOR_KEYWORD;
+  const cString = isLight ? '#9a3412' : COLOR_STRING;
+  const cComment = isLight ? '#71717a' : COLOR_COMMENT;
+  const cType = isLight ? '#7c2d12' : COLOR_TYPE;
+  const cNumber = isLight ? '#92400e' : COLOR_NUMBER;
+  const cFn = isLight ? '#0369a1' : COLOR_FN;
 
   const lang: Language =
     typeof language === 'boolean' ? (language ? 'python' : 'typeScript') : language;
   const isPython = lang === 'python';
   const isRust = lang === 'rust';
   const isGo = lang === 'go';
+  const isJava = lang === 'java';
+  const isCSharp = lang === 'cSharp';
   const isSql = lang === 'sql';
   const isConfig = lang === 'json' || lang === 'yaml' || lang === 'toml';
   const isCode =
@@ -76,87 +116,102 @@ export function tokenizeLine(line: string, language: Language | boolean = 'typeS
     lang === 'tsx' ||
     lang === 'javaScript' ||
     lang === 'jsx' ||
-    lang === 'python' ||
-    lang === 'rust' ||
-    lang === 'go' ||
-    lang === 'java' ||
-    lang === 'cSharp' ||
+    isPython ||
+    isRust ||
+    isGo ||
+    isJava ||
+    isCSharp ||
     isSql;
 
   if (isConfig) {
     const trimmed = line.trimStart();
     if (trimmed.startsWith('#')) {
-      return [{ text: line, color: COLOR_COMMENT }];
+      return [{ text: line, color: cComment }];
     }
     const kv = line.match(/^(\s*)("?[A-Za-z0-9_.\-/]+"?)(\s*[:=]\s*)(.*)$/);
     if (kv) {
       return [
-        { text: kv[1], color: COLOR_DEFAULT },
-        { text: kv[2], color: COLOR_FN },
-        { text: kv[3], color: COLOR_DEFAULT },
-        { text: kv[4], color: COLOR_STRING },
+        { text: kv[1], color: cDefault },
+        { text: kv[2], color: cFn },
+        { text: kv[3], color: cDefault },
+        { text: kv[4], color: cString },
       ];
     }
-    return [{ text: line, color: COLOR_DEFAULT }];
+    return [{ text: line, color: cDefault }];
   }
 
   if (!isCode) {
-    return [{ text: line, color: COLOR_DEFAULT }];
+    return [{ text: line, color: cDefault }];
   }
 
-  const keywords = isPython ? PY_KEYWORDS : isRust ? RS_KEYWORDS : isGo ? GO_KEYWORDS : isSql ? SQL_KEYWORDS : JS_KEYWORDS;
+  const keywords = isPython
+    ? PY_KEYWORDS
+    : isRust
+      ? RS_KEYWORDS
+      : isGo
+        ? GO_KEYWORDS
+        : isJava
+          ? JAVA_KEYWORDS
+          : isCSharp
+            ? CSHARP_KEYWORDS
+            : isSql
+              ? SQL_KEYWORDS
+              : JS_KEYWORDS;
   const trimmed = line.trimStart();
 
   if (
     trimmed.startsWith('//') ||
     trimmed.startsWith('/*') ||
     (!isRust && !isPython && trimmed.startsWith('*') && (trimmed === '*' || trimmed.startsWith('* '))) ||
-    (isPython && trimmed.startsWith('#'))
+    (isPython && trimmed.startsWith('#')) ||
+    (isSql && trimmed.startsWith('--'))
   ) {
-    return [{ text: line, color: COLOR_COMMENT }];
+    return [{ text: line, color: cComment }];
   }
 
+  const re = isPython
+    ? TOKEN_RE_PYTHON
+    : isRust
+      ? TOKEN_RE_RUST
+      : isSql
+        ? TOKEN_RE_SQL
+        : TOKEN_RE_SLASH;
   const tokens: SyntaxToken[] = [];
   let lastIndex = 0;
-  TOKEN_RE.lastIndex = 0;
+  re.lastIndex = 0;
 
   let match: RegExpExecArray | null;
-  while ((match = TOKEN_RE.exec(line)) !== null) {
+  while ((match = re.exec(line)) !== null) {
     if (match.index > lastIndex) {
-      tokens.push({ text: line.slice(lastIndex, match.index), color: COLOR_DEFAULT });
+      tokens.push({ text: line.slice(lastIndex, match.index), color: cDefault });
     }
 
     const [full, comment, str, num, ident] = match;
     if (comment) {
-      if (comment.startsWith('#') && !isPython) {
-        // Keep Rust attributes (#[derive(...)]) and non-Python `#` tokens colored properly
-        tokens.push({ text: comment, color: COLOR_DEFAULT });
-      } else {
-        tokens.push({ text: comment, color: COLOR_COMMENT });
-      }
+      tokens.push({ text: comment, color: cComment });
     } else if (str) {
-      tokens.push({ text: str, color: COLOR_STRING });
+      tokens.push({ text: str, color: cString });
     } else if (num) {
-      tokens.push({ text: num, color: COLOR_NUMBER });
+      tokens.push({ text: num, color: cNumber });
     } else if (ident) {
       if (keywords.has(ident)) {
-        tokens.push({ text: ident, color: COLOR_KEYWORD });
+        tokens.push({ text: ident, color: cKeyword });
       } else if (line[match.index + ident.length] === '(') {
-        tokens.push({ text: ident, color: COLOR_FN });
+        tokens.push({ text: ident, color: cFn });
       } else if (ident[0] >= 'A' && ident[0] <= 'Z' && ident.length > 1) {
-        tokens.push({ text: ident, color: COLOR_TYPE });
+        tokens.push({ text: ident, color: cType });
       } else {
-        tokens.push({ text: ident, color: COLOR_DEFAULT });
+        tokens.push({ text: ident, color: cDefault });
       }
     } else {
-      tokens.push({ text: full, color: COLOR_DEFAULT });
+      tokens.push({ text: full, color: cDefault });
     }
 
     lastIndex = match.index + full.length;
   }
 
   if (lastIndex < line.length) {
-    tokens.push({ text: line.slice(lastIndex), color: COLOR_DEFAULT });
+    tokens.push({ text: line.slice(lastIndex), color: cDefault });
   }
 
   return tokens;

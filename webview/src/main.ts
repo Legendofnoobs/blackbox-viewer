@@ -84,8 +84,7 @@ const toggleHeatmap = document.getElementById('toggle-heatmap') as HTMLInputElem
 const heatmapLegend = document.getElementById('heatmap-legend')!;
 const toggleHidden = document.getElementById('toggle-hidden') as HTMLInputElement;
 const hudTop = document.getElementById('hud-top')!;
-const toggleCardScroll = document.getElementById('toggle-card-scroll') as HTMLInputElement | null;
-const toggleLenses = document.getElementById('toggle-lenses') as HTMLInputElement | null;
+const dockBottomLeft = document.getElementById('dock-bottom-left')!;
 const edgeModeSwitch = document.getElementById('edge-mode-switch')!;
 const btnSettingsDock = document.getElementById('btn-settings-dock')!;
 const spatialBreadcrumb = document.getElementById('spatial-breadcrumb')!;
@@ -155,6 +154,7 @@ let runtimeRunning = false;
 let runtimePort = 4319;
 let mcpRunning = false;
 let mcpPort = 4320;
+let mcpToken = '';
 let currentNodes: GraphNode[] = [];
 let currentRoutes: HttpEndpoint[] = [];
 let currentEdges: GraphEdge[] = [];
@@ -227,7 +227,7 @@ function renderInspector(relativePath: string | null): void {
     { text: node.file.category },
     { text: `${node.file.lineCount}L` },
     { text: sizeLabel },
-    { text: `${node.symbols.length} exports` },
+    { text: `${node.symbols.length} symbols` },
   ];
   if (node.churnCount > 0) {
     badges.push({ text: `${node.churnCount} commits (30d)` });
@@ -266,15 +266,16 @@ function renderInspector(relativePath: string | null): void {
   noteArea.className = 'insp-note-box';
   noteArea.placeholder = 'Add an architectural note for this file…';
   noteArea.value = notesMap[relativePath] ?? '';
-  const initialNoteVal = noteArea.value;
+  let lastSavedNoteVal = noteArea.value;
   const noteSave = document.createElement('button');
   noteSave.type = 'button';
   noteSave.className = 'insp-note-save';
   noteSave.textContent = 'Save Note';
   const commitNote = (showMsg: boolean) => {
-    if (noteArea.value === initialNoteVal && !showMsg) {
+    if (noteArea.value === lastSavedNoteVal && !showMsg) {
       return;
     }
+    lastSavedNoteVal = noteArea.value;
     vscode.postMessage({ type: 'note:set', relativePath, note: noteArea.value });
     if (showMsg) {
       showToast('Note saved', 'info', 1600);
@@ -369,13 +370,13 @@ function renderInspector(relativePath: string | null): void {
     inspBody.appendChild(rSec);
   }
 
-  // Exports section (expandable + explicit Refs affordance)
+  // Symbols section (expandable + explicit Refs affordance)
   if (node.symbols.length > 0) {
     const sSec = document.createElement('div');
     sSec.className = 'insp-section';
     const t = document.createElement('div');
     t.className = 'insp-sec-title';
-    t.textContent = `Exports (${node.symbols.length})`;
+    t.textContent = `Symbols (${node.symbols.length})`;
     sSec.appendChild(t);
     appendExpandableList(sSec, node.symbols, 20, (sym) => {
       const btn = document.createElement('button');
@@ -437,16 +438,20 @@ function renderInspector(relativePath: string | null): void {
     inspBody.appendChild(dSec);
   }
 
-  // External packages (non-relative imports)
+  // External packages (imports that did not resolve to any internal workspace file)
+  const resolvedLabels = new Set(conn.outgoing.map((e) => e.label));
   const externalImports = Array.from(
     new Set(
       node.imports.filter(
         (imp) =>
           imp &&
+          !resolvedLabels.has(imp) &&
           !imp.startsWith('./') &&
           !imp.startsWith('../') &&
           !imp.startsWith('mod::') &&
           !imp.startsWith('crate::') &&
+          !imp.startsWith('super::') &&
+          !imp.startsWith('self::') &&
           !imp.startsWith('.')
       )
     )
@@ -571,6 +576,7 @@ function showToast(message: string, kind: 'error' | 'info' = 'error', autoDismis
     window.clearTimeout(toastTimer);
     toastTimer = null;
   }
+  toast.querySelectorAll('.toast-action').forEach((el) => el.remove());
   toast.classList.toggle('toast-info', kind === 'info');
   toastText.textContent = message;
   toast.classList.remove('hidden');
@@ -580,8 +586,7 @@ function showToast(message: string, kind: 'error' | 'info' = 'error', autoDismis
   }
   if (autoDismissMs) {
     toastTimer = window.setTimeout(() => {
-      toast.classList.add('hidden');
-      toastTimer = null;
+      clearToast();
     }, autoDismissMs);
   }
 }
@@ -626,14 +631,41 @@ function generateMermaidFromTrace(): string {
   if (lastTracePaths.length === 0) {
     return '';
   }
-  const arrow = lastTraceMode === 'blast' ? '<--' : '-->';
+  const idByPath = new Map<string, string>();
   const lines = ['flowchart LR'];
   for (let i = 0; i < lastTracePaths.length; i++) {
-    const label = lastTracePaths[i].split('/').pop() ?? lastTracePaths[i];
-    lines.push(`  n${i}["${label.replace(/"/g, "'")}"]`);
+    const p = lastTracePaths[i];
+    const id = `n${i}`;
+    idByPath.set(p, id);
+    const label = p.split('/').pop() ?? p;
+    lines.push(`  ${id}["${label.replace(/"/g, "'")}"]`);
   }
-  for (let i = 0; i < lastTracePaths.length - 1; i++) {
-    lines.push(`  n${i} ${arrow} n${i + 1}`);
+  // Emit real graph edges between traced nodes instead of fabricating a linear chain
+  let edgeCount = 0;
+  const seen = new Set<string>();
+  for (const e of currentEdges) {
+    const sId = idByPath.get(e.source);
+    const tId = idByPath.get(e.target);
+    if (!sId || !tId) {
+      continue;
+    }
+    const key = `${sId}->${tId}`;
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    if (lastTraceMode === 'blast') {
+      lines.push(`  ${tId} <-- ${sId}`);
+    } else {
+      lines.push(`  ${sId} --> ${tId}`);
+    }
+    edgeCount++;
+  }
+  if (edgeCount === 0 && lastTracePaths.length > 1) {
+    const arrow = lastTraceMode === 'blast' ? '<--' : '-->';
+    for (let i = 0; i < lastTracePaths.length - 1; i++) {
+      lines.push(`  n${i} ${arrow} n${i + 1}`);
+    }
   }
   return lines.join('\n');
 }
@@ -651,6 +683,8 @@ function closeAllPopovers(): void {
     panel.classList.add('hidden');
     btn.setAttribute('aria-expanded', 'false');
   }
+  hudTop.classList.remove('popover-open');
+  dockBottomLeft.classList.remove('popover-open');
 }
 
 function togglePopover(btn: HTMLElement, panel: HTMLElement): void {
@@ -659,6 +693,11 @@ function togglePopover(btn: HTMLElement, panel: HTMLElement): void {
   if (willOpen) {
     panel.classList.remove('hidden');
     btn.setAttribute('aria-expanded', 'true');
+    if (hudTop.contains(btn)) {
+      hudTop.classList.add('popover-open');
+    } else if (dockBottomLeft.contains(btn)) {
+      dockBottomLeft.classList.add('popover-open');
+    }
   }
 }
 
@@ -759,10 +798,11 @@ const canvas = new BlackboxCanvas(canvasRoot, {
     naFold.querySelector('span')!.textContent = canvas.isFileFolded(relativePath)
       ? 'Unfold card'
       : 'Fold card';
+    const hudH = Math.round(hudTop.getBoundingClientRect().height + 12);
     const menuW = 190;
     const menuH = 290;
     const menuLeft = Math.max(12, Math.min(window.innerWidth - menuW - 12, clientX));
-    const menuTop = Math.max(54, Math.min(window.innerHeight - menuH - 12, clientY));
+    const menuTop = Math.max(hudH, Math.min(window.innerHeight - menuH - 12, clientY));
     nodeActions.style.left = `${menuLeft}px`;
     nodeActions.style.top = `${menuTop}px`;
     nodeActions.classList.remove('hidden');
@@ -779,8 +819,9 @@ const canvas = new BlackboxCanvas(canvasRoot, {
       naFold.querySelector('span')!.textContent = canvas.isFileFolded(relativePath)
         ? 'Unfold Card'
         : 'Fold Card';
+      const hudH = Math.round(hudTop.getBoundingClientRect().height + 12);
       const btnLeft = Math.max(12, Math.min(window.innerWidth - 36, rect.left + rect.width - 30));
-      const btnTop = Math.max(58, rect.top - 26);
+      const btnTop = Math.max(hudH, rect.top - 26);
       nodeMenuTrigger.style.left = `${btnLeft}px`;
       nodeMenuTrigger.style.top = `${btnTop}px`;
       nodeMenuTrigger.classList.remove('hidden');
@@ -1120,11 +1161,13 @@ searchInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
     e.preventDefault();
     if (searchMatches.length > 0) {
-      canvas.focusMatchAt(searchMatchIndex);
       if (searchMatches.length > 1) {
-        searchMatchIndex = (searchMatchIndex + (e.shiftKey ? -1 : 1) + searchMatches.length) % searchMatches.length;
-        updateSearchUI();
+        searchMatchIndex =
+          (searchMatchIndex + (e.shiftKey ? -1 : 1) + searchMatches.length) %
+          searchMatches.length;
       }
+      canvas.focusMatchAt(searchMatchIndex);
+      updateSearchUI();
     }
   }
 });
@@ -1134,7 +1177,8 @@ searchNext.addEventListener('click', () => stepSearch(1));
 
 function renderTraceBar(trace: TraceResult): void {
   traceBar.innerHTML = '';
-  if (trace.steps.length === 0) {
+  if (trace.steps.length <= 1) {
+    lastTracePaths = [];
     traceBar.classList.add('hidden');
     canvas.clearTrace();
     showToast(
@@ -1249,6 +1293,7 @@ function renderTraceBar(trace: TraceResult): void {
   closeBtn.textContent = '×';
   closeBtn.title = 'Clear trace spotlight (Esc)';
   closeBtn.addEventListener('click', () => {
+    lastTracePaths = [];
     traceBar.classList.add('hidden');
     canvas.clearTrace();
   });
@@ -1258,7 +1303,8 @@ function renderTraceBar(trace: TraceResult): void {
 
 function renderBlastBar(blast: BlastRadiusResult): void {
   traceBar.innerHTML = '';
-  if (blast.steps.length === 0) {
+  if (blast.steps.length <= 1) {
+    lastTracePaths = [];
     traceBar.classList.add('hidden');
     canvas.clearTrace();
     showToast(
@@ -1278,8 +1324,9 @@ function renderBlastBar(blast: BlastRadiusResult): void {
 
   const summary = document.createElement('span');
   summary.className = 'trace-summary';
+  const shownCallers = Math.max(0, blast.steps.length - 1);
   summary.textContent = blast.truncated && blast.totalReachable
-    ? `Impact: ${blast.summary.totalFiles} files (${blast.steps.length} shown) · ${blast.summary.routes} routes · ${blast.summary.uiComponents} UI`
+    ? `Impact: ${blast.summary.totalFiles} files (${shownCallers} shown) · ${blast.summary.routes} routes · ${blast.summary.uiComponents} UI`
     : `Impact: ${blast.summary.totalFiles} files · ${blast.summary.routes} routes · ${blast.summary.uiComponents} UI`;
   traceBar.appendChild(summary);
 
@@ -1299,6 +1346,45 @@ function renderBlastBar(blast: BlastRadiusResult): void {
     btn.addEventListener('dblclick', () => openNodeInNativeEditor(step.filePath, step.line));
     traceBar.appendChild(btn);
   });
+
+  if (lastTracePaths.length > 1) {
+    const prevStep = document.createElement('button');
+    prevStep.type = 'button';
+    prevStep.className = 'trace-close';
+    prevStep.textContent = '‹';
+    prevStep.title = 'Previous step ([)';
+    prevStep.addEventListener('click', () => {
+      lastTraceStepIdx = (lastTraceStepIdx - 1 + lastTracePaths.length) % lastTracePaths.length;
+      const p = lastTracePaths[lastTraceStepIdx];
+      canvas.setSelectedPath(p);
+      canvas.focusNode(p);
+    });
+    const nextStep = document.createElement('button');
+    nextStep.type = 'button';
+    nextStep.className = 'trace-close';
+    nextStep.textContent = '›';
+    nextStep.title = 'Next step (])';
+    nextStep.addEventListener('click', () => {
+      lastTraceStepIdx = (lastTraceStepIdx + 1) % lastTracePaths.length;
+      const p = lastTracePaths[lastTraceStepIdx];
+      canvas.setSelectedPath(p);
+      canvas.focusNode(p);
+    });
+    traceBar.append(prevStep, nextStep);
+  }
+
+  const mermaidBtn = document.createElement('button');
+  mermaidBtn.type = 'button';
+  mermaidBtn.className = 'trace-save';
+  mermaidBtn.textContent = 'Mermaid';
+  mermaidBtn.title = 'Copy blast radius as Mermaid flowchart';
+  mermaidBtn.addEventListener('click', () => {
+    const md = generateMermaidFromTrace();
+    if (md) {
+      copyTextWithToast(md, 'Mermaid diagram');
+    }
+  });
+  traceBar.appendChild(mermaidBtn);
 
   const saveBlastBtn = document.createElement('button');
   saveBlastBtn.type = 'button';
@@ -1325,6 +1411,7 @@ function renderBlastBar(blast: BlastRadiusResult): void {
   closeBtn.textContent = '×';
   closeBtn.title = 'Clear blast radius (Esc)';
   closeBtn.addEventListener('click', () => {
+    lastTracePaths = [];
     traceBar.classList.add('hidden');
     canvas.clearTrace();
   });
@@ -1339,7 +1426,7 @@ function renderExplodeModal(res: ExplodeResult): void {
 
   const title = document.createElement('span');
   title.className = 'ex-title';
-  title.textContent = `${res.filePath} · ${res.symbols.length} exports · ${res.edges.length} internal calls`;
+  title.textContent = `${res.filePath} · ${res.symbols.length} symbols · ${res.edges.length} internal calls`;
 
   const closeBtn = document.createElement('button');
   closeBtn.textContent = 'Close ×';
@@ -1361,7 +1448,13 @@ function renderExplodeModal(res: ExplodeResult): void {
       card.type = 'button';
       card.className = 'ex-sym-card';
       card.style.textAlign = 'left';
-      const callsOut = res.edges.filter((e) => e.fromSymbol === sym.name).map((e) => e.toSymbol);
+      const callsOut = res.edges
+        .filter((e) =>
+          e.fromLine && e.fromLine > 0
+            ? e.fromLine === sym.startLine
+            : e.fromSymbol === sym.name
+        )
+        .map((e) => e.toSymbol);
 
       const kind = document.createElement('div');
       kind.className = 'ex-sym-kind';
@@ -1620,11 +1713,17 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
         canvas.setSelectedPath(relativePath);
         canvas.focusNode(relativePath);
       }
+      if (selectedInspectPath === relativePath && document.activeElement?.className !== 'insp-note-box') {
+        renderInspector(selectedInspectPath);
+      }
       break;
     }
     case 'diagnostics:update': {
       canvas.setDiagnostics(msg.payload);
       renderHealthPills();
+      if (selectedInspectPath && document.activeElement?.className !== 'insp-note-box') {
+        renderInspector(selectedInspectPath);
+      }
       break;
     }
     case 'trace:result': {
@@ -1643,6 +1742,9 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       notesMap = msg.payload.notes ?? {};
       canvas.setNotes(notesMap);
       renderSavedFlows(msg.payload.savedFlows ?? []);
+      if (selectedInspectPath && document.activeElement?.className !== 'insp-note-box') {
+        renderInspector(selectedInspectPath);
+      }
       break;
     }
     case 'runtime:status': {
@@ -1662,6 +1764,9 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
     case 'mcp:status': {
       mcpRunning = msg.payload.running;
       mcpPort = msg.payload.port;
+      if (msg.payload.token) {
+        mcpToken = msg.payload.token;
+      }
       updateServerButtonStatus();
       btnMcpToggle.textContent = mcpRunning ? 'Stop' : 'Start';
       mcpStatusDesc.innerHTML = mcpRunning
@@ -1673,9 +1778,7 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       const { tool, detail } = msg.payload;
       const short = tool.replace(/^blackbox_/, '');
       livePill.textContent = detail ? `MCP: ${short} · ${detail.split('/').pop()}` : `MCP: ${short}`;
-      if (detail && canvas.getNodeData(detail)) {
-        livePillTargetPath = detail;
-      }
+      livePillTargetPath = detail && canvas.getNodeData(detail) ? detail : null;
       livePillWrap.classList.remove('hidden');
       break;
     }
@@ -1719,11 +1822,9 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       break;
     }
     case 'editor:active': {
-      if (canvas.getNodeData(msg.payload.relativePath)) {
+      if (followEditor && canvas.getNodeData(msg.payload.relativePath)) {
         canvas.setSelectedPath(msg.payload.relativePath);
-        if (followEditor) {
-          canvas.focusNode(msg.payload.relativePath);
-        }
+        canvas.focusNode(msg.payload.relativePath);
       }
       break;
     }
@@ -1825,11 +1926,7 @@ function buildPaletteItems(query: string): PaletteItem[] {
           showToast('Could not export canvas PNG', 'error', 2600);
           return;
         }
-        const a = document.createElement('a');
-        a.href = dataUrl;
-        a.download = 'blackbox-canvas.png';
-        a.click();
-        showToast('Exported blackbox-canvas.png', 'info', 2000);
+        vscode.postMessage({ type: 'canvas:exportPng', dataUrl });
       },
     },
     {
@@ -1897,7 +1994,29 @@ function buildPaletteItems(query: string): PaletteItem[] {
   if (!q) {
     return base.slice(0, 40);
   }
-  return base.filter((item) => item.label.toLowerCase().includes(q) || item.meta.toLowerCase().includes(q)).slice(0, 40);
+  const scored: { item: PaletteItem; rank: number }[] = [];
+  for (const item of base) {
+    const lbl = item.label.toLowerCase();
+    const meta = item.meta.toLowerCase();
+    const baseName = lbl.split('/').pop() ?? lbl;
+    let rank = -1;
+    if (baseName === q) {
+      rank = 0;
+    } else if (baseName.startsWith(q)) {
+      rank = 1;
+    } else if (baseName.includes(q)) {
+      rank = 2;
+    } else if (lbl.includes(q)) {
+      rank = 3;
+    } else if (meta.includes(q)) {
+      rank = 4;
+    }
+    if (rank >= 0) {
+      scored.push({ item, rank });
+    }
+  }
+  scored.sort((a, b) => a.rank - b.rank || a.item.label.localeCompare(b.item.label));
+  return scored.slice(0, 40).map((s) => s.item);
 }
 
 function toggleCheckbox(el: HTMLInputElement): void {
@@ -1923,8 +2042,10 @@ function renderPaletteList(): void {
   paletteItems.forEach((item, idx) => {
     const btn = document.createElement('button');
     btn.type = 'button';
+    btn.id = `palette-opt-${idx}`;
     btn.className = idx === paletteIndex ? 'palette-item active' : 'palette-item';
     btn.setAttribute('role', 'option');
+    btn.setAttribute('aria-selected', idx === paletteIndex ? 'true' : 'false');
     const lbl = document.createElement('span');
     lbl.textContent = item.label;
     const meta = document.createElement('span');
@@ -2000,6 +2121,7 @@ window.addEventListener('keydown', (e) => {
   const isTyping =
     target?.tagName === 'INPUT' ||
     target?.tagName === 'TEXTAREA' ||
+    target?.tagName === 'SELECT' ||
     target?.isContentEditable;
 
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -2038,9 +2160,12 @@ window.addEventListener('keydown', (e) => {
       editors.close();
     } else if (canvas.hasLspLinks()) {
       canvas.clearLspLinks();
-    } else if (!traceBar.classList.contains('hidden')) {
+    } else if (canvas.hasTrace() || !traceBar.classList.contains('hidden')) {
+      lastTracePaths = [];
       traceBar.classList.add('hidden');
       canvas.clearTrace();
+    } else if (canvas.hasFocusedNeighbors()) {
+      canvas.clearFocusedNeighbors();
     } else if (searchInput.value) {
       searchInput.value = '';
       canvas.setSearchQuery('');
@@ -2051,7 +2176,14 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
-  if (isTyping || editors.isOpen()) {
+  const anyModalOpen =
+    !paletteBackdrop.classList.contains('hidden') ||
+    !settingsBackdrop.classList.contains('hidden') ||
+    !promptBackdrop.classList.contains('hidden') ||
+    !diffModal.classList.contains('hidden') ||
+    !explodeModal.classList.contains('hidden');
+
+  if (isTyping || editors.isOpen() || anyModalOpen) {
     return;
   }
 
@@ -2160,19 +2292,12 @@ toggleFold.addEventListener('change', () => {
 });
 
 toggleEdges.addEventListener('change', () => {
-  canvas.setShowEdges(toggleEdges.checked);
-});
-
-toggleCardScroll?.addEventListener('change', () => {
-  canvas.setScrollCardWithoutShift(toggleCardScroll.checked);
-  settingCardScroll.checked = toggleCardScroll.checked;
-  saveUiState({ scrollCardWithoutShift: toggleCardScroll.checked });
-});
-
-toggleLenses?.addEventListener('change', () => {
-  canvas.setShowLenses(toggleLenses.checked);
-  settingLenses.checked = toggleLenses.checked;
-  saveUiState({ showLenses: toggleLenses.checked });
+  const nextMode: EdgeMode = toggleEdges.checked ? 'always' : 'off';
+  edgeModeSwitch.querySelectorAll<HTMLButtonElement>('button').forEach((b) => {
+    b.classList.toggle('active', b.dataset.edgeMode === nextMode);
+  });
+  canvas.setEdgeMode(nextMode);
+  saveUiState({ edgeMode: nextMode });
 });
 
 edgeModeSwitch.querySelectorAll<HTMLButtonElement>('button').forEach((btn) => {
@@ -2185,16 +2310,32 @@ edgeModeSwitch.querySelectorAll<HTMLButtonElement>('button').forEach((btn) => {
   });
 });
 
-function applyTheme(theme: string): void {
+function resolveThemeMode(theme: string): 'dark' | 'light' {
   if (theme === 'light') {
-    document.documentElement.setAttribute('data-theme', 'light');
-  } else if (theme === 'vscode') {
-    const isLight = document.body.classList.contains('vscode-light');
-    document.documentElement.setAttribute('data-theme', isLight ? 'light' : 'dark');
-  } else {
-    document.documentElement.setAttribute('data-theme', 'dark');
+    return 'light';
   }
+  if (theme === 'vscode') {
+    const isLight =
+      document.body.classList.contains('vscode-light') ||
+      document.body.classList.contains('vscode-high-contrast-light');
+    return isLight ? 'light' : 'dark';
+  }
+  return 'dark';
 }
+
+function applyTheme(theme: string): void {
+  const mode = resolveThemeMode(theme);
+  document.documentElement.setAttribute('data-theme', mode);
+  canvas.setTheme(mode);
+  editors.setTheme(mode);
+}
+
+const themeObserver = new MutationObserver(() => {
+  if (settingTheme.value === 'vscode') {
+    applyTheme('vscode');
+  }
+});
+themeObserver.observe(document.body, { attributes: true, attributeFilter: ['class'] });
 
 function openSettingsModal(): void {
   closeAllPopovers();
@@ -2231,17 +2372,11 @@ settingTheme.addEventListener('change', () => {
 });
 
 settingLenses.addEventListener('change', () => {
-  if (toggleLenses) {
-    toggleLenses.checked = settingLenses.checked;
-  }
   canvas.setShowLenses(settingLenses.checked);
   saveUiState({ showLenses: settingLenses.checked });
 });
 
 settingCardScroll.addEventListener('change', () => {
-  if (toggleCardScroll) {
-    toggleCardScroll.checked = settingCardScroll.checked;
-  }
   canvas.setScrollCardWithoutShift(settingCardScroll.checked);
   saveUiState({ scrollCardWithoutShift: settingCardScroll.checked });
 });
@@ -2257,14 +2392,20 @@ settingFollowEditor.addEventListener('change', () => {
 });
 
 rootSelect.addEventListener('change', () => {
-  // Cleanly clear stale overlays from previous workspace root
+  // Cleanly clear all stale state & overlays from previous workspace root
   isPendingRescan = false;
   isInitialGraphLoad = true;
   selectedInspectPath = null;
+  lastTracePaths = [];
+  lastCommitsContext = null;
+  livePillTargetPath = null;
+  editors.close();
+  explodeModal.classList.add('hidden');
+  diffModal.classList.add('hidden');
   inspector.classList.add('hidden');
   traceBar.classList.add('hidden');
-  canvas.clearTrace();
-  canvas.clearLspLinks();
+  setFilterState('none', null);
+  canvas.resetWorkspaceState();
   canvas.setSelectedPath(null);
   livePillWrap.classList.add('hidden');
   loadingText.textContent = 'Scanning workspace folder…';
@@ -2301,10 +2442,27 @@ function triggerRescan(): void {
 toggleHidden.addEventListener('change', triggerRescan);
 btnRescan.addEventListener('click', triggerRescan);
 
+function matchNormalizedRoute(routePattern: string, runtimePath: string): boolean {
+  if (routePattern === runtimePath) {
+    return true;
+  }
+  const pSegs = routePattern.split('/').filter(Boolean);
+  const rSegs = runtimePath.split('/').filter(Boolean);
+  if (pSegs.length !== rSegs.length) {
+    return false;
+  }
+  for (let i = 0; i < pSegs.length; i++) {
+    if (pSegs[i] !== ':param' && pSegs[i] !== rSegs[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function handleRuntimeRequest(ev: RuntimeRequestEvent): void {
   const matchedRoutes = currentRoutes.filter(
     (r) =>
-      r.normalizedPath === ev.normalizedPath &&
+      matchNormalizedRoute(r.normalizedPath, ev.normalizedPath) &&
       (r.method === 'ANY' || r.method === ev.method)
   );
   const pathSet = new Set<string>();
@@ -2334,10 +2492,7 @@ function handleRuntimeRequest(ev: RuntimeRequestEvent): void {
         }
       }
     }
-    const firstMatchedRoute = matchedRoutes[0]?.filePath ?? null;
-    if (firstMatchedRoute) {
-      livePillTargetPath = firstMatchedRoute;
-    }
+    livePillTargetPath = matchedRoutes[0]?.filePath ?? null;
     // Avoid clobbering an explicit static trace; only animate runtime pulse + highlight if idle
     if (traceBar.classList.contains('hidden')) {
       canvas.setTracedPaths(Array.from(pathSet), ev.status >= 400 ? 'blast' : 'forward');
@@ -2345,6 +2500,8 @@ function handleRuntimeRequest(ev: RuntimeRequestEvent): void {
     for (const p of pathSet) {
       canvas.markRuntimeHit(p, ev.status, ev.durationMs);
     }
+  } else {
+    livePillTargetPath = null;
   }
 }
 
@@ -2368,7 +2525,10 @@ btnCopyMcp.addEventListener('click', () => {
   const cfg = JSON.stringify(
     {
       mcpServers: {
-        blackbox: { url: `http://127.0.0.1:${mcpPort}/mcp` },
+        blackbox: {
+          url: `http://127.0.0.1:${mcpPort}/mcp`,
+          headers: mcpToken ? { Authorization: `Bearer ${mcpToken}` } : {},
+        },
       },
     },
     null,
@@ -2424,6 +2584,7 @@ if (typeof persistedState.edgeMode === 'string') {
   edgeModeSwitch.querySelectorAll<HTMLButtonElement>('button').forEach((b) => {
     b.classList.toggle('active', b.dataset.edgeMode === em);
   });
+  toggleEdges.checked = em !== 'off';
   canvas.setEdgeMode(em);
 }
 if (persistedState.minimapCollapsed === true) {
@@ -2442,6 +2603,13 @@ layoutButtons.forEach((btn) => {
   });
 });
 
-canvas.init().then(() => {
-  vscode.postMessage({ type: 'webview:ready' });
-});
+canvas
+  .init()
+  .then(() => {
+    vscode.postMessage({ type: 'webview:ready' });
+  })
+  .catch((err) => {
+    loadingOverlay.classList.add('hidden');
+    const msg = err instanceof Error ? err.message : String(err);
+    showToast(`Failed to initialize WebGL canvas: ${msg}`, 'error');
+  });
