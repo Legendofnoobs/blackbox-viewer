@@ -1,8 +1,12 @@
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
-use bb_graph::{build_repository_graph, trace_blast_radius, trace_request_from_file};
-use bb_protocol::{JsonRpcRequest, JsonRpcResponse, PingResult, ScanParams, TraceParams};
+use bb_graph::{
+    build_repository_graph, explode_file_symbols, trace_blast_radius, trace_request_from_file,
+};
+use bb_protocol::{
+    ExplodeParams, JsonRpcRequest, JsonRpcResponse, PingResult, ScanParams, TraceParams,
+};
 use bb_scanner::scan_repository;
 
 const PARSE_ERROR: i32 = -32700;
@@ -135,6 +139,23 @@ fn handle_line(raw: &str) -> JsonRpcResponse {
                 &params.from_path,
                 params.include_hidden,
             ) {
+                Ok(result) => JsonRpcResponse::ok(req.id, serde_json::to_value(result).unwrap()),
+                Err(err) => JsonRpcResponse::err(req.id, INTERNAL_ERROR, err.to_string()),
+            }
+        }
+        "symbol/explode" => {
+            let params: ExplodeParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    return JsonRpcResponse::err(
+                        req.id,
+                        INVALID_PARAMS,
+                        format!("Invalid symbol/explode params: {err}"),
+                    );
+                }
+            };
+
+            match explode_file_symbols(Path::new(&params.root_path), &params.file_path) {
                 Ok(result) => JsonRpcResponse::ok(req.id, serde_json::to_value(result).unwrap()),
                 Err(err) => JsonRpcResponse::err(req.id, INTERNAL_ERROR, err.to_string()),
             }

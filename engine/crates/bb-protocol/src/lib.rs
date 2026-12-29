@@ -183,6 +183,8 @@ pub struct GraphNode {
     pub churn_count: u32,
     #[serde(default)]
     pub git_status: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
 }
 
 /// Summary statistics for `repo/graph`.
@@ -289,6 +291,35 @@ pub struct BlastRadiusResult {
     pub target_path: String,
     pub steps: Vec<TraceStep>,
     pub summary: BlastRadiusSummary,
+}
+
+/// Parameters for `symbol/explode`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ExplodeParams {
+    pub root_path: String,
+    pub file_path: String,
+}
+
+/// Intra-file call edge between two symbols inside an exploded file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SymbolEdge {
+    pub from_symbol: String,
+    pub to_symbol: String,
+    pub line: u32,
+}
+
+/// Result payload for `symbol/explode`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ExplodeResult {
+    pub file_path: String,
+    pub symbols: Vec<SymbolInfo>,
+    pub edges: Vec<SymbolEdge>,
 }
 
 /// Result payload for `engine/ping`.

@@ -5,8 +5,9 @@ use std::time::Instant;
 
 use bb_parser::{parse_file, ParsedFile};
 use bb_protocol::{
-    BlastRadiusResult, BlastRadiusSummary, EdgeKind, FileCategory, GraphEdge, GraphNode,
-    GraphResult, GraphStats, HttpEndpoint, Language, ScannedFile, TraceResult, TraceStep,
+    BlastRadiusResult, BlastRadiusSummary, EdgeKind, ExplodeResult, FileCategory, GraphEdge,
+    GraphNode, GraphResult, GraphStats, HttpEndpoint, Language, ScannedFile, SymbolEdge,
+    TraceResult, TraceStep,
 };
 use bb_routes::{extract_file_routes, match_route_edges, ClientHttpCall};
 use bb_scanner::{scan_repository, ScanError};
@@ -70,6 +71,7 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
             enriched_file.category = bb_protocol::FileCategory::ApiClient;
         }
 
+        let summary = extract_file_summary(&preview_lines, enriched_file.language);
         let idx = graph.add_node(GraphNode {
             file: enriched_file,
             symbols: parsed.symbols.clone(),
@@ -82,6 +84,7 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
             is_unreferenced: false,
             churn_count: 0,
             git_status: None,
+            summary,
         });
         node_indices.insert(file.relative_path.clone(), idx);
     }
@@ -529,6 +532,153 @@ fn resolve_rust_import(file: &ScannedFile, spec: &str, known: &HashSet<String>) 
     }
 
     None
+}
+
+fn extract_file_summary(lines: &[String], language: Language) -> Option<String> {
+    let mut collected = String::new();
+    match language {
+        Language::Rust => {
+            for line in lines.iter().take(12) {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("//!") {
+                    collected.push_str(rest.trim());
+                    collected.push(' ');
+                } else if t.is_empty() && !collected.is_empty() {
+                    break;
+                } else if !t.starts_with("//") {
+                    break;
+                }
+            }
+        }
+        Language::Python => {
+            let mut in_doc = false;
+            for line in lines.iter().take(12) {
+                let t = line.trim();
+                if !in_doc {
+                    if let Some(rest) = t.strip_prefix("\"\"\"").or_else(|| t.strip_prefix("'''")) {
+                        let cleaned = rest.trim_end_matches("\"\"\"").trim_end_matches("'''").trim();
+                        if !cleaned.is_empty() {
+                            collected.push_str(cleaned);
+                            collected.push(' ');
+                        }
+                        if rest.ends_with("\"\"\"") || rest.ends_with("'''") {
+                            break;
+                        }
+                        in_doc = true;
+                    } else if !t.is_empty() && !t.starts_with('#') {
+                        break;
+                    }
+                } else {
+                    if t.ends_with("\"\"\"") || t.ends_with("'''") {
+                        collected.push_str(t.trim_end_matches("\"\"\"").trim_end_matches("'''").trim());
+                        break;
+                    }
+                    collected.push_str(t);
+                    collected.push(' ');
+                }
+            }
+        }
+        _ => {
+            let mut in_jsdoc = false;
+            for line in lines.iter().take(14) {
+                let t = line.trim();
+                if !in_jsdoc {
+                    if let Some(rest) = t.strip_prefix("/**") {
+                        let cleaned = rest.trim_end_matches("*/").trim();
+                        if !cleaned.is_empty() {
+                            collected.push_str(cleaned);
+                            collected.push(' ');
+                        }
+                        if rest.ends_with("*/") {
+                            break;
+                        }
+                        in_jsdoc = true;
+                    } else if !t.is_empty() {
+                        break;
+                    }
+                } else {
+                    if t.contains("*/") {
+                        let cleaned = t.split("*/").next().unwrap_or("").trim_start_matches('*').trim();
+                        if !cleaned.is_empty() {
+                            collected.push_str(cleaned);
+                        }
+                        break;
+                    }
+                    let cleaned = t.trim_start_matches('*').trim();
+                    if !cleaned.is_empty() && !cleaned.starts_with('@') {
+                        collected.push_str(cleaned);
+                        collected.push(' ');
+                    }
+                }
+            }
+        }
+    }
+
+    let trimmed = collected.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let first_sentence = trimmed.split(". ").next().unwrap_or(trimmed).trim();
+    if first_sentence.chars().count() > 74 {
+        Some(format!("{}…", first_sentence.chars().take(72).collect::<String>()))
+    } else {
+        Some(first_sentence.to_string())
+    }
+}
+
+/// Breaks a file open into its AST symbols and intra-file call edges.
+pub fn explode_file_symbols(root: &Path, file_path: &str) -> Result<ExplodeResult, GraphError> {
+    let full = root.join(file_path);
+    let language = match Path::new(file_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "ts" | "mts" => Language::TypeScript,
+        "tsx" => Language::Tsx,
+        "js" | "mjs" => Language::JavaScript,
+        "jsx" => Language::Jsx,
+        "py" => Language::Python,
+        "rs" => Language::Rust,
+        _ => Language::Other,
+    };
+
+    let parsed = parse_file(&full, language).unwrap_or_default();
+    let source = std::fs::read_to_string(&full).unwrap_or_default();
+    let lines: Vec<&str> = source.lines().collect();
+
+    let sym_names: Vec<String> = parsed.symbols.iter().map(|s| s.name.clone()).collect();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut edges: Vec<SymbolEdge> = Vec::new();
+
+    for sym in &parsed.symbols {
+        let start = sym.start_line.saturating_sub(1) as usize;
+        let end = (sym.end_line as usize).min(lines.len());
+        for (offset, line) in lines[start..end].iter().enumerate() {
+            let line_no = (start + offset + 1) as u32;
+            for target in &sym_names {
+                if target == &sym.name || target.len() < 2 {
+                    continue;
+                }
+                let call_pattern = format!("{target}(");
+                if line.contains(&call_pattern) && seen.insert((sym.name.clone(), target.clone())) {
+                    edges.push(SymbolEdge {
+                        from_symbol: sym.name.clone(),
+                        to_symbol: target.clone(),
+                        line: line_no,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(ExplodeResult {
+        file_path: file_path.to_string(),
+        symbols: parsed.symbols,
+        edges,
+    })
 }
 
 fn read_preview_lines(path: &Path, max_lines: usize, max_chars: usize) -> Vec<String> {
