@@ -1,6 +1,7 @@
 import './styles.css';
 import { BlackboxCanvas, type ZoomTier } from './canvas';
 import { EditorPortal } from './editorPortal';
+import type { LayoutMode } from './layout';
 import type { HostMessage, TraceResult } from './types';
 
 declare function acquireVsCodeApi(): {
@@ -298,6 +299,15 @@ btnRescan.addEventListener('click', () => {
 
 btnFit.addEventListener('click', () => {
   canvas.fitToView();
+});
+
+const layoutButtons = document.querySelectorAll<HTMLButtonElement>('.layout-switch button');
+layoutButtons.forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const mode = btn.dataset.layout as LayoutMode;
+    layoutButtons.forEach((b) => b.classList.toggle('active', b === btn));
+    canvas.setLayoutMode(mode);
+  });
 });
 
 canvas.init().then(() => {

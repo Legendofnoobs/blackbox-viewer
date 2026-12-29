@@ -7,6 +7,7 @@ import {
   MAX_PREVIEW_LINES,
   computeGraphLayout,
   type CanvasLayout,
+  type LayoutMode,
   type LayoutNode,
 } from './layout';
 import { tokenizeLine } from './syntax';
@@ -101,11 +102,15 @@ const ROLE_ACCENTS: Record<FileCategory, number> = {
 export class BlackboxCanvas {
   private app = new Application();
   private world = new Container();
+  private sectionLayer = new Container();
   private shadowLayer = new Graphics();
   private edgeLayer = new Graphics();
   private pulseLayer = new Graphics();
   private nodeLayer = new Container();
   private layout: CanvasLayout | null = null;
+  private rawNodes: GraphNode[] = [];
+  private rawEdges: GraphEdge[] = [];
+  private layoutMode: LayoutMode = 'flow';
   private routesByFile = new Map<string, HttpEndpoint[]>();
   private nodeViews: NodeView[] = [];
   private activePulses = new Map<string, ActivePulse>();
@@ -142,14 +147,20 @@ export class BlackboxCanvas {
 
     await this.app.init({
       resizeTo: this.host,
-      background: 0x070709,
+      backgroundAlpha: 0,
       antialias: true,
       autoDensity: true,
       resolution: Math.min(window.devicePixelRatio || 1, 2),
     });
 
     this.host.appendChild(this.app.canvas);
-    this.world.addChild(this.shadowLayer, this.nodeLayer, this.edgeLayer, this.pulseLayer);
+    this.world.addChild(
+      this.sectionLayer,
+      this.shadowLayer,
+      this.nodeLayer,
+      this.edgeLayer,
+      this.pulseLayer
+    );
     this.app.stage.addChild(this.world);
 
     this.app.ticker.add(() => this.tickPulses());
@@ -158,6 +169,8 @@ export class BlackboxCanvas {
   }
 
   public setGraph(nodes: GraphNode[], edges: GraphEdge[], routes: HttpEndpoint[] = []): void {
+    this.rawNodes = nodes;
+    this.rawEdges = edges;
     this.routesByFile.clear();
     for (const r of routes) {
       const list = this.routesByFile.get(r.filePath);
@@ -167,11 +180,71 @@ export class BlackboxCanvas {
         this.routesByFile.set(r.filePath, [r]);
       }
     }
-    this.layout = computeGraphLayout(nodes, edges);
+    this.layout = computeGraphLayout(nodes, edges, this.layoutMode);
     this.hoveredPath = null;
     this.focusedNeighborPath = null;
     this.renderScene();
     this.fitToView();
+  }
+
+  public setLayoutMode(mode: LayoutMode): void {
+    if (this.layoutMode === mode) {
+      return;
+    }
+    this.layoutMode = mode;
+    if (this.rawNodes.length === 0) {
+      return;
+    }
+    this.layout = computeGraphLayout(this.rawNodes, this.rawEdges, mode);
+    this.renderSections();
+    // Reposition existing textured node cards instantaneously without re-baking textures!
+    for (const nv of this.nodeViews) {
+      const updated = this.layout.nodeByPath.get(nv.node.data.file.relativePath);
+      if (updated) {
+        nv.node = updated;
+        nv.container.position.set(updated.x, updated.y);
+      }
+    }
+    this.applyHighlightState();
+    this.cullViewport();
+    this.fitToView();
+  }
+
+  private renderSections(): void {
+    this.sectionLayer.removeChildren().forEach((c) => c.destroy({ children: true }));
+    if (!this.layout) {
+      return;
+    }
+
+    const labelStyle = new TextStyle({
+      fontFamily: CODE_FONT,
+      fontSize: 11,
+      fontWeight: '700',
+      letterSpacing: 1.4,
+      fill: 0x52525b,
+    });
+
+    for (const s of this.layout.sections) {
+      const g = new Graphics();
+      if (s.style === 'zone') {
+        g.roundRect(s.x, s.y, s.width, s.height, 14);
+        g.fill({ color: 0xffffff, alpha: 0.015 });
+        g.stroke({ color: 0x202028, width: 1 });
+      } else {
+        // Subtle column underline header for Flow mode (zero noisy boxes!)
+        g.moveTo(s.x + 28, s.y + 30);
+        g.lineTo(s.x + s.width - 28, s.y + 30);
+        g.stroke({ color: 0x22222b, width: 1 });
+      }
+      this.sectionLayer.addChild(g);
+
+      const label = new Text({
+        text: `${s.label}  ·  ${s.count}`,
+        style: labelStyle,
+      });
+      label.position.set(s.style === 'zone' ? s.x + 18 : s.x + 28, s.y + 11);
+      this.sectionLayer.addChild(label);
+    }
   }
 
   public setShowEdges(show: boolean): void {
@@ -518,6 +591,7 @@ export class BlackboxCanvas {
       this.nodeLayer.addChild(view.container);
     }
 
+    this.renderSections();
     this.applyHighlightState();
     this.cullViewport();
   }
