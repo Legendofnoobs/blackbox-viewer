@@ -8,6 +8,7 @@ import { WorkspaceMetadataStore } from './workspaceState';
 import { RuntimeTelemetryServer } from './runtimeServer';
 import { resolveSymbolLinks } from './lspBridge';
 import { BlackboxMcpServer } from './mcpServer';
+import { getDiffForRef, listRecentCommits } from './gitDiff';
 
 type WebviewMessage =
   | { type: 'webview:ready' }
@@ -26,7 +27,9 @@ type WebviewMessage =
   | { type: 'note:set'; relativePath: string; note: string }
   | { type: 'lsp:symbolLinks'; relativePath: string; line: number; symbolName: string }
   | { type: 'runtime:toggle'; enabled: boolean }
-  | { type: 'mcp:toggle'; enabled: boolean };
+  | { type: 'mcp:toggle'; enabled: boolean }
+  | { type: 'git:commits'; relativePath?: string }
+  | { type: 'git:diff'; ref?: string; relativePath?: string };
 
 export class BlackboxWebviewPanel {
   public static current: BlackboxWebviewPanel | undefined;
@@ -408,6 +411,19 @@ export class BlackboxWebviewPanel {
           const message = err instanceof Error ? err.message : String(err);
           this.panel.webview.postMessage({ type: 'engine:error', payload: { message } });
         }
+        break;
+      }
+      case 'git:commits': {
+        const commits = await listRecentCommits(this.currentRoot, 20, msg.relativePath);
+        this.panel.webview.postMessage({
+          type: 'git:commitsResult',
+          payload: { relativePath: msg.relativePath ?? null, commits },
+        });
+        break;
+      }
+      case 'git:diff': {
+        const diff = await getDiffForRef(this.currentRoot, msg.ref, msg.relativePath);
+        this.panel.webview.postMessage({ type: 'git:diffResult', payload: diff });
         break;
       }
     }
