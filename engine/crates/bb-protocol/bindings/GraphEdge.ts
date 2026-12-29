@@ -12,4 +12,4 @@ source: string,
 /**
  * Target node relative path.
  */
-target: string, kind: EdgeKind, label: string, line: number, isCycleEdge: boolean, isBackwardsEdge: boolean, };
+target: string, kind: EdgeKind, label: string, line: number, targetLine: number | null, isTypeOnly: boolean, isCycleEdge: boolean, isBackwardsEdge: boolean, };

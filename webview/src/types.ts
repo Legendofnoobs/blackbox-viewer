@@ -53,7 +53,7 @@ export interface SymbolInfo {
   exported: boolean;
 }
 
-export type EdgeKind = 'import' | 'call' | 'routeCall';
+export type EdgeKind = 'import' | 'routeCall';
 
 export interface GraphEdge {
   source: string;
@@ -61,6 +61,8 @@ export interface GraphEdge {
   kind: EdgeKind;
   label: string;
   line: number;
+  targetLine?: number | null;
+  isTypeOnly?: boolean;
   isCycleEdge: boolean;
   isBackwardsEdge?: boolean;
 }
@@ -197,6 +199,8 @@ export interface SymbolEdge {
   fromSymbol: string;
   toSymbol: string;
   line: number;
+  fromLine?: number;
+  toLine?: number;
 }
 
 export interface ExplodeResult {
@@ -271,7 +275,7 @@ export type HostMessage =
   | { type: 'workspace:metadata'; payload: WorkspaceMetadata }
   | { type: 'runtime:status'; payload: RuntimeStatusPayload }
   | { type: 'runtime:request'; payload: RuntimeRequestEvent }
-  | { type: 'mcp:status'; payload: RuntimeStatusPayload }
+  | { type: 'mcp:status'; payload: RuntimeStatusPayload & { token?: string } }
   | { type: 'mcp:activity'; payload: { tool: string; detail: string; timestamp: number } }
   | { type: 'canvas:focusFile'; payload: { relativePath: string } }
   | { type: 'git:commitsResult'; payload: { relativePath: string | null; commits: GitCommitSummary[] } }

@@ -22,7 +22,7 @@ directory: string,
 /**
  * File size in bytes.
  */
-sizeBytes: bigint, 
+sizeBytes: number, 
 /**
  * Estimated line count (0 for binary/uncounted).
  */

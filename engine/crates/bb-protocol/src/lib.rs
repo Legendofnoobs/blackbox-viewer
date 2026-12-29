@@ -69,6 +69,7 @@ pub struct ScannedFile {
     /// Parent directory relative path (e.g. `src/components`, or `` for root).
     pub directory: String,
     /// File size in bytes.
+    #[ts(type = "number")]
     pub size_bytes: u64,
     /// Estimated line count (0 for binary/uncounted).
     pub line_count: u32,
@@ -142,7 +143,6 @@ pub struct SymbolInfo {
 #[ts(export)]
 pub enum EdgeKind {
     Import,
-    Call,
     RouteCall,
 }
 
@@ -158,6 +158,10 @@ pub struct GraphEdge {
     pub kind: EdgeKind,
     pub label: String,
     pub line: u32,
+    #[serde(default)]
+    pub target_line: Option<u32>,
+    #[serde(default)]
+    pub is_type_only: bool,
     #[serde(default)]
     pub is_cycle_edge: bool,
     #[serde(default)]
@@ -322,6 +326,10 @@ pub struct SymbolEdge {
     pub from_symbol: String,
     pub to_symbol: String,
     pub line: u32,
+    #[serde(default)]
+    pub from_line: u32,
+    #[serde(default)]
+    pub to_line: u32,
 }
 
 /// Result payload for `symbol/explode`.
@@ -348,7 +356,8 @@ pub struct PingResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcRequest {
     pub jsonrpc: String,
-    pub id: serde_json::Value,
+    #[serde(default)]
+    pub id: Option<serde_json::Value>,
     pub method: String,
     #[serde(default)]
     pub params: serde_json::Value,

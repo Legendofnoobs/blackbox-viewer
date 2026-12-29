@@ -3,4 +3,4 @@
 /**
  * Intra-file call edge between two symbols inside an exploded file.
  */
-export type SymbolEdge = { fromSymbol: string, toSymbol: string, line: number, };
+export type SymbolEdge = { fromSymbol: string, toSymbol: string, line: number, fromLine: number, toLine: number, };
