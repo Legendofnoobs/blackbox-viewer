@@ -65,7 +65,7 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
                 let parsed = parse_source(&src, file.language, &file.relative_path).unwrap_or_default();
                 let route_info =
                     extract_source_routes_with_clients(&src, &file, extra_clients);
-                let preview_lines = build_preview_lines(&src, 400, 140);
+                let preview_lines = build_preview_lines(&src, 10_000, 140);
                 (parsed, route_info, preview_lines)
             } else {
                 (ParsedFile::default(), Default::default(), Vec::new())
