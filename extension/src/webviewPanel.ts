@@ -29,7 +29,8 @@ type WebviewMessage =
   | { type: 'runtime:toggle'; enabled: boolean }
   | { type: 'mcp:toggle'; enabled: boolean }
   | { type: 'git:commits'; relativePath?: string }
-  | { type: 'git:diff'; ref?: string; relativePath?: string };
+  | { type: 'git:diff'; ref?: string; relativePath?: string }
+  | { type: 'workspace:selectRoot'; rootPath: string };
 
 export class BlackboxWebviewPanel {
   public static current: BlackboxWebviewPanel | undefined;
@@ -194,6 +195,14 @@ export class BlackboxWebviewPanel {
         const includeHidden = vscode.workspace
           .getConfiguration('blackbox')
           .get<boolean>('includeHiddenByDefault', false);
+        const folders = (vscode.workspace.workspaceFolders ?? []).map((f) => ({
+          name: f.name,
+          path: f.uri.fsPath,
+        }));
+        this.panel.webview.postMessage({
+          type: 'workspace:roots',
+          payload: { roots: folders, activeRoot: this.currentRoot },
+        });
         this.panel.webview.postMessage({
           type: 'config:sync',
           payload: { includeHidden },
@@ -426,6 +435,21 @@ export class BlackboxWebviewPanel {
         this.panel.webview.postMessage({ type: 'git:diffResult', payload: diff });
         break;
       }
+      case 'workspace:selectRoot': {
+        if (!msg.rootPath) {
+          return;
+        }
+        const includeHidden = vscode.workspace
+          .getConfiguration('blackbox')
+          .get<boolean>('includeHiddenByDefault', false);
+        await this.scan(includeHidden, msg.rootPath);
+        this.diagnosticsBridge.pushSnapshot();
+        this.panel.webview.postMessage({
+          type: 'workspace:metadata',
+          payload: this.metadataStore.load(),
+        });
+        break;
+      }
     }
   }
 
@@ -441,8 +465,9 @@ export class BlackboxWebviewPanel {
     }
   }
 
-  private async scan(includeHidden: boolean): Promise<void> {
-    this.currentRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '';
+  private async scan(includeHidden: boolean, explicitRoot?: string): Promise<void> {
+    this.currentRoot =
+      explicitRoot || this.currentRoot || (vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '');
     this.documentSync.setRootPath(this.currentRoot);
     this.diagnosticsBridge.setRootPath(this.currentRoot);
     this.metadataStore.setRootPath(this.currentRoot);
