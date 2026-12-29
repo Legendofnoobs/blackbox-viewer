@@ -54,8 +54,22 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
         total_symbols += parsed.symbols.len() as u32;
         all_client_calls.extend(client_calls.iter().cloned());
         all_backend_routes.extend(backend_routes.iter().cloned());
+
+        // Promote file role using real extracted code content (beats filename heuristics!)
+        let mut enriched_file = file.clone();
+        if !backend_routes.is_empty() {
+            enriched_file.category = bb_protocol::FileCategory::RouteOrRouter;
+        } else if !client_calls.is_empty()
+            && !matches!(
+                enriched_file.category,
+                bb_protocol::FileCategory::UiComponent | bb_protocol::FileCategory::RouteOrRouter
+            )
+        {
+            enriched_file.category = bb_protocol::FileCategory::ApiClient;
+        }
+
         let idx = graph.add_node(GraphNode {
-            file: file.clone(),
+            file: enriched_file,
             symbols: parsed.symbols.clone(),
             imports: parsed.imports.iter().map(|i| i.specifier.clone()).collect(),
             preview_lines: preview_lines.clone(),
