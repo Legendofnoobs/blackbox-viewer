@@ -4,6 +4,7 @@ import * as vscode from 'vscode';
 import type { EngineClient } from './engineClient';
 import { DocumentSyncManager } from './documentSync';
 import { DiagnosticsBridge } from './diagnosticsBridge';
+import { WorkspaceMetadataStore } from './workspaceState';
 
 type WebviewMessage =
   | { type: 'webview:ready' }
@@ -15,7 +16,10 @@ type WebviewMessage =
   | { type: 'file:edit'; relativePath: string; content: string }
   | { type: 'file:save'; relativePath: string }
   | { type: 'trace:request'; fromPath: string; includeHidden: boolean }
-  | { type: 'blast:request'; fromPath: string; includeHidden: boolean };
+  | { type: 'blast:request'; fromPath: string; includeHidden: boolean }
+  | { type: 'symbol:explode'; filePath: string }
+  | { type: 'flow:save'; name: string; fromPath: string; mode: 'forward' | 'blast' }
+  | { type: 'note:set'; relativePath: string; note: string };
 
 export class BlackboxWebviewPanel {
   public static current: BlackboxWebviewPanel | undefined;
@@ -24,6 +28,7 @@ export class BlackboxWebviewPanel {
   private readonly disposables: vscode.Disposable[] = [];
   private readonly documentSync: DocumentSyncManager;
   private readonly diagnosticsBridge: DiagnosticsBridge;
+  private readonly metadataStore: WorkspaceMetadataStore;
   private currentRoot: string;
 
   public static createOrShow(
@@ -67,6 +72,7 @@ export class BlackboxWebviewPanel {
     this.diagnosticsBridge = new DiagnosticsBridge(this.currentRoot, (msg) => {
       this.panel.webview.postMessage(msg);
     });
+    this.metadataStore = new WorkspaceMetadataStore(this.currentRoot);
     this.disposables.push(this.documentSync, this.diagnosticsBridge);
 
     this.panel.webview.html = this.getHtml();
@@ -129,6 +135,10 @@ export class BlackboxWebviewPanel {
           .get<boolean>('includeHiddenByDefault', false);
         await this.pingAndScan(includeHidden);
         this.diagnosticsBridge.pushSnapshot();
+        this.panel.webview.postMessage({
+          type: 'workspace:metadata',
+          payload: this.metadataStore.load(),
+        });
         break;
       }
       case 'repo:rescan': {
@@ -243,6 +253,36 @@ export class BlackboxWebviewPanel {
         }
         break;
       }
+      case 'symbol:explode': {
+        if (!this.currentRoot) {
+          return;
+        }
+        try {
+          const result = await this.engine.explodeFile({
+            rootPath: this.currentRoot,
+            filePath: msg.filePath,
+          });
+          this.panel.webview.postMessage({ type: 'symbol:exploded', payload: result });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          this.panel.webview.postMessage({ type: 'engine:error', payload: { message } });
+        }
+        break;
+      }
+      case 'flow:save': {
+        const updated = this.metadataStore.upsertFlow({
+          name: msg.name,
+          fromPath: msg.fromPath,
+          mode: msg.mode,
+        });
+        this.panel.webview.postMessage({ type: 'workspace:metadata', payload: updated });
+        break;
+      }
+      case 'note:set': {
+        const updated = this.metadataStore.setNote(msg.relativePath, msg.note);
+        this.panel.webview.postMessage({ type: 'workspace:metadata', payload: updated });
+        break;
+      }
     }
   }
 
@@ -262,6 +302,7 @@ export class BlackboxWebviewPanel {
     this.currentRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '';
     this.documentSync.setRootPath(this.currentRoot);
     this.diagnosticsBridge.setRootPath(this.currentRoot);
+    this.metadataStore.setRootPath(this.currentRoot);
     if (!this.currentRoot) {
       this.panel.webview.postMessage({
         type: 'engine:error',
