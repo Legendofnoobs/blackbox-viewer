@@ -1470,3 +1470,69 @@ textarea:focus-visible {
 .prompt-ok:hover {
   background: #d8d8d8;
 }
+
+/* Command palette */
+.palette-dialog {
+  width: min(520px, calc(100vw - 24px));
+  max-height: min(460px, calc(100vh - 96px));
+  border-radius: var(--r-lg);
+  background: var(--bg-page);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  align-self: flex-start;
+  margin-top: 80px;
+}
+
+.palette-input {
+  width: 100%;
+  height: 44px;
+  background: var(--bg-deep);
+  color: var(--text-primary);
+  border: none;
+  border-bottom: 1px solid var(--hairline);
+  padding: 0 16px;
+  font-size: 14px;
+  outline: none;
+}
+
+.palette-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.palette-item {
+  width: 100%;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 12px;
+  border: none;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 400;
+  text-align: left;
+}
+
+.palette-item:hover,
+.palette-item.active {
+  background: var(--bg-raised);
+  color: var(--text-primary);
+}
+
+.palette-meta {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}

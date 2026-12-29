@@ -47,11 +47,57 @@ export const MAX_PREVIEW_LINES = 60;
 export const CARD_WRAP_CHARS = 62;
 
 /**
- * Wraps a single source line into visual chunks so code stays readable inside cards
- * without horizontal clipping.
+ * Estimates monospace visual column width (CJK / wide / emoji glyphs count as 2 columns).
+ */
+function charColWidth(ch: string): number {
+  const cp = ch.codePointAt(0) ?? 0;
+  if (
+    cp >= 0x1100 &&
+    (cp <= 0x115f ||
+      cp === 0x2329 ||
+      cp === 0x232a ||
+      (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+      (cp >= 0xac00 && cp <= 0xd7a3) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xfe10 && cp <= 0xfe6f) ||
+      (cp >= 0xff00 && cp <= 0xff60) ||
+      (cp >= 0xffe0 && cp <= 0xffe6) ||
+      (cp >= 0x1f300 && cp <= 0x1faff) ||
+      (cp >= 0x20000 && cp <= 0x2fffd))
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+function visualLength(str: string): number {
+  let cols = 0;
+  for (const ch of str) {
+    cols += charColWidth(ch);
+  }
+  return cols;
+}
+
+function sliceByCols(str: string, maxCols: number): { head: string; tail: string } {
+  let cols = 0;
+  let idx = 0;
+  for (const ch of str) {
+    const w = charColWidth(ch);
+    if (cols + w > maxCols && idx > 0) {
+      return { head: str.slice(0, idx), tail: str.slice(idx) };
+    }
+    cols += w;
+    idx += ch.length;
+  }
+  return { head: str, tail: '' };
+}
+
+/**
+ * Wraps a single source line into visual chunks using column width so ASCII,
+ * CJK, and emoji code stays readable inside cards without clipping.
  */
 export function wrapCodeLine(line: string, maxChars: number = CARD_WRAP_CHARS): string[] {
-  if (!line || line.length <= maxChars) {
+  if (!line || visualLength(line) <= maxChars) {
     return [line];
   }
   const chunks: string[] = [];
@@ -62,22 +108,21 @@ export function wrapCodeLine(line: string, maxChars: number = CARD_WRAP_CHARS): 
   let first = true;
 
   while (remaining.length > 0) {
-    const limit = first ? maxChars : Math.max(20, maxChars - contIndent.length);
-    if (remaining.length <= limit) {
+    const limit = first ? maxChars : Math.max(20, maxChars - visualLength(contIndent));
+    if (visualLength(remaining) <= limit) {
       chunks.push(first ? remaining : `${contIndent}${remaining}`);
       break;
     }
-    // Prefer breaking at whitespace or punctuation for cleaner visual wrap
-    let breakAt = limit;
-    const window = remaining.slice(0, limit + 1);
+    const { head } = sliceByCols(remaining, limit);
+    let breakAt = head.length;
     const softIdx = Math.max(
-      window.lastIndexOf(' '),
-      window.lastIndexOf(','),
-      window.lastIndexOf('('),
-      window.lastIndexOf(';'),
-      window.lastIndexOf('.')
+      head.lastIndexOf(' '),
+      head.lastIndexOf(','),
+      head.lastIndexOf('('),
+      head.lastIndexOf(';'),
+      head.lastIndexOf('.')
     );
-    if (softIdx >= Math.floor(limit * 0.45)) {
+    if (softIdx >= Math.floor(head.length * 0.45)) {
       breakAt = softIdx + 1;
     }
     const piece = remaining.slice(0, breakAt).trimEnd();
