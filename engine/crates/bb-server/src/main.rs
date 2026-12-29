@@ -1,11 +1,14 @@
+use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 use bb_graph::{
-    build_repository_graph, explode_file_symbols, trace_blast_radius, trace_request_from_file,
+    build_repository_graph, explode_file_symbols, trace_blast_radius_from_graph,
+    trace_request_from_graph,
 };
 use bb_protocol::{
-    ExplodeParams, JsonRpcRequest, JsonRpcResponse, PingResult, ScanParams, TraceParams,
+    ExplodeParams, GraphResult, JsonRpcRequest, JsonRpcResponse, PingResult, ScanParams,
+    TraceParams,
 };
 use bb_scanner::scan_repository;
 
@@ -14,10 +17,13 @@ const INVALID_PARAMS: i32 = -32602;
 const METHOD_NOT_FOUND: i32 = -32601;
 const INTERNAL_ERROR: i32 = -32603;
 
+type GraphCache = HashMap<(String, bool), GraphResult>;
+
 fn main() -> anyhow::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
+    let mut cache: GraphCache = HashMap::new();
 
     for line in stdin.lock().lines() {
         let line = match line {
@@ -33,7 +39,7 @@ fn main() -> anyhow::Result<()> {
             continue;
         }
 
-        let response = handle_line(trimmed);
+        let response = handle_line_with_cache(trimmed, &mut cache);
         serde_json::to_writer(&mut out, &response)?;
         out.write_all(b"\n")?;
         out.flush()?;
@@ -42,7 +48,13 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn handle_line(raw: &str) -> JsonRpcResponse {
+    let mut cache = GraphCache::new();
+    handle_line_with_cache(raw, &mut cache)
+}
+
+fn handle_line_with_cache(raw: &str, cache: &mut GraphCache) -> JsonRpcResponse {
     let req: JsonRpcRequest = match serde_json::from_str(raw) {
         Ok(r) => r,
         Err(err) => {
@@ -97,7 +109,12 @@ fn handle_line(raw: &str) -> JsonRpcResponse {
             };
 
             match build_repository_graph(Path::new(&params.root_path), params.include_hidden) {
-                Ok(result) => JsonRpcResponse::ok(req.id, serde_json::to_value(result).unwrap()),
+                Ok(result) => {
+                    let key = (params.root_path.clone(), params.include_hidden);
+                    let payload = serde_json::to_value(&result).unwrap();
+                    cache.insert(key, result);
+                    JsonRpcResponse::ok(req.id, payload)
+                }
                 Err(err) => JsonRpcResponse::err(req.id, INTERNAL_ERROR, err.to_string()),
             }
         }
@@ -113,14 +130,19 @@ fn handle_line(raw: &str) -> JsonRpcResponse {
                 }
             };
 
-            match trace_request_from_file(
-                Path::new(&params.root_path),
-                &params.from_path,
-                params.include_hidden,
-            ) {
-                Ok(result) => JsonRpcResponse::ok(req.id, serde_json::to_value(result).unwrap()),
-                Err(err) => JsonRpcResponse::err(req.id, INTERNAL_ERROR, err.to_string()),
+            let key = (params.root_path.clone(), params.include_hidden);
+            if !cache.contains_key(&key) {
+                match build_repository_graph(Path::new(&params.root_path), params.include_hidden) {
+                    Ok(g) => {
+                        cache.insert(key.clone(), g);
+                    }
+                    Err(err) => {
+                        return JsonRpcResponse::err(req.id, INTERNAL_ERROR, err.to_string());
+                    }
+                }
             }
+            let result = trace_request_from_graph(&cache[&key], &params.from_path);
+            JsonRpcResponse::ok(req.id, serde_json::to_value(result).unwrap())
         }
         "trace/blastRadius" => {
             let params: TraceParams = match serde_json::from_value(req.params) {
@@ -134,14 +156,19 @@ fn handle_line(raw: &str) -> JsonRpcResponse {
                 }
             };
 
-            match trace_blast_radius(
-                Path::new(&params.root_path),
-                &params.from_path,
-                params.include_hidden,
-            ) {
-                Ok(result) => JsonRpcResponse::ok(req.id, serde_json::to_value(result).unwrap()),
-                Err(err) => JsonRpcResponse::err(req.id, INTERNAL_ERROR, err.to_string()),
+            let key = (params.root_path.clone(), params.include_hidden);
+            if !cache.contains_key(&key) {
+                match build_repository_graph(Path::new(&params.root_path), params.include_hidden) {
+                    Ok(g) => {
+                        cache.insert(key.clone(), g);
+                    }
+                    Err(err) => {
+                        return JsonRpcResponse::err(req.id, INTERNAL_ERROR, err.to_string());
+                    }
+                }
             }
+            let result = trace_blast_radius_from_graph(&cache[&key], &params.from_path);
+            JsonRpcResponse::ok(req.id, serde_json::to_value(result).unwrap())
         }
         "symbol/explode" => {
             let params: ExplodeParams = match serde_json::from_value(req.params) {

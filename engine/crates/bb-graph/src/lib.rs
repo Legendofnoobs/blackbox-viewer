@@ -212,6 +212,9 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
     })
 }
 
+const MAX_TRACE_STEPS: usize = 16;
+const MAX_BLAST_STEPS: usize = 32;
+
 /// Traces forward dependencies from `from_path` across imports and cross-boundary HTTP routes.
 pub fn trace_request_from_file(
     root: &Path,
@@ -219,7 +222,11 @@ pub fn trace_request_from_file(
     include_hidden: bool,
 ) -> Result<TraceResult, GraphError> {
     let graph = build_repository_graph(root, include_hidden)?;
+    Ok(trace_request_from_graph(&graph, from_path))
+}
 
+/// Traces forward dependencies from a pre-built `GraphResult` without re-scanning disk.
+pub fn trace_request_from_graph(graph: &GraphResult, from_path: &str) -> TraceResult {
     let mut node_map: HashMap<String, &GraphNode> = HashMap::new();
     for node in &graph.nodes {
         node_map.insert(node.file.relative_path.clone(), node);
@@ -238,6 +245,7 @@ pub fn trace_request_from_file(
     let mut visited: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<(String, Option<&GraphEdge>)> = VecDeque::new();
     let mut matched_route: Option<HttpEndpoint> = None;
+    let mut total_reachable: u32 = 0;
 
     if node_map.contains_key(from_path) {
         visited.insert(from_path.to_string());
@@ -245,12 +253,10 @@ pub fn trace_request_from_file(
     }
 
     while let Some((current, via_edge)) = queue.pop_front() {
-        if steps.len() >= 16 {
-            break;
-        }
         let Some(node) = node_map.get(&current) else {
             continue;
         };
+        total_reachable += 1;
 
         let (detail, line, edge_kind) = if let Some(edge) = via_edge {
             if edge.kind == EdgeKind::RouteCall && matched_route.is_none() {
@@ -265,13 +271,15 @@ pub fn trace_request_from_file(
             ("origin".to_string(), 1, None)
         };
 
-        steps.push(TraceStep {
-            file_path: current.clone(),
-            role: node.file.category,
-            detail,
-            line,
-            edge_kind,
-        });
+        if steps.len() < MAX_TRACE_STEPS {
+            steps.push(TraceStep {
+                file_path: current.clone(),
+                role: node.file.category,
+                detail,
+                line,
+                edge_kind,
+            });
+        }
 
         if let Some(edges) = outgoing.get(&current) {
             for edge in edges {
@@ -282,11 +290,14 @@ pub fn trace_request_from_file(
         }
     }
 
-    Ok(TraceResult {
+    let truncated = (total_reachable as usize) > steps.len();
+    TraceResult {
         origin_path: from_path.to_string(),
         steps,
         matched_route,
-    })
+        truncated,
+        total_reachable,
+    }
 }
 
 /// Traces upstream reverse dependencies ("Blast Radius") from `target_path`.
@@ -296,7 +307,11 @@ pub fn trace_blast_radius(
     include_hidden: bool,
 ) -> Result<BlastRadiusResult, GraphError> {
     let graph = build_repository_graph(root, include_hidden)?;
+    Ok(trace_blast_radius_from_graph(&graph, target_path))
+}
 
+/// Computes exact upstream blast radius counts from a pre-built `GraphResult`.
+pub fn trace_blast_radius_from_graph(graph: &GraphResult, target_path: &str) -> BlastRadiusResult {
     let mut node_map: HashMap<String, &GraphNode> = HashMap::new();
     for node in &graph.nodes {
         node_map.insert(node.file.relative_path.clone(), node);
@@ -311,6 +326,7 @@ pub fn trace_blast_radius(
     let mut visited: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<(String, Option<&GraphEdge>)> = VecDeque::new();
     let mut summary = BlastRadiusSummary::default();
+    let mut total_reachable: u32 = 0;
 
     if node_map.contains_key(target_path) {
         visited.insert(target_path.to_string());
@@ -318,12 +334,10 @@ pub fn trace_blast_radius(
     }
 
     while let Some((current, via_edge)) = queue.pop_front() {
-        if steps.len() >= 32 {
-            break;
-        }
         let Some(node) = node_map.get(&current) else {
             continue;
         };
+        total_reachable += 1;
 
         if current != target_path {
             summary.total_files += 1;
@@ -335,19 +349,21 @@ pub fn trace_blast_radius(
             }
         }
 
-        let (detail, line, edge_kind) = if let Some(edge) = via_edge {
-            (edge.label.clone(), edge.line, Some(edge.kind))
-        } else {
-            ("target".to_string(), 1, None)
-        };
+        if steps.len() < MAX_BLAST_STEPS {
+            let (detail, line, edge_kind) = if let Some(edge) = via_edge {
+                (edge.label.clone(), edge.line, Some(edge.kind))
+            } else {
+                ("target".to_string(), 1, None)
+            };
 
-        steps.push(TraceStep {
-            file_path: current.clone(),
-            role: node.file.category,
-            detail,
-            line,
-            edge_kind,
-        });
+            steps.push(TraceStep {
+                file_path: current.clone(),
+                role: node.file.category,
+                detail,
+                line,
+                edge_kind,
+            });
+        }
 
         if let Some(edges) = incoming.get(&current) {
             for edge in edges {
@@ -358,11 +374,14 @@ pub fn trace_blast_radius(
         }
     }
 
-    Ok(BlastRadiusResult {
+    let truncated = (total_reachable as usize) > steps.len();
+    BlastRadiusResult {
         target_path: target_path.to_string(),
         steps,
         summary,
-    })
+        truncated,
+        total_reachable,
+    }
 }
 
 fn layer_rank(cat: FileCategory) -> Option<u8> {
@@ -835,5 +854,85 @@ mod tests {
         assert!(paths.contains(&"src/a.ts"));
         assert!(paths.contains(&"src/ui/Page.tsx"));
         assert_eq!(blast.summary.ui_components, 1);
+    }
+
+    #[test]
+    fn reports_exact_reachable_and_truncation_for_large_fanin() {
+        let mut nodes = Vec::new();
+        let mut edges = Vec::new();
+        let target = "src/core.ts".to_string();
+        nodes.push(GraphNode {
+            file: ScannedFile {
+                relative_path: target.clone(),
+                name: "core.ts".to_string(),
+                directory: "src".to_string(),
+                size_bytes: 10,
+                line_count: 10,
+                language: Language::TypeScript,
+                category: FileCategory::Utility,
+                visibility: bb_protocol::FileVisibility::Shown,
+            },
+            symbols: Vec::new(),
+            imports: Vec::new(),
+            preview_lines: Vec::new(),
+            outgoing_count: 0,
+            incoming_count: 40,
+            in_cycle: false,
+            backwards_count: 0,
+            is_hub: true,
+            is_unreferenced: false,
+            churn_count: 0,
+            git_status: None,
+            summary: None,
+        });
+        for i in 0..40 {
+            let p = format!("src/caller_{i}.ts");
+            nodes.push(GraphNode {
+                file: ScannedFile {
+                    relative_path: p.clone(),
+                    name: format!("caller_{i}.ts"),
+                    directory: "src".to_string(),
+                    size_bytes: 10,
+                    line_count: 5,
+                    language: Language::TypeScript,
+                    category: FileCategory::UiComponent,
+                    visibility: bb_protocol::FileVisibility::Shown,
+                },
+                symbols: Vec::new(),
+                imports: Vec::new(),
+                preview_lines: Vec::new(),
+                outgoing_count: 1,
+                incoming_count: 0,
+                in_cycle: false,
+                backwards_count: 0,
+                is_hub: false,
+                is_unreferenced: false,
+                churn_count: 0,
+                git_status: None,
+                summary: None,
+            });
+            edges.push(GraphEdge {
+                source: p,
+                target: target.clone(),
+                kind: EdgeKind::Import,
+                label: "./core".to_string(),
+                line: 1,
+                is_cycle_edge: false,
+                is_backwards_edge: false,
+            });
+        }
+        let graph = GraphResult {
+            root_path: "/tmp".to_string(),
+            nodes,
+            edges,
+            routes: Vec::new(),
+            stats: GraphStats::default(),
+        };
+        let blast = trace_blast_radius_from_graph(&graph, &target);
+        assert!(blast.truncated);
+        assert_eq!(blast.total_reachable, 41);
+        assert_eq!(blast.steps.len(), MAX_BLAST_STEPS);
+        assert_eq!(blast.summary.total_files, 40);
+        assert_eq!(blast.summary.ui_components, 40);
     }
 }

@@ -274,6 +274,10 @@ pub struct TraceResult {
     pub origin_path: String,
     pub steps: Vec<TraceStep>,
     pub matched_route: Option<HttpEndpoint>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub total_reachable: u32,
 }
 
 /// Summary metrics for a reverse Blast Radius upstream impact query.
@@ -295,6 +299,10 @@ pub struct BlastRadiusResult {
     pub target_path: String,
     pub steps: Vec<TraceStep>,
     pub summary: BlastRadiusSummary,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub total_reachable: u32,
 }
 
 /// Parameters for `symbol/explode`.
