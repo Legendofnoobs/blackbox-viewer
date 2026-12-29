@@ -137,7 +137,7 @@ let hideActionsTimer: number | null = null;
 
 function copyTextWithToast(text: string, label: string): void {
   navigator.clipboard?.writeText(text).then(
-    () => showToast(`Copied ${label} to clipboard.`, 'info', 1800),
+    () => showToast(`Copied ${label}`, 'info', 1800),
     () => showToast(text, 'info', 5000)
   );
 }
@@ -184,13 +184,13 @@ function renderInspector(relativePath: string | null): void {
     badges.push({ text: `git: ${node.gitStatus}` });
   }
   if (node.inCycle) {
-    badges.push({ text: '⟳ cycle', cls: 'insp-badge-cycle' });
+    badges.push({ text: 'Cycle', cls: 'insp-badge-cycle' });
   }
   if (node.isHub) {
-    badges.push({ text: '◎ hub' });
+    badges.push({ text: 'Hub' });
   }
   if (node.isUnreferenced) {
-    badges.push({ text: '∅ unused' });
+    badges.push({ text: 'Unused' });
   }
   for (const b of badges) {
     const span = document.createElement('span');
@@ -217,7 +217,7 @@ function renderInspector(relativePath: string | null): void {
   noteSave.textContent = 'Save Note';
   noteSave.addEventListener('click', () => {
     vscode.postMessage({ type: 'note:set', relativePath, note: noteArea.value });
-    showToast('Note saved.', 'info', 1600);
+    showToast('Note saved', 'info', 1600);
   });
   noteSec.append(noteTitle, noteArea, noteSave);
   inspBody.appendChild(noteSec);
@@ -553,8 +553,8 @@ const canvas = new BlackboxCanvas(canvasRoot, {
     hoveredActionPath = relativePath;
     naFocus.classList.toggle('active', canvas.isFileFocused(relativePath));
     naFold.querySelector('span')!.textContent = canvas.isFileFolded(relativePath)
-      ? 'Unfold Card'
-      : 'Fold Card';
+      ? 'Unfold card'
+      : 'Fold card';
     const menuW = 190;
     const menuH = 290;
     const menuLeft = Math.max(12, Math.min(window.innerWidth - menuW - 12, clientX));
@@ -602,7 +602,7 @@ const canvas = new BlackboxCanvas(canvasRoot, {
   },
   onZoomChange: (zoom, tier: ZoomTier) => {
     zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
-    lodBadge.textContent = tier;
+    lodBadge.textContent = tier.charAt(0) + tier.slice(1).toLowerCase();
   },
   onMinimapUpdate: (state) => {
     minimap.render(state);
@@ -937,7 +937,7 @@ function renderTraceBar(trace: TraceResult): void {
   const saveFlowBtn = document.createElement('button');
   saveFlowBtn.type = 'button';
   saveFlowBtn.className = 'trace-save';
-  saveFlowBtn.textContent = '★ Save';
+  saveFlowBtn.textContent = 'Save';
   saveFlowBtn.addEventListener('click', () => {
     const def = trace.originPath.split('/').pop() ?? 'Flow';
     askInlinePrompt('Save flow bookmark as:', `${def} Flow`).then((name) => {
@@ -1008,7 +1008,7 @@ function renderBlastBar(blast: BlastRadiusResult): void {
   const saveBlastBtn = document.createElement('button');
   saveBlastBtn.type = 'button';
   saveBlastBtn.className = 'trace-save';
-  saveBlastBtn.textContent = '★ Save';
+  saveBlastBtn.textContent = 'Save';
   saveBlastBtn.addEventListener('click', () => {
     const def = blast.targetPath.split('/').pop() ?? 'Impact';
     askInlinePrompt('Save impact bookmark as:', `${def} Impact`).then((name) => {
@@ -1044,7 +1044,7 @@ function renderExplodeModal(res: ExplodeResult): void {
 
   const title = document.createElement('span');
   title.className = 'ex-title';
-  title.textContent = `EXPLODE: ${res.filePath}  (${res.symbols.length} symbols · ${res.edges.length} internal calls)`;
+  title.textContent = `${res.filePath} · ${res.symbols.length} symbols · ${res.edges.length} internal calls`;
 
   const closeBtn = document.createElement('button');
   closeBtn.textContent = 'Close ×';
@@ -1076,7 +1076,7 @@ function renderExplodeModal(res: ExplodeResult): void {
 
       const meta = document.createElement('div');
       meta.className = 'ex-sym-meta';
-      meta.textContent = callsOut.length > 0 ? `→ calls: ${callsOut.join(', ')}` : 'leaf symbol';
+      meta.textContent = callsOut.length > 0 ? `Calls ${callsOut.join(', ')}` : 'No outgoing calls';
 
       card.append(kind, name, meta);
       card.addEventListener('click', () => {
@@ -1106,7 +1106,7 @@ function renderSavedFlows(flows: SavedFlow[]): void {
     const runBtn = document.createElement('button');
     runBtn.type = 'button';
     runBtn.className = 'saved-flow-run';
-    runBtn.textContent = `★ ${flow.name}`;
+    runBtn.textContent = flow.name;
     runBtn.title = `${flow.mode === 'blast' ? 'Blast radius' : 'Trace flow'} from ${flow.fromPath}`;
     runBtn.addEventListener('click', () => {
       closeAllPopovers();
@@ -1327,6 +1327,38 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
+  if (selectedInspectPath && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    const k = e.key.toLowerCase();
+    if (k === 't') {
+      vscode.postMessage({
+        type: 'trace:request',
+        fromPath: selectedInspectPath,
+        includeHidden: toggleHidden.checked,
+      });
+      return;
+    }
+    if (k === 'b') {
+      vscode.postMessage({
+        type: 'blast:request',
+        fromPath: selectedInspectPath,
+        includeHidden: toggleHidden.checked,
+      });
+      return;
+    }
+    if (k === 's') {
+      vscode.postMessage({ type: 'symbol:explode', filePath: selectedInspectPath });
+      return;
+    }
+    if (k === 'f') {
+      canvas.toggleFoldNode(selectedInspectPath);
+      return;
+    }
+    if (k === 'n') {
+      canvas.toggleFocusNeighbors(selectedInspectPath);
+      return;
+    }
+  }
+
   if (e.key === '/') {
     e.preventDefault();
     searchInput.focus();
@@ -1401,7 +1433,7 @@ btnLiveTrace.addEventListener('click', () => {
 btnCopyCurl.addEventListener('click', () => {
   const cmd = `curl -X POST http://127.0.0.1:${runtimePort}/event -H "Content-Type: application/json" -d '{"method":"GET","path":"/api/health","status":200,"durationMs":14}'`;
   navigator.clipboard?.writeText(cmd).then(
-    () => showToast('Copied curl test command to clipboard.', 'info', 2200),
+    () => showToast('Copied curl command', 'info', 2200),
     () => showToast(cmd, 'info', 6000)
   );
 });

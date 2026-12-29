@@ -20,17 +20,17 @@
 
     <button id="node-menu-trigger" class="node-menu-trigger hidden" type="button" title="Node actions">⋯</button>
     <div id="node-actions" class="node-actions-menu hidden" role="menu">
-      <button id="na-trace" type="button" role="menuitem"><span>Trace Flow</span><span class="menu-hint">↗</span></button>
-      <button id="na-impact" type="button" role="menuitem"><span>Blast Radius</span><span class="menu-hint">◂</span></button>
+      <button id="na-trace" type="button" role="menuitem"><span>Trace flow</span><span class="menu-hint">T</span></button>
+      <button id="na-impact" type="button" role="menuitem"><span>Blast radius</span><span class="menu-hint">B</span></button>
       <div class="menu-sep"></div>
-      <button id="na-explode" type="button" role="menuitem"><span>Explode Symbols</span><span class="menu-hint">◈</span></button>
-      <button id="na-fold" type="button" role="menuitem"><span>Toggle Fold</span><span class="menu-hint">{ }</span></button>
-      <button id="na-focus" type="button" role="menuitem"><span>Focus Neighbors</span><span class="menu-hint">◎</span></button>
+      <button id="na-explode" type="button" role="menuitem"><span>Symbols</span><span class="menu-hint">S</span></button>
+      <button id="na-fold" type="button" role="menuitem"><span>Fold card</span><span class="menu-hint">F</span></button>
+      <button id="na-focus" type="button" role="menuitem"><span>Focus neighbors</span><span class="menu-hint">N</span></button>
       <div class="menu-sep"></div>
-      <button id="na-peek" type="button" role="menuitem"><span>Quick Peek</span><span class="menu-hint">Space</span></button>
-      <button id="na-note" type="button" role="menuitem"><span>Edit Note</span><span class="menu-hint">✎</span></button>
-      <button id="na-copy-path" type="button" role="menuitem"><span>Copy Path</span><span class="menu-hint">⎘</span></button>
-      <button id="na-split" type="button" role="menuitem"><span>Open in Split</span><span class="menu-hint">◫</span></button>
+      <button id="na-peek" type="button" role="menuitem"><span>Quick peek</span><span class="menu-hint">Space</span></button>
+      <button id="na-note" type="button" role="menuitem"><span>Edit note</span></button>
+      <button id="na-copy-path" type="button" role="menuitem"><span>Copy path</span></button>
+      <button id="na-split" type="button" role="menuitem"><span>Open in split</span></button>
     </div>
     <aside id="inspector" class="inspector hidden" aria-label="File Inspector">
       <div class="insp-header">
@@ -47,8 +47,8 @@
         <button id="insp-copy" type="button" title="Copy relative path">Copy</button>
       </div>
       <div class="insp-actions">
-        <button id="insp-trace" type="button">Trace ↗</button>
-        <button id="insp-blast" type="button">Blast ◂</button>
+        <button id="insp-trace" type="button">Trace flow</button>
+        <button id="insp-blast" type="button">Blast radius</button>
         <button id="insp-explode" type="button">Symbols</button>
       </div>
       <div id="insp-body" class="insp-body"></div>
@@ -58,8 +58,8 @@
     <header id="hud-top">
       <div class="hud-group hud-left">
         <span class="brand">
-          <span id="engine-dot" class="engine-dot dot-loading" title="Connecting to Rust engine…"></span>
-          BLACKBOX
+          <span id="engine-dot" class="engine-dot dot-loading" title="Connecting to Rust engine"></span>
+          Blackbox
         </span>
         <span id="health-pills" class="health-pills"></span>
         <div id="live-pill-wrap" class="live-pill-wrap hidden">
@@ -73,7 +73,7 @@
           <input
             id="search-input"
             type="search"
-            placeholder="Search… (/)"
+            placeholder="Search"
             autocomplete="off"
             aria-label="Search files or symbols"
           />
@@ -213,11 +213,11 @@
           <div class="popover-section">
             <div class="popover-title">Signals</div>
             <div class="legend-list">
-              <span><i class="leg-dot" style="background:#38bdf8"></i>Forward Trace</span>
-              <span><i class="leg-dot" style="background:#fb7185"></i>Blast Radius / Cycle</span>
-              <span><i class="leg-dot" style="background:#ef4444"></i>Diagnostic Error</span>
-              <span><i class="leg-dot" style="background:#fbbf24"></i>HTTP Route</span>
-              <span><i class="leg-dot" style="background:#10b981"></i>Live Edit</span>
+              <span><i class="leg-dot" style="background:#38bdf8"></i>Forward trace</span>
+              <span><i class="leg-dot" style="background:#e07a47"></i>Blast radius</span>
+              <span><i class="leg-dot" style="background:#e5484d"></i>Error</span>
+              <span><i class="leg-dot" style="background:#e5a93b"></i>HTTP route</span>
+              <span><i class="leg-dot" style="background:#4cc38a"></i>Live edit</span>
             </div>
           </div>
         </div>
