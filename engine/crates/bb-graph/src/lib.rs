@@ -1,14 +1,16 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Instant;
 
 use bb_parser::{parse_file, ParsedFile};
 use bb_protocol::{
-    EdgeKind, GraphEdge, GraphNode, GraphResult, GraphStats, HttpEndpoint, Language, ScannedFile,
-    TraceResult, TraceStep,
+    BlastRadiusResult, BlastRadiusSummary, EdgeKind, FileCategory, GraphEdge, GraphNode,
+    GraphResult, GraphStats, HttpEndpoint, Language, ScannedFile, TraceResult, TraceStep,
 };
 use bb_routes::{extract_file_routes, match_route_edges, ClientHttpCall};
 use bb_scanner::{scan_repository, ScanError};
+use petgraph::algo::tarjan_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
 use rayon::prelude::*;
 use thiserror::Error;
@@ -75,6 +77,11 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
             preview_lines: preview_lines.clone(),
             outgoing_count: 0,
             incoming_count: 0,
+            in_cycle: false,
+            is_hub: false,
+            is_unreferenced: false,
+            churn_count: 0,
+            git_status: None,
         });
         node_indices.insert(file.relative_path.clone(), idx);
     }
@@ -102,6 +109,7 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
                         kind: EdgeKind::Import,
                         label: raw.specifier.clone(),
                         line: raw.line,
+                        is_cycle_edge: false,
                     };
                     graph.add_edge(src_idx, dst_idx, edge.clone());
                     graph[src_idx].outgoing_count += 1;
@@ -126,6 +134,43 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
             graph[dst_idx].incoming_count += 1;
             edges.push(route_edge);
         }
+    }
+
+    // Architectural health: circular dependency detection via Tarjan SCC
+    let mut cycle_nodes: HashSet<String> = HashSet::new();
+    for scc in tarjan_scc(&graph) {
+        if scc.len() > 1 {
+            for idx in scc {
+                graph[idx].in_cycle = true;
+                cycle_nodes.insert(graph[idx].file.relative_path.clone());
+            }
+        }
+    }
+    for edge in &mut edges {
+        if cycle_nodes.contains(&edge.source) && cycle_nodes.contains(&edge.target) {
+            edge.is_cycle_edge = true;
+        }
+    }
+
+    // Git status & 30-day commit churn counts (gracefully empty outside git repos)
+    let git_status_map = read_git_status(&root_path);
+    let git_churn_map = read_git_churn(&root_path);
+
+    for weight in graph.node_weights_mut() {
+        let rel = &weight.file.relative_path;
+        weight.is_hub = weight.incoming_count >= 8;
+        weight.is_unreferenced = weight.incoming_count == 0
+            && !matches!(
+                weight.file.category,
+                FileCategory::UiComponent
+                    | FileCategory::PageOrEntry
+                    | FileCategory::RouteOrRouter
+                    | FileCategory::Config
+                    | FileCategory::Test
+                    | FileCategory::Docs
+            );
+        weight.git_status = git_status_map.get(rel).cloned();
+        weight.churn_count = git_churn_map.get(rel).copied().unwrap_or(0);
     }
 
     let nodes: Vec<GraphNode> = graph.node_weights().cloned().collect();
@@ -222,6 +267,138 @@ pub fn trace_request_from_file(
         steps,
         matched_route,
     })
+}
+
+/// Traces upstream reverse dependencies ("Blast Radius") from `target_path`.
+pub fn trace_blast_radius(
+    root: &Path,
+    target_path: &str,
+    include_hidden: bool,
+) -> Result<BlastRadiusResult, GraphError> {
+    let graph = build_repository_graph(root, include_hidden)?;
+
+    let mut node_map: HashMap<String, &GraphNode> = HashMap::new();
+    for node in &graph.nodes {
+        node_map.insert(node.file.relative_path.clone(), node);
+    }
+
+    let mut incoming: HashMap<String, Vec<&GraphEdge>> = HashMap::new();
+    for edge in &graph.edges {
+        incoming.entry(edge.target.clone()).or_default().push(edge);
+    }
+
+    let mut steps: Vec<TraceStep> = Vec::new();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<(String, Option<&GraphEdge>)> = VecDeque::new();
+    let mut summary = BlastRadiusSummary::default();
+
+    if node_map.contains_key(target_path) {
+        visited.insert(target_path.to_string());
+        queue.push_back((target_path.to_string(), None));
+    }
+
+    while let Some((current, via_edge)) = queue.pop_front() {
+        if steps.len() >= 32 {
+            break;
+        }
+        let Some(node) = node_map.get(&current) else {
+            continue;
+        };
+
+        if current != target_path {
+            summary.total_files += 1;
+            match node.file.category {
+                FileCategory::UiComponent | FileCategory::PageOrEntry => summary.ui_components += 1,
+                FileCategory::ApiClient => summary.api_clients += 1,
+                FileCategory::RouteOrRouter => summary.routes += 1,
+                _ => {}
+            }
+        }
+
+        let (detail, line, edge_kind) = if let Some(edge) = via_edge {
+            (edge.label.clone(), edge.line, Some(edge.kind))
+        } else {
+            ("target".to_string(), 1, None)
+        };
+
+        steps.push(TraceStep {
+            file_path: current.clone(),
+            role: node.file.category,
+            detail,
+            line,
+            edge_kind,
+        });
+
+        if let Some(edges) = incoming.get(&current) {
+            for edge in edges {
+                if visited.insert(edge.source.clone()) {
+                    queue.push_back((edge.source.clone(), Some(edge)));
+                }
+            }
+        }
+    }
+
+    Ok(BlastRadiusResult {
+        target_path: target_path.to_string(),
+        steps,
+        summary,
+    })
+}
+
+fn read_git_status(root: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(output) = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(root)
+        .output()
+    else {
+        return map;
+    };
+    if !output.status.success() {
+        return map;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let code = line[..2].trim();
+        let file = line[3..].trim().replace('\\', "/");
+        if file.is_empty() {
+            continue;
+        }
+        let short = if code == "??" {
+            "?"
+        } else if code.contains('A') {
+            "A"
+        } else {
+            "M"
+        };
+        map.insert(file, short.to_string());
+    }
+    map
+}
+
+fn read_git_churn(root: &Path) -> HashMap<String, u32> {
+    let mut map = HashMap::new();
+    let Ok(output) = Command::new("git")
+        .args(["log", "--name-only", "--since=30 days ago", "--pretty=format:"])
+        .current_dir(root)
+        .output()
+    else {
+        return map;
+    };
+    if !output.status.success() {
+        return map;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            *map.entry(trimmed.replace('\\', "/")).or_insert(0) += 1;
+        }
+    }
+    map
 }
 
 fn resolve_import(file: &ScannedFile, specifier: &str, known_paths: &HashSet<String>) -> Option<String> {
@@ -456,5 +633,28 @@ mod tests {
         assert!(has_edge("src/components/Button.tsx", "src/api/orders.ts"));
         assert!(has_edge("backend/routes.py", "backend/service.py"));
         assert!(has_edge("rust_svc/src/main.rs", "rust_svc/src/controller.rs"));
+    }
+
+    #[test]
+    fn detects_import_cycles_and_blast_radius() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        write_file(root, "src/a.ts", "import { b } from './b';\nexport const a = b;\n");
+        write_file(root, "src/b.ts", "import { a } from './a';\nexport const b = a;\n");
+        write_file(root, "src/ui/Page.tsx", "import { a } from '../a';\nexport function Page() { return a; }\n");
+
+        let graph = build_repository_graph(root, false).unwrap();
+        let a_node = graph.nodes.iter().find(|n| n.file.name == "a.ts").unwrap();
+        let b_node = graph.nodes.iter().find(|n| n.file.name == "b.ts").unwrap();
+        assert!(a_node.in_cycle);
+        assert!(b_node.in_cycle);
+        assert!(graph.edges.iter().any(|e| e.is_cycle_edge));
+
+        let blast = trace_blast_radius(root, "src/b.ts", false).unwrap();
+        let paths: Vec<&str> = blast.steps.iter().map(|s| s.file_path.as_str()).collect();
+        assert!(paths.contains(&"src/a.ts"));
+        assert!(paths.contains(&"src/ui/Page.tsx"));
+        assert_eq!(blast.summary.ui_components, 1);
     }
 }

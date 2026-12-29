@@ -382,6 +382,27 @@ button:hover {
   border-color: rgba(56, 189, 248, 0.35);
 }
 
+.node-actions #na-impact {
+  color: #fb7185;
+  border-color: rgba(251, 113, 133, 0.38);
+}
+
+.trace-step.impact-step {
+  border-color: rgba(251, 113, 133, 0.55);
+  color: #fda4af;
+  background: rgba(251, 113, 133, 0.12);
+}
+
+.trace-summary {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  color: #fda4af;
+  padding-right: 8px;
+  border-right: 1px solid #334155;
+  white-space: nowrap;
+}
+
 .node-actions #na-focus.active {
   color: #fbbf24;
   border-color: rgba(251, 191, 36, 0.45);

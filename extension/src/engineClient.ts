@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as readline from 'node:readline';
 import type {
+  BlastRadiusResult,
   GraphResult,
   JsonRpcResponse,
   PingResult,
@@ -167,6 +168,10 @@ export class EngineClient {
 
   public traceFromFile(params: TraceParams): Promise<TraceResult> {
     return this.request<TraceResult>('trace/fromFile', params);
+  }
+
+  public traceBlastRadius(params: TraceParams): Promise<BlastRadiusResult> {
+    return this.request<BlastRadiusResult>('trace/blastRadius', params);
   }
 
   public dispose(): void {

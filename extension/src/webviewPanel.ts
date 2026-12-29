@@ -14,7 +14,8 @@ type WebviewMessage =
   | { type: 'file:read'; relativePath: string }
   | { type: 'file:edit'; relativePath: string; content: string }
   | { type: 'file:save'; relativePath: string }
-  | { type: 'trace:request'; fromPath: string; includeHidden: boolean };
+  | { type: 'trace:request'; fromPath: string; includeHidden: boolean }
+  | { type: 'blast:request'; fromPath: string; includeHidden: boolean };
 
 export class BlackboxWebviewPanel {
   public static current: BlackboxWebviewPanel | undefined;
@@ -219,6 +220,23 @@ export class BlackboxWebviewPanel {
             includeHidden: msg.includeHidden,
           });
           this.panel.webview.postMessage({ type: 'trace:result', payload: result });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          this.panel.webview.postMessage({ type: 'engine:error', payload: { message } });
+        }
+        break;
+      }
+      case 'blast:request': {
+        if (!this.currentRoot) {
+          return;
+        }
+        try {
+          const result = await this.engine.traceBlastRadius({
+            rootPath: this.currentRoot,
+            fromPath: msg.fromPath,
+            includeHidden: msg.includeHidden,
+          });
+          this.panel.webview.postMessage({ type: 'blast:result', payload: result });
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           this.panel.webview.postMessage({ type: 'engine:error', payload: { message } });
