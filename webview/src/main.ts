@@ -72,6 +72,7 @@ const toggleFold = document.getElementById('toggle-fold') as HTMLInputElement;
 const toggleHeatmap = document.getElementById('toggle-heatmap') as HTMLInputElement;
 const heatmapLegend = document.getElementById('heatmap-legend')!;
 const toggleHidden = document.getElementById('toggle-hidden') as HTMLInputElement;
+const toggleCardScroll = document.getElementById('toggle-card-scroll') as HTMLInputElement;
 const hiddenToggleLabel = document.getElementById('hidden-toggle-label')!;
 const quickFilterChips = document.getElementById('quick-filter-chips')!;
 const languageFilterChips = document.getElementById('language-filter-chips')!;
@@ -175,7 +176,7 @@ function renderInspector(relativePath: string | null): void {
     { text: node.file.language },
     { text: node.file.category },
     { text: `${node.file.lineCount}L` },
-    { text: `${node.symbols.length} sym` },
+    { text: `${node.symbols.length} exports` },
   ];
   if (node.churnCount > 0) {
     badges.push({ text: `${node.churnCount} commits (30d)` });
@@ -262,13 +263,13 @@ function renderInspector(relativePath: string | null): void {
     inspBody.appendChild(rSec);
   }
 
-  // Symbols section
+  // Exports section
   if (node.symbols.length > 0) {
     const sSec = document.createElement('div');
     sSec.className = 'insp-section';
     const t = document.createElement('div');
     t.className = 'insp-sec-title';
-    t.textContent = `Symbols (${node.symbols.length})`;
+    t.textContent = `Exports (${node.symbols.length})`;
     sSec.appendChild(t);
     for (const sym of node.symbols.slice(0, 20)) {
       const btn = document.createElement('button');
@@ -1044,7 +1045,7 @@ function renderExplodeModal(res: ExplodeResult): void {
 
   const title = document.createElement('span');
   title.className = 'ex-title';
-  title.textContent = `${res.filePath} · ${res.symbols.length} symbols · ${res.edges.length} internal calls`;
+  title.textContent = `${res.filePath} · ${res.symbols.length} exports · ${res.edges.length} internal calls`;
 
   const closeBtn = document.createElement('button');
   closeBtn.textContent = 'Close ×';
@@ -1058,7 +1059,7 @@ function renderExplodeModal(res: ExplodeResult): void {
     const empty = document.createElement('div');
     empty.style.color = '#71717a';
     empty.style.fontSize = '12.5px';
-    empty.textContent = 'No AST symbols extracted for this file.';
+    empty.textContent = 'No exports extracted for this file.';
     body.appendChild(empty);
   } else {
     for (const sym of res.symbols) {
@@ -1327,6 +1328,40 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
+  // Keyboard panning with Arrow keys (Shift for faster movement)
+  if (
+    e.key === 'ArrowUp' ||
+    e.key === 'ArrowDown' ||
+    e.key === 'ArrowLeft' ||
+    e.key === 'ArrowRight'
+  ) {
+    e.preventDefault();
+    const step = e.shiftKey ? 240 : 96;
+    const dx = e.key === 'ArrowLeft' ? step : e.key === 'ArrowRight' ? -step : 0;
+    const dy = e.key === 'ArrowUp' ? step : e.key === 'ArrowDown' ? -step : 0;
+    canvas.panBy(dx, dy);
+    return;
+  }
+
+  // Keyboard node cycling when no modal/popover/menu is open
+  const modalOrPopoverOpen =
+    !promptBackdrop.classList.contains('hidden') ||
+    !explodeModal.classList.contains('hidden') ||
+    menuOpen ||
+    popoverPairs.some(({ panel }) => !panel.classList.contains('hidden'));
+
+  if (e.key === 'Tab' && !modalOrPopoverOpen) {
+    e.preventDefault();
+    canvas.selectNextNode(e.shiftKey ? -1 : 1);
+    return;
+  }
+
+  if (e.key === 'Enter' && selectedInspectPath && !modalOrPopoverOpen) {
+    e.preventDefault();
+    openNodeInNativeEditor(selectedInspectPath);
+    return;
+  }
+
   if (selectedInspectPath && !e.metaKey && !e.ctrlKey && !e.altKey) {
     const k = e.key.toLowerCase();
     if (k === 't') {
@@ -1345,7 +1380,7 @@ window.addEventListener('keydown', (e) => {
       });
       return;
     }
-    if (k === 's') {
+    if (k === 'e') {
       vscode.postMessage({ type: 'symbol:explode', filePath: selectedInspectPath });
       return;
     }
@@ -1383,6 +1418,10 @@ toggleFold.addEventListener('change', () => {
 
 toggleEdges.addEventListener('change', () => {
   canvas.setShowEdges(toggleEdges.checked);
+});
+
+toggleCardScroll.addEventListener('change', () => {
+  canvas.setScrollCardWithoutShift(toggleCardScroll.checked);
 });
 
 function triggerRescan(): void {

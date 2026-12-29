@@ -36,7 +36,51 @@ export const CARD_HEADER_HEIGHT = 40;
 export const CARD_FOOTER_HEIGHT = 26;
 export const CARD_PAD_Y = 12;
 export const CARD_LINE_HEIGHT = 14;
-export const MAX_PREVIEW_LINES = 42;
+export const MAX_PREVIEW_LINES = 60;
+export const CARD_WRAP_CHARS = 62;
+
+/**
+ * Wraps a single source line into visual chunks so code stays readable inside cards
+ * without horizontal clipping.
+ */
+export function wrapCodeLine(line: string, maxChars: number = CARD_WRAP_CHARS): string[] {
+  if (!line || line.length <= maxChars) {
+    return [line];
+  }
+  const chunks: string[] = [];
+  const indentMatch = line.match(/^\s*/);
+  const baseIndent = indentMatch ? indentMatch[0].slice(0, 12) : '';
+  const contIndent = baseIndent.length + 2 < maxChars - 12 ? `${baseIndent}  ` : baseIndent;
+  let remaining = line;
+  let first = true;
+
+  while (remaining.length > 0) {
+    const limit = first ? maxChars : Math.max(20, maxChars - contIndent.length);
+    if (remaining.length <= limit) {
+      chunks.push(first ? remaining : `${contIndent}${remaining}`);
+      break;
+    }
+    // Prefer breaking at whitespace or punctuation for cleaner visual wrap
+    let breakAt = limit;
+    const window = remaining.slice(0, limit + 1);
+    const softIdx = Math.max(
+      window.lastIndexOf(' '),
+      window.lastIndexOf(','),
+      window.lastIndexOf('('),
+      window.lastIndexOf(';'),
+      window.lastIndexOf('.')
+    );
+    if (softIdx >= Math.floor(limit * 0.45)) {
+      breakAt = softIdx + 1;
+    }
+    const piece = remaining.slice(0, breakAt).trimEnd();
+    chunks.push(first ? piece : `${contIndent}${piece.trimStart()}`);
+    remaining = remaining.slice(breakAt);
+    first = false;
+  }
+
+  return chunks;
+}
 
 const COLUMN_GAP_X = 116;
 const ROW_GAP_Y = 42;
@@ -47,10 +91,19 @@ const SECTION_GAP_X = 64;
 const SECTION_GAP_Y = 64;
 
 function measureCardHeight(node: GraphNode): number {
-  const lineCount = Math.max(
-    4,
-    Math.min(MAX_PREVIEW_LINES, node.previewLines.length || node.file.lineCount || 8)
-  );
+  let visualLines = 0;
+  if (node.previewLines.length > 0) {
+    for (const line of node.previewLines) {
+      visualLines += wrapCodeLine(line).length;
+      if (visualLines >= MAX_PREVIEW_LINES) {
+        visualLines = MAX_PREVIEW_LINES;
+        break;
+      }
+    }
+  } else {
+    visualLines = node.file.lineCount || 8;
+  }
+  const lineCount = Math.max(4, Math.min(MAX_PREVIEW_LINES, visualLines));
   return Math.round(
     CARD_HEADER_HEIGHT + CARD_PAD_Y * 2 + lineCount * CARD_LINE_HEIGHT + CARD_FOOTER_HEIGHT
   );
