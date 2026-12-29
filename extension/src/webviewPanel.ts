@@ -6,6 +6,7 @@ import { DocumentSyncManager } from './documentSync';
 import { DiagnosticsBridge } from './diagnosticsBridge';
 import { WorkspaceMetadataStore } from './workspaceState';
 import { RuntimeTelemetryServer } from './runtimeServer';
+import { resolveSymbolLinks } from './lspBridge';
 
 type WebviewMessage =
   | { type: 'webview:ready' }
@@ -22,6 +23,7 @@ type WebviewMessage =
   | { type: 'flow:save'; name: string; fromPath: string; mode: 'forward' | 'blast' }
   | { type: 'flow:delete'; name: string }
   | { type: 'note:set'; relativePath: string; note: string }
+  | { type: 'lsp:symbolLinks'; relativePath: string; line: number; symbolName: string }
   | { type: 'runtime:toggle'; enabled: boolean };
 
 export class BlackboxWebviewPanel {
@@ -323,6 +325,19 @@ export class BlackboxWebviewPanel {
       case 'note:set': {
         const updated = this.metadataStore.setNote(msg.relativePath, msg.note);
         this.panel.webview.postMessage({ type: 'workspace:metadata', payload: updated });
+        break;
+      }
+      case 'lsp:symbolLinks': {
+        if (!this.currentRoot) {
+          return;
+        }
+        const payload = await resolveSymbolLinks(
+          this.currentRoot,
+          msg.relativePath,
+          msg.line,
+          msg.symbolName
+        );
+        this.panel.webview.postMessage({ type: 'lsp:linksResult', payload });
         break;
       }
       case 'runtime:toggle': {

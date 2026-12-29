@@ -226,6 +226,19 @@ export interface RuntimeStatusPayload {
   port: number;
 }
 
+export interface LspSymbolLink {
+  targetPath: string;
+  targetLine: number;
+  kind: 'definition' | 'reference';
+}
+
+export interface LspLinksResult {
+  sourcePath: string;
+  sourceLine: number;
+  symbolName: string;
+  links: LspSymbolLink[];
+}
+
 export type HostMessage =
   | { type: 'engine:status'; payload: PingResult }
   | { type: 'repo:graphResult'; payload: GraphResult }
@@ -242,5 +255,6 @@ export type HostMessage =
   | { type: 'file:saved'; payload: { relativePath: string } }
   | { type: 'graph:stale'; payload: { reason: 'create' | 'delete'; relativePath: string } }
   | { type: 'editor:active'; payload: { relativePath: string } }
+  | { type: 'lsp:linksResult'; payload: LspLinksResult }
   | { type: 'canvas:restoreCamera' }
   | { type: 'engine:error'; payload: { message: string } };

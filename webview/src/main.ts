@@ -276,7 +276,16 @@ function renderInspector(relativePath: string | null): void {
       btn.type = 'button';
       btn.className = 'insp-row-btn';
       btn.textContent = `${sym.exported ? 'export ' : ''}${sym.kind} ${sym.name} (L${sym.startLine})`;
-      btn.addEventListener('click', () => openNodeInNativeEditor(relativePath, sym.startLine));
+      btn.title = 'Click to show cross-file LSP references · Double-click to open';
+      btn.addEventListener('click', () => {
+        vscode.postMessage({
+          type: 'lsp:symbolLinks',
+          relativePath,
+          line: sym.startLine,
+          symbolName: sym.name,
+        });
+      });
+      btn.addEventListener('dblclick', () => openNodeInNativeEditor(relativePath, sym.startLine));
       sSec.appendChild(btn);
     }
     inspBody.appendChild(sSec);
@@ -1241,6 +1250,18 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       }
       break;
     }
+    case 'lsp:linksResult': {
+      const { sourcePath, sourceLine, symbolName, links } = msg.payload;
+      canvas.setLspLinks(sourcePath, sourceLine, links);
+      if (links.length === 0) {
+        showToast(`No cross-file LSP references found for ${symbolName}`, 'info', 2600);
+      } else {
+        const targets = Array.from(new Set([sourcePath, ...links.map((l) => l.targetPath)]));
+        canvas.fitPaths(targets);
+        showToast(`${links.length} LSP links for ${symbolName}`, 'info', 2600);
+      }
+      break;
+    }
     case 'canvas:restoreCamera': {
       if (isTransitioningToEditor) {
         clearTransitionState();
@@ -1306,6 +1327,8 @@ window.addEventListener('keydown', (e) => {
       explodeModal.classList.add('hidden');
     } else if (editors.isOpen()) {
       editors.close();
+    } else if (canvas.hasLspLinks()) {
+      canvas.clearLspLinks();
     } else if (!traceBar.classList.contains('hidden')) {
       traceBar.classList.add('hidden');
       canvas.clearTrace();
