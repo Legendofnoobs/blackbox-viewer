@@ -10,6 +10,8 @@
     <div id="node-actions" class="node-actions hidden">
       <button id="na-trace" type="button" title="Trace forward request flow">Trace ↗</button>
       <button id="na-impact" type="button" title="Reverse Blast Radius impact">Impact</button>
+      <button id="na-explode" type="button" title="Explode file into symbol sub-graph">Explode</button>
+      <button id="na-note" type="button" title="Attach architectural note">Note</button>
       <button id="na-fold" type="button" title="Toggle outline signature fold">{ }</button>
       <button id="na-focus" type="button" title="Isolate direct callers &amp; callees">Focus</button>
       <button id="na-split" type="button" title="Open side-by-side next to canvas">Split</button>
@@ -31,6 +33,9 @@
           placeholder="Search files or symbols… (Enter)"
           autocomplete="off"
         />
+        <select id="flows-select" class="flows-select hidden" title="Jump to a saved flow bookmark">
+          <option value="">Flows…</option>
+        </select>
         <div class="layout-switch" role="group" aria-label="Canvas layout mode">
           <button type="button" data-layout="flow" class="active" title="Left-to-right architectural layers">Flow</button>
           <button type="button" data-layout="groups" title="Grouped by app / folder">Groups</button>
@@ -63,6 +68,7 @@
       </div>
     </header>
 
+    <div id="explode-modal" class="explode-modal hidden"></div>
     <canvas id="minimap" class="minimap" title="Click or drag to navigate"></canvas>
     <div id="edge-pill" class="edge-pill hidden"></div>
     <div id="trace-bar" class="trace-bar hidden"></div>

@@ -4,6 +4,8 @@ import * as path from 'node:path';
 import * as readline from 'node:readline';
 import type {
   BlastRadiusResult,
+  ExplodeParams,
+  ExplodeResult,
   GraphResult,
   JsonRpcResponse,
   PingResult,
@@ -172,6 +174,10 @@ export class EngineClient {
 
   public traceBlastRadius(params: TraceParams): Promise<BlastRadiusResult> {
     return this.request<BlastRadiusResult>('trace/blastRadius', params);
+  }
+
+  public explodeFile(params: ExplodeParams): Promise<ExplodeResult> {
+    return this.request<ExplodeResult>('symbol/explode', params);
   }
 
   public dispose(): void {

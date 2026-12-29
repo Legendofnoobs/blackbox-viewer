@@ -131,6 +131,7 @@ export class BlackboxCanvas {
   private rawEdges: GraphEdge[] = [];
   private layoutMode: LayoutMode = 'flow';
   private routesByFile = new Map<string, HttpEndpoint[]>();
+  private notesByFile = new Map<string, string>();
   private diagnosticsByFile = new Map<string, FileDiagnosticsPayload>();
   private changedLinesByFile = new Map<string, ChangedLine[]>();
   private changedLineTimers = new Map<string, number>();
@@ -434,6 +435,16 @@ export class BlackboxCanvas {
       }
     }
     this.emitMinimap();
+  }
+
+  public setNotes(notes: Record<string, string>): void {
+    this.notesByFile.clear();
+    for (const [k, v] of Object.entries(notes)) {
+      this.notesByFile.set(k, v);
+    }
+    for (const nv of this.nodeViews) {
+      this.rebakeSingleNode(nv.node.data.file.relativePath);
+    }
   }
 
   public setDiagnostics(entries: FileDiagnosticsPayload[]): void {
@@ -939,6 +950,7 @@ export class BlackboxCanvas {
     ctx.fillText(dirDisplay, 51, 29.5);
 
     // Header RIGHT: understated role micro-pill + optional diagnostic badge
+    const noteText = this.notesByFile.get(data.file.relativePath);
     const diag = this.diagnosticsByFile.get(data.file.relativePath);
     const roleText = ROLE_LABELS[data.file.category];
     ctx.font = `700 8.5px ${CODE_FONT}`;
@@ -968,6 +980,20 @@ export class BlackboxCanvas {
       ctx.fillStyle = isErr ? '#f87171' : '#fbbf24';
       ctx.textAlign = 'center';
       ctx.fillText(dLabel, dx + dw / 2, 20.5);
+    }
+
+    if (noteText) {
+      ctx.fillStyle = '#38bdf8';
+      ctx.font = `700 8.5px ${CODE_FONT}`;
+      ctx.textAlign = 'right';
+      ctx.fillText('●NOTE', pillX - (diag ? 46 : 8), 20.5);
+    }
+
+    if (data.summary) {
+      ctx.fillStyle = '#71717a';
+      ctx.font = 'italic 400 9px ui-sans-serif, system-ui, -apple-system, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(data.summary.slice(0, 58), 12, CARD_HEADER_HEIGHT + 5.5);
     }
 
     // Gutter divider hairline

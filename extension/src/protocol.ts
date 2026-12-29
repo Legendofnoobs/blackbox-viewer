@@ -112,6 +112,7 @@ export interface GraphNode {
   isUnreferenced: boolean;
   churnCount: number;
   gitStatus: string | null;
+  summary: string | null;
 }
 
 export interface GraphStats {
@@ -174,6 +175,23 @@ export interface BlastRadiusResult {
   targetPath: string;
   steps: TraceStep[];
   summary: BlastRadiusSummary;
+}
+
+export interface ExplodeParams {
+  rootPath: string;
+  filePath: string;
+}
+
+export interface SymbolEdge {
+  fromSymbol: string;
+  toSymbol: string;
+  line: number;
+}
+
+export interface ExplodeResult {
+  filePath: string;
+  symbols: SymbolInfo[];
+  edges: SymbolEdge[];
 }
 
 export interface JsonRpcResponse<T = unknown> {

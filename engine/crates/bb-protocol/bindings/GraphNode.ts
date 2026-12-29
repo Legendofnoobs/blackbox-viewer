@@ -5,4 +5,4 @@ import type { SymbolInfo } from "./SymbolInfo";
 /**
  * Enriched file node returned as part of `repo/graph`.
  */
-export type GraphNode = { file: ScannedFile, symbols: Array<SymbolInfo>, imports: Array<string>, previewLines: Array<string>, outgoingCount: number, incomingCount: number, inCycle: boolean, isHub: boolean, isUnreferenced: boolean, churnCount: number, gitStatus: string | null, };
+export type GraphNode = { file: ScannedFile, symbols: Array<SymbolInfo>, imports: Array<string>, previewLines: Array<string>, outgoingCount: number, incomingCount: number, inCycle: boolean, isHub: boolean, isUnreferenced: boolean, churnCount: number, gitStatus: string | null, summary: string | null, };

@@ -3,7 +3,13 @@ import { BlackboxCanvas, type ZoomTier } from './canvas';
 import { EditorPortal } from './editorPortal';
 import { CanvasMinimap } from './minimap';
 import type { LayoutMode } from './layout';
-import type { BlastRadiusResult, HostMessage, TraceResult } from './types';
+import type {
+  BlastRadiusResult,
+  ExplodeResult,
+  HostMessage,
+  SavedFlow,
+  TraceResult,
+} from './types';
 
 declare function acquireVsCodeApi(): {
   postMessage: (msg: unknown) => void;
@@ -15,9 +21,13 @@ const canvasRoot = document.getElementById('canvas-root')!;
 const nodeActions = document.getElementById('node-actions')!;
 const naTrace = document.getElementById('na-trace')!;
 const naImpact = document.getElementById('na-impact')!;
+const naExplode = document.getElementById('na-explode')!;
+const naNote = document.getElementById('na-note')!;
 const naFold = document.getElementById('na-fold')!;
 const naFocus = document.getElementById('na-focus')!;
 const naSplit = document.getElementById('na-split')!;
+const flowsSelect = document.getElementById('flows-select') as HTMLSelectElement;
+const explodeModal = document.getElementById('explode-modal')!;
 const minimapCanvas = document.getElementById('minimap') as HTMLCanvasElement;
 const toggleChanged = document.getElementById('toggle-changed') as HTMLInputElement;
 const toggleHeatmap = document.getElementById('toggle-heatmap') as HTMLInputElement;
@@ -38,6 +48,8 @@ const btnRescan = document.getElementById('btn-rescan')!;
 const toast = document.getElementById('toast')!;
 
 let latestEditedPath: string | null = null;
+let savedFlows: SavedFlow[] = [];
+let notesMap: Record<string, string> = {};
 
 const editors = new EditorPortal(editorPortalRoot, {
   onEdit: (relativePath, content) => {
@@ -163,6 +175,26 @@ naImpact.addEventListener('click', (e) => {
   });
 });
 
+naExplode.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (!hoveredActionPath) {
+    return;
+  }
+  vscode.postMessage({ type: 'symbol:explode', filePath: hoveredActionPath });
+});
+
+naNote.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (!hoveredActionPath) {
+    return;
+  }
+  const existing = notesMap[hoveredActionPath] ?? '';
+  const next = window.prompt(`Note for ${hoveredActionPath}:`, existing);
+  if (next !== null) {
+    vscode.postMessage({ type: 'note:set', relativePath: hoveredActionPath, note: next });
+  }
+});
+
 naFold.addEventListener('click', (e) => {
   e.stopPropagation();
   if (!hoveredActionPath) {
@@ -228,6 +260,24 @@ function renderTraceBar(trace: TraceResult): void {
     traceBar.appendChild(btn);
   });
 
+  const saveFlowBtn = document.createElement('button');
+  saveFlowBtn.type = 'button';
+  saveFlowBtn.className = 'trace-save';
+  saveFlowBtn.textContent = '★ Save';
+  saveFlowBtn.addEventListener('click', () => {
+    const def = trace.originPath.split('/').pop() ?? 'Flow';
+    const name = window.prompt('Save flow bookmark as:', `${def} Flow`);
+    if (name?.trim()) {
+      vscode.postMessage({
+        type: 'flow:save',
+        name: name.trim(),
+        fromPath: trace.originPath,
+        mode: 'forward',
+      });
+    }
+  });
+  traceBar.appendChild(saveFlowBtn);
+
   const closeBtn = document.createElement('button');
   closeBtn.type = 'button';
   closeBtn.className = 'trace-close';
@@ -277,6 +327,24 @@ function renderBlastBar(blast: BlastRadiusResult): void {
     traceBar.appendChild(btn);
   });
 
+  const saveBlastBtn = document.createElement('button');
+  saveBlastBtn.type = 'button';
+  saveBlastBtn.className = 'trace-save';
+  saveBlastBtn.textContent = '★ Save';
+  saveBlastBtn.addEventListener('click', () => {
+    const def = blast.targetPath.split('/').pop() ?? 'Impact';
+    const name = window.prompt('Save impact bookmark as:', `${def} Impact`);
+    if (name?.trim()) {
+      vscode.postMessage({
+        type: 'flow:save',
+        name: name.trim(),
+        fromPath: blast.targetPath,
+        mode: 'blast',
+      });
+    }
+  });
+  traceBar.appendChild(saveBlastBtn);
+
   const closeBtn = document.createElement('button');
   closeBtn.type = 'button';
   closeBtn.className = 'trace-close';
@@ -288,6 +356,78 @@ function renderBlastBar(blast: BlastRadiusResult): void {
   traceBar.appendChild(closeBtn);
   traceBar.classList.remove('hidden');
 }
+
+function renderExplodeModal(res: ExplodeResult): void {
+  explodeModal.innerHTML = '';
+  const header = document.createElement('div');
+  header.className = 'ex-header';
+
+  const title = document.createElement('span');
+  title.className = 'ex-title';
+  title.textContent = `EXPLODE: ${res.filePath}  (${res.symbols.length} symbols · ${res.edges.length} internal calls)`;
+
+  const closeBtn = document.createElement('button');
+  closeBtn.textContent = 'Collapse ×';
+  closeBtn.addEventListener('click', () => explodeModal.classList.add('hidden'));
+  header.append(title, closeBtn);
+
+  const body = document.createElement('div');
+  body.className = 'ex-body';
+
+  for (const sym of res.symbols) {
+    const card = document.createElement('div');
+    card.className = 'ex-sym-card';
+    const callsOut = res.edges.filter((e) => e.fromSymbol === sym.name).map((e) => e.toSymbol);
+
+    const kind = document.createElement('div');
+    kind.className = 'ex-sym-kind';
+    kind.textContent = `${sym.kind}${sym.exported ? ' · export' : ''} · L${sym.startLine}`;
+
+    const name = document.createElement('div');
+    name.className = 'ex-sym-name';
+    name.textContent = sym.name;
+
+    const meta = document.createElement('div');
+    meta.className = 'ex-sym-meta';
+    meta.textContent = callsOut.length > 0 ? `→ calls: ${callsOut.join(', ')}` : 'leaf symbol';
+
+    card.append(kind, name, meta);
+    card.addEventListener('click', () => {
+      explodeModal.classList.add('hidden');
+      openNodeInNativeEditor(res.filePath, sym.startLine);
+    });
+    body.appendChild(card);
+  }
+
+  explodeModal.append(header, body);
+  explodeModal.classList.remove('hidden');
+}
+
+function renderFlowsSelect(flows: SavedFlow[]): void {
+  savedFlows = flows;
+  flowsSelect.innerHTML = '<option value="">Flows…</option>';
+  flows.forEach((f, idx) => {
+    const opt = document.createElement('option');
+    opt.value = String(idx);
+    opt.textContent = `★ ${f.name}`;
+    flowsSelect.appendChild(opt);
+  });
+  flowsSelect.classList.toggle('hidden', flows.length === 0);
+}
+
+flowsSelect.addEventListener('change', () => {
+  const idx = Number(flowsSelect.value);
+  const flow = savedFlows[idx];
+  flowsSelect.value = '';
+  if (!flow) {
+    return;
+  }
+  vscode.postMessage({
+    type: flow.mode === 'blast' ? 'blast:request' : 'trace:request',
+    fromPath: flow.fromPath,
+    includeHidden: toggleHidden.checked,
+  });
+});
 
 window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
   const msg = event.data;
@@ -336,6 +476,16 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
     }
     case 'blast:result': {
       renderBlastBar(msg.payload);
+      break;
+    }
+    case 'symbol:exploded': {
+      renderExplodeModal(msg.payload);
+      break;
+    }
+    case 'workspace:metadata': {
+      notesMap = msg.payload.notes ?? {};
+      canvas.setNotes(notesMap);
+      renderFlowsSelect(msg.payload.savedFlows ?? []);
       break;
     }
     case 'canvas:restoreCamera': {

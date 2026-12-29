@@ -475,3 +475,98 @@ button:hover {
   cursor: crosshair;
   z-index: 14;
 }
+
+.flows-select {
+  background: #0d0d11;
+  color: #fbbf24;
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  border-radius: 6px;
+  padding: 3px 8px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.trace-save {
+  margin-left: 6px;
+  padding: 2px 8px;
+  font-size: 11px;
+  color: #fbbf24;
+  border-color: rgba(251, 191, 36, 0.4);
+  background: rgba(251, 191, 36, 0.12);
+}
+
+.explode-modal {
+  position: fixed;
+  inset: 66px 28px 28px;
+  border-radius: 12px;
+  background: rgba(13, 13, 17, 0.96);
+  border: 1px solid #2e2e38;
+  box-shadow: 0 28px 72px rgba(0, 0, 0, 0.72);
+  backdrop-filter: blur(12px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  z-index: 24;
+}
+
+.ex-header {
+  height: 40px;
+  padding: 0 14px;
+  background: #141419;
+  border-bottom: 1px solid #232329;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ex-title {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #e4e4e7;
+}
+
+.ex-body {
+  flex: 1;
+  padding: 18px;
+  overflow: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 14px;
+}
+
+.ex-sym-card {
+  width: 240px;
+  padding: 12px;
+  border-radius: 8px;
+  background: #141419;
+  border: 1px solid #282832;
+  cursor: pointer;
+}
+
+.ex-sym-card:hover {
+  border-color: #38bdf8;
+}
+
+.ex-sym-kind {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 9.5px;
+  text-transform: uppercase;
+  color: #71717a;
+}
+
+.ex-sym-name {
+  margin-top: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #f4f4f5;
+}
+
+.ex-sym-meta {
+  margin-top: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  color: #38bdf8;
+}
