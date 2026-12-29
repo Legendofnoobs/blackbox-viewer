@@ -122,6 +122,7 @@ export class BlackboxCanvas {
   private shadowLayer = new Graphics();
   private edgeLayer = new Graphics();
   private activeEdgeLayer = new Graphics();
+  private lspEdgeLayer = new Graphics();
   private hoverLineLayer = new Graphics();
   private pulseLayer = new Graphics();
   private nodeLayer = new Container();
@@ -159,6 +160,11 @@ export class BlackboxCanvas {
   private lastTapAt = 0;
   private lastTapPath: string | null = null;
   private focusedNeighborPath: string | null = null;
+  private lspOverlay: {
+    sourcePath: string;
+    sourceLine: number;
+    links: { targetPath: string; targetLine: number; kind: 'definition' | 'reference' }[];
+  } | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private tracedPaths = new Set<string>();
   private traceMode: 'forward' | 'blast' = 'forward';
@@ -208,6 +214,7 @@ export class BlackboxCanvas {
       this.nodeLayer,
       this.hoverLineLayer,
       this.activeEdgeLayer,
+      this.lspEdgeLayer,
       this.pulseLayer
     );
     this.app.stage.addChild(this.world);
@@ -584,6 +591,72 @@ export class BlackboxCanvas {
   public setHeatmapMode(enabled: boolean): void {
     this.heatmapMode = enabled;
     this.applyHighlightState();
+  }
+
+  public setLspLinks(
+    sourcePath: string,
+    sourceLine: number,
+    links: { targetPath: string; targetLine: number; kind: 'definition' | 'reference' }[]
+  ): void {
+    this.lspOverlay = { sourcePath, sourceLine, links };
+    this.redrawLspEdges();
+  }
+
+  public clearLspLinks(): void {
+    if (!this.lspOverlay) {
+      return;
+    }
+    this.lspOverlay = null;
+    this.lspEdgeLayer.clear();
+  }
+
+  public hasLspLinks(): boolean {
+    return this.lspOverlay !== null && this.lspOverlay.links.length > 0;
+  }
+
+  private redrawLspEdges(): void {
+    this.lspEdgeLayer.clear();
+    if (!this.layout || !this.lspOverlay) {
+      return;
+    }
+    const src = this.layout.nodeByPath.get(this.lspOverlay.sourcePath);
+    if (!src) {
+      return;
+    }
+    const srcY = Math.min(
+      src.y + src.height - CARD_FOOTER_HEIGHT - 8,
+      src.y + CARD_HEADER_HEIGHT + CARD_PAD_Y + (Math.min(this.lspOverlay.sourceLine, MAX_PREVIEW_LINES) - 0.5) * CARD_LINE_HEIGHT
+    );
+
+    for (const link of this.lspOverlay.links) {
+      const dst = this.layout.nodeByPath.get(link.targetPath);
+      if (!dst || link.targetPath === this.lspOverlay.sourcePath) {
+        continue;
+      }
+      const dstY = Math.min(
+        dst.y + dst.height - CARD_FOOTER_HEIGHT - 8,
+        dst.y + CARD_HEADER_HEIGHT + CARD_PAD_Y + (Math.min(link.targetLine, MAX_PREVIEW_LINES) - 0.5) * CARD_LINE_HEIGHT
+      );
+      const goingRight = dst.x + dst.width / 2 >= src.x + src.width / 2;
+      const x1 = goingRight ? src.x + src.width : src.x;
+      const x2 = goingRight ? dst.x : dst.x + dst.width;
+      const curve = Math.max(60, Math.abs(x2 - x1) * 0.45);
+      const cx1 = goingRight ? x1 + curve : x1 - curve;
+      const cx2 = goingRight ? x2 - curve : x2 + curve;
+      const color = link.kind === 'definition' ? 0x4cc38a : 0xa78bfa;
+
+      // Dashed bezier wire rendered via sampled segments
+      const steps = 18;
+      for (let i = 0; i < steps; i += 2) {
+        const p0 = evalCubicBezier(i / steps, x1, srcY, cx1, srcY, cx2, dstY, x2, dstY);
+        const p1 = evalCubicBezier(Math.min(1, (i + 1.2) / steps), x1, srcY, cx1, srcY, cx2, dstY, x2, dstY);
+        this.lspEdgeLayer.moveTo(p0.x, p0.y);
+        this.lspEdgeLayer.lineTo(p1.x, p1.y);
+      }
+      this.lspEdgeLayer.stroke({ color, width: 2, alpha: 0.92 });
+      this.lspEdgeLayer.circle(x2, dstY, 3.5);
+      this.lspEdgeLayer.fill({ color, alpha: 0.95 });
+    }
   }
 
   public clearTrace(): void {
@@ -1865,6 +1938,7 @@ export class BlackboxCanvas {
   private redrawEdges(): void {
     this.edgeLayer.clear();
     this.activeEdgeLayer.clear();
+    this.redrawLspEdges();
     if (!this.layout || !this.showEdges) {
       return;
     }
