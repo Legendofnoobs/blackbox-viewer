@@ -1,0 +1,37 @@
+{
+  "name": "blackbox-viewer-extension",
+  "displayName": "Blackbox Viewer",
+  "description": "Rust-powered multi-language code canvas that eliminates the black box in AI-accelerated development.",
+  "version": "0.1.0",
+  "publisher": "blackbox-viewer",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Visualization",
+    "Other"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onCommand:blackbox.openCanvas"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "blackbox.openCanvas",
+        "title": "Blackbox: Open Canvas"
+      }
+    ]
+  },
+  "scripts": {
+    "build": "esbuild src/extension.ts --bundle --platform=node --external:vscode --format=cjs --outfile=dist/extension.js --sourcemap",
+    "watch": "esbuild src/extension.ts --bundle --platform=node --external:vscode --format=cjs --outfile=dist/extension.js --sourcemap --watch",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.7.0"
+  }
+}

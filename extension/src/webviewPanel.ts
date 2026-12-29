@@ -1,0 +1,160 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import * as vscode from 'vscode';
+import type { EngineClient } from './engineClient';
+
+type WebviewMessage =
+  | { type: 'webview:ready' }
+  | { type: 'repo:rescan'; includeHidden: boolean }
+  | { type: 'file:open'; relativePath: string };
+
+export class BlackboxWebviewPanel {
+  public static current: BlackboxWebviewPanel | undefined;
+
+  private readonly panel: vscode.WebviewPanel;
+  private readonly disposables: vscode.Disposable[] = [];
+  private currentRoot: string;
+
+  public static createOrShow(
+    context: vscode.ExtensionContext,
+    engine: EngineClient,
+    output: vscode.OutputChannel
+  ): void {
+    const column = vscode.window.activeTextEditor?.viewColumn ?? vscode.ViewColumn.One;
+
+    if (BlackboxWebviewPanel.current) {
+      BlackboxWebviewPanel.current.panel.reveal(column);
+      return;
+    }
+
+    const webviewDist = vscode.Uri.joinPath(context.extensionUri, '..', 'webview', 'dist');
+    const panel = vscode.window.createWebviewPanel(
+      'blackboxCanvas',
+      'Blackbox Canvas',
+      column,
+      {
+        enableScripts: true,
+        retainContextWhenHidden: true,
+        localResourceRoots: [webviewDist],
+      }
+    );
+
+    BlackboxWebviewPanel.current = new BlackboxWebviewPanel(panel, webviewDist, engine, output);
+  }
+
+  private constructor(
+    panel: vscode.WebviewPanel,
+    private readonly webviewDist: vscode.Uri,
+    private readonly engine: EngineClient,
+    private readonly output: vscode.OutputChannel
+  ) {
+    this.panel = panel;
+    this.currentRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '';
+
+    this.panel.webview.html = this.getHtml();
+
+    this.panel.onDidDispose(() => this.dispose(), null, this.disposables);
+    this.panel.webview.onDidReceiveMessage(
+      (msg: WebviewMessage) => this.handleMessage(msg),
+      null,
+      this.disposables
+    );
+  }
+
+  private async handleMessage(msg: WebviewMessage): Promise<void> {
+    switch (msg.type) {
+      case 'webview:ready': {
+        await this.pingAndScan(false);
+        break;
+      }
+      case 'repo:rescan': {
+        await this.scan(msg.includeHidden);
+        break;
+      }
+      case 'file:open': {
+        if (!this.currentRoot) {
+          return;
+        }
+        const target = path.join(this.currentRoot, msg.relativePath);
+        const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(target));
+        await vscode.window.showTextDocument(doc, vscode.ViewColumn.Beside);
+        break;
+      }
+    }
+  }
+
+  private async pingAndScan(includeHidden: boolean): Promise<void> {
+    try {
+      const ping = await this.engine.ping();
+      this.panel.webview.postMessage({ type: 'engine:status', payload: ping });
+      await this.scan(includeHidden);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.output.appendLine(`[Blackbox] Error: ${message}`);
+      this.panel.webview.postMessage({ type: 'engine:error', payload: { message } });
+    }
+  }
+
+  private async scan(includeHidden: boolean): Promise<void> {
+    this.currentRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '';
+    if (!this.currentRoot) {
+      this.panel.webview.postMessage({
+        type: 'engine:error',
+        payload: { message: 'Open a folder/workspace in VS Code to scan it on the canvas.' },
+      });
+      return;
+    }
+
+    try {
+      const result = await this.engine.scanRepository({
+        rootPath: this.currentRoot,
+        includeHidden,
+      });
+      this.panel.webview.postMessage({ type: 'repo:scanResult', payload: result });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.output.appendLine(`[Blackbox] Scan failed: ${message}`);
+      this.panel.webview.postMessage({ type: 'engine:error', payload: { message } });
+    }
+  }
+
+  private getHtml(): string {
+    const indexPath = path.join(this.webviewDist.fsPath, 'index.html');
+    if (!fs.existsSync(indexPath)) {
+      return `<!DOCTYPE html><html><body style="background:#0d1117;color:#e6edf3;font-family:sans-serif;padding:24px;">
+        <h2>Blackbox Webview not built</h2>
+        <p>Run <code>pnpm build:webview</code> to compile the PixiJS canvas bundle.</p>
+      </body></html>`;
+    }
+
+    let html = fs.readFileSync(indexPath, 'utf8');
+    const webview = this.panel.webview;
+
+    html = html.replace(/(src|href)="\.\/([^"]+)"/g, (_match, attr: string, assetPath: string) => {
+      const uri = webview.asWebviewUri(vscode.Uri.joinPath(this.webviewDist, assetPath));
+      return `${attr}="${uri.toString()}"`;
+    });
+
+    const csp = [
+      `default-src 'none'`,
+      `img-src ${webview.cspSource} data: blob:`,
+      `style-src ${webview.cspSource} 'unsafe-inline'`,
+      `script-src ${webview.cspSource} 'unsafe-eval'`,
+      `font-src ${webview.cspSource} data:`,
+    ].join('; ');
+
+    html = html.replace(
+      '<head>',
+      `<head>\n    <meta http-equiv="Content-Security-Policy" content="${csp}">`
+    );
+
+    return html;
+  }
+
+  public dispose(): void {
+    BlackboxWebviewPanel.current = undefined;
+    while (this.disposables.length) {
+      this.disposables.pop()?.dispose();
+    }
+  }
+}
