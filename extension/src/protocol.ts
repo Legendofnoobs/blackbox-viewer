@@ -58,6 +58,13 @@ export interface ScanResult {
   rootPath: string;
   files: ScannedFile[];
   stats: ScanStats;
+  warnings?: string[];
+}
+
+export interface FileMutationParams {
+  rootPath: string;
+  filePath: string;
+  includeHidden: boolean;
 }
 
 export interface ScanParams {
@@ -134,6 +141,7 @@ export interface GraphResult {
   edges: GraphEdge[];
   routes: HttpEndpoint[];
   stats: GraphStats;
+  warnings?: string[];
 }
 
 export type RouteMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'ANY';

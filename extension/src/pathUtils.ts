@@ -1,3 +1,4 @@
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 const NOISE_DIRS = new Set([
@@ -21,7 +22,26 @@ const NOISE_DIRS = new Set([
   '.pnpm-store',
   '.idea',
   '.vscode-test',
+  'vendor',
+  '.gradle',
+  'pods',
+  '.terraform',
+  '.svelte-kit',
+  '.angular',
+  '.dart_tool',
+  'bin',
+  'obj',
 ]);
+
+/**
+ * Normalizes Windows drive letter casing (`c:\` -> `C:\`) so strict comparisons match.
+ */
+export function normalizePathCase(p: string): string {
+  if (/^[a-z]:[\\/]/.test(p)) {
+    return p[0].toUpperCase() + p.slice(1);
+  }
+  return p;
+}
 
 /**
  * Checks whether a workspace-relative POSIX path points inside a known noise directory.
@@ -45,7 +65,7 @@ export function toRelativePosix(rootPath: string, fsPath: string): string | null
   if (!rootPath || !fsPath) {
     return null;
   }
-  const rel = path.relative(rootPath, fsPath);
+  const rel = path.relative(normalizePathCase(rootPath), normalizePathCase(fsPath));
   if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
     return null;
   }
@@ -54,7 +74,7 @@ export function toRelativePosix(rootPath: string, fsPath: string): string | null
 
 /**
  * Resolves a workspace-relative path safely within `rootPath`.
- * Rejects absolute paths, null bytes, empty strings, and `..` traversal escaping the root.
+ * Rejects absolute paths, null bytes, empty strings, `..` traversal, and symlinks escaping root.
  */
 export function resolveWithinRoot(rootPath: string, relativePath: string): string | null {
   if (!rootPath || !relativePath || relativePath.includes('\0')) {
@@ -69,5 +89,15 @@ export function resolveWithinRoot(rootPath: string, relativePath: string): strin
   if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
     return null;
   }
-  return resolvedTarget;
+  try {
+    const realRoot = fs.realpathSync(resolvedRoot);
+    const realTarget = fs.realpathSync(resolvedTarget);
+    const realRel = path.relative(realRoot, realTarget);
+    if (!realRel || realRel === '..' || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel)) {
+      return null;
+    }
+    return realTarget;
+  } catch {
+    return null;
+  }
 }

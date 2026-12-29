@@ -116,6 +116,7 @@ export class BlackboxMcpServer implements vscode.Disposable {
   private boundPort = DEFAULT_MCP_PORT;
   private startPromise: Promise<number> | null = null;
   private readonly authToken = crypto.randomBytes(24).toString('hex');
+  private readonly sessionId = crypto.randomUUID();
 
   constructor(
     private readonly engine: EngineClient,
@@ -222,6 +223,7 @@ export class BlackboxMcpServer implements vscode.Disposable {
                 }
                 const response = await this.handleRpc(rpc.id ?? null, rpc.method ?? '', rpc.params ?? {});
                 if (!res.writableEnded) {
+                  res.setHeader('Mcp-Session-Id', this.sessionId);
                   res.writeHead(200).end(JSON.stringify(response));
                 }
               } catch (err) {
@@ -302,7 +304,27 @@ export class BlackboxMcpServer implements vscode.Disposable {
         };
       case 'tools/call': {
         const toolName = String(params.name ?? '');
-        const args = (params.arguments as Record<string, unknown>) ?? {};
+        const rawArgs = params.arguments;
+        const args =
+          rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
+            ? (rawArgs as Record<string, unknown>)
+            : {};
+        const def = TOOL_DEFINITIONS.find((t) => t.name === toolName);
+        if (def) {
+          const reqKeys = 'required' in def.inputSchema ? (def.inputSchema.required as readonly string[]) : [];
+          for (const k of reqKeys) {
+            if (typeof args[k] !== 'string' && args[k] === undefined) {
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: {
+                  isError: true,
+                  content: [{ type: 'text', text: `Missing required argument: ${k}` }],
+                },
+              };
+            }
+          }
+        }
         try {
           const data = await this.callTool(toolName, args);
           this.hooks.onActivity?.(toolName, String(args.filePath ?? ''));

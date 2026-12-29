@@ -12,6 +12,12 @@
     "Other"
   ],
   "main": "./dist/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "In untrusted workspaces, Blackbox disables localhost runtime/MCP listeners and git history subprocesses."
+    }
+  },
   "activationEvents": [
     "onCommand:blackbox.openCanvas"
   ],

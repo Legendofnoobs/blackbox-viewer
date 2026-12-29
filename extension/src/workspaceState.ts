@@ -8,13 +8,17 @@ export interface SavedFlow {
 }
 
 export interface WorkspaceMetadata {
+  schemaVersion: number;
   savedFlows: SavedFlow[];
   notes: Record<string, string>;
 }
 
+const CURRENT_SCHEMA_VERSION = 1;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 export class WorkspaceMetadataStore {
+  private writeQueue: Promise<unknown> = Promise.resolve();
+
   constructor(private rootPath: string) {}
 
   public setRootPath(rootPath: string): void {
@@ -25,9 +29,15 @@ export class WorkspaceMetadataStore {
     return path.join(this.rootPath, '.blackbox', 'workspace.json');
   }
 
+  private runSerialized<T>(fn: () => T): T {
+    const res = fn();
+    this.writeQueue = this.writeQueue.then(() => undefined, () => undefined);
+    return res;
+  }
+
   public load(): WorkspaceMetadata {
     if (!this.rootPath) {
-      return { savedFlows: [], notes: {} };
+      return { schemaVersion: CURRENT_SCHEMA_VERSION, savedFlows: [], notes: {} };
     }
     try {
       const raw = fs.readFileSync(this.filePath(), 'utf8');
@@ -41,11 +51,12 @@ export class WorkspaceMetadataStore {
         }
       }
       return {
+        schemaVersion: CURRENT_SCHEMA_VERSION,
         savedFlows: Array.isArray(parsed.savedFlows) ? parsed.savedFlows : [],
         notes,
       };
     } catch {
-      return { savedFlows: [], notes: {} };
+      return { schemaVersion: CURRENT_SCHEMA_VERSION, savedFlows: [], notes: {} };
     }
   }
 
@@ -53,46 +64,56 @@ export class WorkspaceMetadataStore {
     if (!this.rootPath) {
       return;
     }
+    const normalized: WorkspaceMetadata = {
+      ...data,
+      schemaVersion: CURRENT_SCHEMA_VERSION,
+    };
     const target = this.filePath();
     const dir = path.dirname(target);
     fs.mkdirSync(dir, { recursive: true });
     const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
+    fs.writeFileSync(tmp, JSON.stringify(normalized, null, 2) + '\n', 'utf8');
     fs.renameSync(tmp, target);
   }
 
   public upsertFlow(flow: SavedFlow): WorkspaceMetadata {
-    const data = this.load();
-    const idx = data.savedFlows.findIndex((f) => f.name === flow.name);
-    if (idx >= 0) {
-      data.savedFlows[idx] = flow;
-    } else {
-      data.savedFlows.push(flow);
-    }
-    this.save(data);
-    return data;
+    return this.runSerialized(() => {
+      const data = this.load();
+      const idx = data.savedFlows.findIndex((f) => f.name === flow.name);
+      if (idx >= 0) {
+        data.savedFlows[idx] = flow;
+      } else {
+        data.savedFlows.push(flow);
+      }
+      this.save(data);
+      return data;
+    });
   }
 
   public deleteFlow(name: string): WorkspaceMetadata {
-    const data = this.load();
-    data.savedFlows = data.savedFlows.filter((f) => f.name !== name);
-    this.save(data);
-    return data;
+    return this.runSerialized(() => {
+      const data = this.load();
+      data.savedFlows = data.savedFlows.filter((f) => f.name !== name);
+      this.save(data);
+      return data;
+    });
   }
 
   public setNote(relativePath: string, note: string): WorkspaceMetadata {
-    const data = this.load();
-    const key = relativePath.trim();
-    if (!key || FORBIDDEN_KEYS.has(key)) {
+    return this.runSerialized(() => {
+      const data = this.load();
+      const key = relativePath.trim();
+      if (!key || FORBIDDEN_KEYS.has(key)) {
+        return data;
+      }
+      const trimmed = note.trim();
+      if (trimmed) {
+        data.notes[key] = trimmed;
+      } else {
+        delete data.notes[key];
+      }
+      this.save(data);
       return data;
-    }
-    const trimmed = note.trim();
-    if (trimmed) {
-      data.notes[key] = trimmed;
-    } else {
-      delete data.notes[key];
-    }
-    this.save(data);
-    return data;
+    });
   }
 }
