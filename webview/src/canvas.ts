@@ -22,6 +22,7 @@ export interface ScreenRect {
 
 export interface CanvasCallbacks {
   onOpenFile: (relativePath: string, originRect: ScreenRect) => void;
+  onHoverFile?: (relativePath: string) => void;
   onZoomChange: (zoom: number, tier: ZoomTier) => void;
 }
 
@@ -492,6 +493,7 @@ export class BlackboxCanvas {
 
     container.on('pointerover', () => {
       this.hoveredPath = data.file.relativePath;
+      this.callbacks.onHoverFile?.(data.file.relativePath);
       this.applyHighlightState();
       this.redrawEdges();
     });

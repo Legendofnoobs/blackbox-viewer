@@ -19,9 +19,39 @@
     "commands": [
       {
         "command": "blackbox.openCanvas",
-        "title": "Blackbox: Open Canvas"
+        "title": "Blackbox: Open Canvas",
+        "icon": "$(graph)"
+      },
+      {
+        "command": "blackbox.backToCanvas",
+        "title": "Blackbox: Back to Canvas",
+        "icon": "$(arrow-left)"
+      },
+      {
+        "command": "blackbox.traceActiveFile",
+        "title": "Blackbox: Trace Request Flow",
+        "icon": "$(type-hierarchy-sub)"
       }
     ],
+    "keybindings": [
+      {
+        "command": "blackbox.backToCanvas",
+        "key": "ctrl+alt+b",
+        "mac": "cmd+alt+b"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "blackbox.traceActiveFile",
+          "group": "navigation@1"
+        },
+        {
+          "command": "blackbox.backToCanvas",
+          "group": "navigation@2"
+        }
+      ]
+    },
     "configuration": {
       "title": "Blackbox Viewer",
       "properties": {

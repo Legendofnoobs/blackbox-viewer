@@ -13,6 +13,17 @@ body,
   background: #070709;
   color: #e4e4e7;
   font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+  transition: opacity 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+body.transitioning-to-editor #canvas-root,
+body.transitioning-to-editor #hud-top,
+body.transitioning-to-editor #trace-bar {
+  opacity: 0;
+}
+
+#hud-top {
+  transition: opacity 150ms ease-out;
 }
 
 #hud-top {

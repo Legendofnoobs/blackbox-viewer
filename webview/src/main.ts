@@ -49,11 +49,31 @@ const editors = new EditorPortal(editorPortalRoot, {
   },
 });
 
+let transitionTimer: number | null = null;
+const preloadedPaths = new Set<string>();
+
+function openNodeInNativeEditor(relativePath: string): void {
+  if (transitionTimer !== null) {
+    window.clearTimeout(transitionTimer);
+  }
+  canvas.expandToNode(relativePath);
+  document.body.classList.add('transitioning-to-editor');
+  // Open immediately in parallel with the zoom animation so VS Code renders right away
+  transitionTimer = window.setTimeout(() => {
+    vscode.postMessage({ type: 'file:openInPlace', relativePath });
+    transitionTimer = null;
+  }, 60);
+}
+
 const canvas = new BlackboxCanvas(canvasRoot, {
-  onOpenFile: (relativePath, originRect) => {
-    editors.setNextOriginRect(originRect);
-    canvas.expandToNode(relativePath);
-    vscode.postMessage({ type: 'file:read', relativePath });
+  onOpenFile: (relativePath) => {
+    openNodeInNativeEditor(relativePath);
+  },
+  onHoverFile: (relativePath) => {
+    if (!preloadedPaths.has(relativePath)) {
+      preloadedPaths.add(relativePath);
+      vscode.postMessage({ type: 'file:preload', relativePath });
+    }
   },
   onZoomChange: (zoom, tier: ZoomTier) => {
     zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
@@ -155,6 +175,19 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       renderTraceBar(msg.payload);
       break;
     }
+    case 'canvas:restoreCamera': {
+      if (transitionTimer !== null) {
+        window.clearTimeout(transitionTimer);
+        transitionTimer = null;
+      }
+      editors.close();
+      // Reveal canvas cleanly on the next frame while easing the camera back out
+      requestAnimationFrame(() => {
+        document.body.classList.remove('transitioning-to-editor');
+        canvas.restoreCamera();
+      });
+      break;
+    }
     case 'engine:error': {
       showError(msg.payload.message);
       break;
@@ -166,12 +199,7 @@ livePill.addEventListener('click', () => {
   if (!latestEditedPath) {
     return;
   }
-  const rect = canvas.getNodeScreenRect(latestEditedPath);
-  if (rect) {
-    editors.setNextOriginRect(rect);
-  }
-  canvas.expandToNode(latestEditedPath);
-  vscode.postMessage({ type: 'file:read', relativePath: latestEditedPath });
+  openNodeInNativeEditor(latestEditedPath);
 });
 
 editorPortalRoot.addEventListener('click', (e) => {
