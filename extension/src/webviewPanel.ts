@@ -5,6 +5,7 @@ import type { EngineClient } from './engineClient';
 import { DocumentSyncManager } from './documentSync';
 import { DiagnosticsBridge } from './diagnosticsBridge';
 import { WorkspaceMetadataStore } from './workspaceState';
+import { RuntimeTelemetryServer } from './runtimeServer';
 
 type WebviewMessage =
   | { type: 'webview:ready' }
@@ -19,7 +20,8 @@ type WebviewMessage =
   | { type: 'blast:request'; fromPath: string; includeHidden: boolean }
   | { type: 'symbol:explode'; filePath: string }
   | { type: 'flow:save'; name: string; fromPath: string; mode: 'forward' | 'blast' }
-  | { type: 'note:set'; relativePath: string; note: string };
+  | { type: 'note:set'; relativePath: string; note: string }
+  | { type: 'runtime:toggle'; enabled: boolean };
 
 export class BlackboxWebviewPanel {
   public static current: BlackboxWebviewPanel | undefined;
@@ -29,6 +31,7 @@ export class BlackboxWebviewPanel {
   private readonly documentSync: DocumentSyncManager;
   private readonly diagnosticsBridge: DiagnosticsBridge;
   private readonly metadataStore: WorkspaceMetadataStore;
+  private readonly runtimeServer: RuntimeTelemetryServer;
   private currentRoot: string;
 
   public static createOrShow(
@@ -73,7 +76,10 @@ export class BlackboxWebviewPanel {
       this.panel.webview.postMessage(msg);
     });
     this.metadataStore = new WorkspaceMetadataStore(this.currentRoot);
-    this.disposables.push(this.documentSync, this.diagnosticsBridge);
+    this.runtimeServer = new RuntimeTelemetryServer((event) => {
+      this.panel.webview.postMessage({ type: 'runtime:request', payload: event });
+    });
+    this.disposables.push(this.documentSync, this.diagnosticsBridge, this.runtimeServer);
 
     this.panel.webview.html = this.getHtml();
 
@@ -281,6 +287,27 @@ export class BlackboxWebviewPanel {
       case 'note:set': {
         const updated = this.metadataStore.setNote(msg.relativePath, msg.note);
         this.panel.webview.postMessage({ type: 'workspace:metadata', payload: updated });
+        break;
+      }
+      case 'runtime:toggle': {
+        try {
+          if (msg.enabled) {
+            const port = await this.runtimeServer.start(4319);
+            this.panel.webview.postMessage({
+              type: 'runtime:status',
+              payload: { running: true, port },
+            });
+          } else {
+            this.runtimeServer.stop();
+            this.panel.webview.postMessage({
+              type: 'runtime:status',
+              payload: { running: false, port: 4319 },
+            });
+          }
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          this.panel.webview.postMessage({ type: 'engine:error', payload: { message } });
+        }
         break;
       }
     }
