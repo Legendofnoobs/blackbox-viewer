@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { execFile } from 'node:child_process';
 import * as vscode from 'vscode';
 
 export interface ChangedLine {
@@ -93,12 +94,20 @@ export class DocumentSyncManager implements vscode.Disposable {
           return;
         }
         const nextContent = await fs.promises.readFile(uri.fsPath, 'utf8');
-        const prevContent = this.lastSnapshots.get(rel);
+        let prevContent = this.lastSnapshots.get(rel);
         if (prevContent === nextContent) {
           return;
         }
+        if (prevContent === undefined) {
+          prevContent = await this.readGitHead(rel);
+        }
         this.lastSnapshots.set(rel, nextContent);
-        const { addedLines, removedLines, changedLines } = computeLineDiff(prevContent ?? '', nextContent);
+        if (prevContent === undefined) {
+          // No baseline available; avoid faking a full-file diff
+          this.emitLiveEdit(rel, 0, 0, [], 'disk', nextContent);
+          return;
+        }
+        const { addedLines, removedLines, changedLines } = computeLineDiff(prevContent, nextContent);
         this.emitLiveEdit(rel, addedLines, removedLines, changedLines, 'disk', nextContent);
       } catch {
         // Ignore transient or deleted files
@@ -153,18 +162,42 @@ export class DocumentSyncManager implements vscode.Disposable {
 
     this.applyingFromCanvas.add(relativePath);
     try {
-      const fullRange = new vscode.Range(
-        doc.positionAt(0),
-        doc.positionAt(currentText.length)
+      const { start, oldEnd, insertText } = computeTextPatch(currentText, content);
+      if (start === oldEnd && insertText.length === 0) {
+        return;
+      }
+      const range = new vscode.Range(
+        doc.positionAt(start),
+        doc.positionAt(oldEnd)
       );
       const edit = new vscode.WorkspaceEdit();
-      edit.replace(uri, fullRange, content);
+      edit.replace(uri, range, insertText);
       await vscode.workspace.applyEdit(edit);
       this.lastSnapshots.set(relativePath, content);
     } finally {
       // Clear on next tick so synchronous onDidChangeTextDocument skips echoing
       setTimeout(() => this.applyingFromCanvas.delete(relativePath), 50);
     }
+  }
+
+  private readGitHead(relativePath: string): Promise<string | undefined> {
+    if (!this.rootPath) {
+      return Promise.resolve(undefined);
+    }
+    return new Promise((resolve) => {
+      execFile(
+        'git',
+        ['show', `HEAD:${relativePath}`],
+        { cwd: this.rootPath, maxBuffer: 2 * 1024 * 1024 },
+        (err, stdout) => {
+          if (err) {
+            resolve(undefined);
+          } else {
+            resolve(stdout);
+          }
+        }
+      );
+    });
   }
 
   public async saveFile(relativePath: string): Promise<void> {
@@ -239,4 +272,30 @@ function computeLineDiff(
   }
 
   return { addedLines, removedLines, changedLines };
+}
+
+function computeTextPatch(
+  prev: string,
+  next: string
+): { start: number; oldEnd: number; insertText: string } {
+  const minLen = Math.min(prev.length, next.length);
+  let start = 0;
+  while (start < minLen && prev.charCodeAt(start) === next.charCodeAt(start)) {
+    start++;
+  }
+  let prevEnd = prev.length;
+  let nextEnd = next.length;
+  while (
+    prevEnd > start &&
+    nextEnd > start &&
+    prev.charCodeAt(prevEnd - 1) === next.charCodeAt(nextEnd - 1)
+  ) {
+    prevEnd--;
+    nextEnd--;
+  }
+  return {
+    start,
+    oldEnd: prevEnd,
+    insertText: next.slice(start, nextEnd),
+  };
 }
