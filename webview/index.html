@@ -7,14 +7,17 @@
   </head>
   <body>
     <div id="canvas-root"></div>
-    <div id="node-actions" class="node-actions hidden">
-      <button id="na-trace" type="button" title="Trace forward request flow">Trace ↗</button>
-      <button id="na-impact" type="button" title="Reverse Blast Radius impact">Impact</button>
-      <button id="na-explode" type="button" title="Explode file into symbol sub-graph">Explode</button>
-      <button id="na-note" type="button" title="Attach architectural note">Note</button>
-      <button id="na-fold" type="button" title="Toggle outline signature fold">{ }</button>
-      <button id="na-focus" type="button" title="Isolate direct callers &amp; callees">Focus</button>
-      <button id="na-split" type="button" title="Open side-by-side next to canvas">Split</button>
+    <button id="node-menu-trigger" class="node-menu-trigger hidden" type="button" title="Node actions">⋯</button>
+    <div id="node-actions" class="node-actions-menu hidden" role="menu">
+      <button id="na-trace" type="button" role="menuitem"><span>Trace Flow</span><span class="menu-hint">↗</span></button>
+      <button id="na-impact" type="button" role="menuitem"><span>Blast Radius</span><span class="menu-hint">◂</span></button>
+      <div class="menu-sep"></div>
+      <button id="na-explode" type="button" role="menuitem"><span>Explode Symbols</span><span class="menu-hint">◈</span></button>
+      <button id="na-fold" type="button" role="menuitem"><span>Toggle Fold</span><span class="menu-hint">{ }</span></button>
+      <button id="na-focus" type="button" role="menuitem"><span>Focus Neighbors</span><span class="menu-hint">◎</span></button>
+      <div class="menu-sep"></div>
+      <button id="na-note" type="button" role="menuitem"><span>Edit Note</span><span class="menu-hint">✎</span></button>
+      <button id="na-split" type="button" role="menuitem"><span>Open in Split</span><span class="menu-hint">◫</span></button>
     </div>
     <div id="editor-portal"></div>
 

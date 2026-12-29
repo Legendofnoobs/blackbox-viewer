@@ -350,41 +350,89 @@ button:hover {
   font-size: 12px;
 }
 
-.node-actions {
+.node-menu-trigger {
   position: fixed;
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  border-radius: 6px;
+  background: rgba(24, 24, 30, 0.94);
+  border: 1px solid #32323d;
+  color: #e4e4e7;
+  font-size: 14px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+  cursor: pointer;
+  z-index: 16;
+}
+
+.node-menu-trigger:hover {
+  background: #2b2b36;
+  border-color: #464655;
+}
+
+.node-actions-menu {
+  position: fixed;
+  min-width: 176px;
+  display: flex;
+  flex-direction: column;
+  padding: 5px;
+  border-radius: 9px;
+  background: rgba(18, 18, 23, 0.96);
+  border: 1px solid #2d2d38;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65);
+  backdrop-filter: blur(12px);
+  z-index: 17;
+}
+
+.node-actions-menu button {
+  width: 100%;
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 3px;
-  border-radius: 7px;
-  background: rgba(20, 20, 25, 0.94);
-  border: 1px solid #2e2e38;
-  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.55);
-  backdrop-filter: blur(8px);
-  z-index: 15;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 9px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #e4e4e7;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
 }
 
-.node-actions button {
-  padding: 2px 7px;
-  font-size: 11px;
-  background: #1b1b22;
-  border-color: #2c2c36;
-  color: #d4d4d8;
+.node-actions-menu button:hover {
+  background: rgba(255, 255, 255, 0.07);
 }
 
-.node-actions button:hover {
-  background: #272731;
-  color: #f4f4f5;
-}
-
-.node-actions #na-trace {
+.node-actions-menu #na-trace:hover {
   color: #38bdf8;
-  border-color: rgba(56, 189, 248, 0.35);
+  background: rgba(56, 189, 248, 0.12);
 }
 
-.node-actions #na-impact {
+.node-actions-menu #na-impact:hover {
   color: #fb7185;
-  border-color: rgba(251, 113, 133, 0.38);
+  background: rgba(251, 113, 133, 0.12);
+}
+
+.node-actions-menu #na-focus.active {
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.12);
+}
+
+.menu-hint {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  color: #71717a;
+}
+
+.menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: #262630;
 }
 
 .trace-step.impact-step {
@@ -401,12 +449,6 @@ button:hover {
   padding-right: 8px;
   border-right: 1px solid #334155;
   white-space: nowrap;
-}
-
-.node-actions #na-focus.active {
-  color: #fbbf24;
-  border-color: rgba(251, 191, 36, 0.45);
-  background: rgba(251, 191, 36, 0.14);
 }
 
 .layout-switch {
