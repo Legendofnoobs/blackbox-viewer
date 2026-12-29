@@ -23,6 +23,7 @@ import type {
 } from './types';
 
 export type ZoomTier = 'MACRO' | 'MESO' | 'MICRO';
+export type QuickFilter = 'none' | 'changed' | 'errors' | 'cycles' | 'routes' | 'unused';
 
 export interface ScreenRect {
   left: number;
@@ -150,7 +151,8 @@ export class BlackboxCanvas {
   private focusedNeighborPath: string | null = null;
   private tracedPaths = new Set<string>();
   private traceMode: 'forward' | 'blast' = 'forward';
-  private changedOnly = false;
+  private activeFilter: QuickFilter = 'none';
+  private languageFilter: string | null = null;
   private heatmapMode = false;
   private searchQuery = '';
   private flowPhase = 0;
@@ -297,6 +299,163 @@ export class BlackboxCanvas {
     this.redrawEdges();
   }
 
+  public getSearchMatches(): string[] {
+    if (!this.layout || !this.searchQuery) {
+      return [];
+    }
+    return this.layout.nodes
+      .filter((n) => this.matchesSearch(n.data))
+      .map((n) => n.data.file.relativePath);
+  }
+
+  public focusMatchAt(index: number): string | null {
+    const matches = this.getSearchMatches();
+    if (matches.length === 0) {
+      return null;
+    }
+    const wrapped = ((index % matches.length) + matches.length) % matches.length;
+    const target = matches[wrapped];
+    this.focusNode(target);
+    return target;
+  }
+
+  public setActiveFilter(filter: QuickFilter): void {
+    this.activeFilter = filter;
+    this.applyHighlightState();
+    this.redrawEdges();
+  }
+
+  public setLanguageFilter(language: string | null): void {
+    this.languageFilter = language;
+    this.applyHighlightState();
+    this.redrawEdges();
+  }
+
+  public getHealthCounts(): {
+    errors: number;
+    cycles: number;
+    modified: number;
+    routes: number;
+    unused: number;
+  } {
+    let errors = 0;
+    let cycles = 0;
+    let modified = 0;
+    let routes = 0;
+    let unused = 0;
+    for (const nv of this.nodeViews) {
+      const d = nv.node.data;
+      if ((this.diagnosticsByFile.get(d.file.relativePath)?.errorCount ?? 0) > 0) {
+        errors++;
+      }
+      if (d.inCycle) {
+        cycles++;
+      }
+      if (d.gitStatus !== null) {
+        modified++;
+      }
+      if ((this.routesByFile.get(d.file.relativePath)?.length ?? 0) > 0) {
+        routes++;
+      }
+      if (d.isUnreferenced) {
+        unused++;
+      }
+    }
+    return { errors, cycles, modified, routes, unused };
+  }
+
+  public matchesActiveFilter(node: GraphNode): boolean {
+    if (this.languageFilter && node.file.language !== this.languageFilter) {
+      return false;
+    }
+    switch (this.activeFilter) {
+      case 'changed':
+        return node.gitStatus !== null;
+      case 'errors':
+        return (this.diagnosticsByFile.get(node.file.relativePath)?.errorCount ?? 0) > 0;
+      case 'cycles':
+        return node.inCycle;
+      case 'routes':
+        return (this.routesByFile.get(node.file.relativePath)?.length ?? 0) > 0;
+      case 'unused':
+        return node.isUnreferenced;
+      case 'none':
+      default:
+        return true;
+    }
+  }
+
+  public getFilterMatchCount(): number {
+    if (!this.layout) {
+      return 0;
+    }
+    return this.layout.nodes.filter((n) => this.matchesActiveFilter(n.data)).length;
+  }
+
+  public fitPaths(paths: string[]): void {
+    if (!this.layout || paths.length === 0) {
+      return;
+    }
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let found = 0;
+    for (const p of paths) {
+      const n = this.layout.nodeByPath.get(p);
+      if (!n) {
+        continue;
+      }
+      found++;
+      minX = Math.min(minX, n.x);
+      minY = Math.min(minY, n.y);
+      maxX = Math.max(maxX, n.x + n.width);
+      maxY = Math.max(maxY, n.y + n.height);
+    }
+    if (found === 0) {
+      return;
+    }
+    const contentW = Math.max(1, maxX - minX);
+    const contentH = Math.max(1, maxY - minY);
+    const viewW = this.host.clientWidth || 800;
+    const viewH = this.host.clientHeight || 600;
+    const padTop = 76;
+    const padBottom = 86;
+    const padX = 56;
+    const availW = Math.max(160, viewW - padX * 2);
+    const availH = Math.max(160, viewH - padTop - padBottom);
+    const targetZoom = Math.max(
+      MIN_ZOOM,
+      Math.min(1.05, Math.min(availW / contentW, availH / contentH))
+    );
+    const targetX = (viewW - contentW * targetZoom) / 2 - minX * targetZoom;
+    const targetY = padTop + (availH - contentH * targetZoom) / 2 - minY * targetZoom;
+    this.animateCameraTo(targetX, targetY, targetZoom, 280);
+  }
+
+  public zoomBy(factor: number): void {
+    const viewW = this.host.clientWidth || 800;
+    const viewH = this.host.clientHeight || 600;
+    const cx = viewW / 2;
+    const cy = viewH / 2;
+    const worldBeforeX = (cx - this.world.position.x) / this.zoom;
+    const worldBeforeY = (cy - this.world.position.y) / this.zoom;
+    const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, this.zoom * factor));
+    const targetX = cx - worldBeforeX * nextZoom;
+    const targetY = cy - worldBeforeY * nextZoom;
+    this.animateCameraTo(targetX, targetY, nextZoom, 140);
+  }
+
+  public resetZoom(): void {
+    const viewW = this.host.clientWidth || 800;
+    const viewH = this.host.clientHeight || 600;
+    const cx = viewW / 2;
+    const cy = viewH / 2;
+    const worldBeforeX = (cx - this.world.position.x) / this.zoom;
+    const worldBeforeY = (cy - this.world.position.y) / this.zoom;
+    this.animateCameraTo(cx - worldBeforeX, cy - worldBeforeY, 1, 180);
+  }
+
   public setTracedPaths(paths: string[], mode: 'forward' | 'blast' = 'forward'): void {
     this.tracedPaths = new Set(paths);
     this.traceMode = mode;
@@ -307,7 +466,7 @@ export class BlackboxCanvas {
   }
 
   public setChangedOnly(enabled: boolean): void {
-    this.changedOnly = enabled;
+    this.activeFilter = enabled ? 'changed' : 'none';
     this.applyHighlightState();
     this.redrawEdges();
   }
@@ -1271,21 +1430,23 @@ export class BlackboxCanvas {
     const hasTrace = this.tracedPaths.size > 0;
     const anchor = this.focusedNeighborPath ?? this.hoveredPath;
     const hasSearch = this.searchQuery.length > 0;
+    const hasFilter = this.activeFilter !== 'none' || this.languageFilter !== null;
 
     for (const view of this.nodeViews) {
       const path = view.node.data.file.relativePath;
-      if (hasTrace) {
+      // Search always gives visible feedback even when trace/filter/hover is active
+      if (hasSearch) {
+        const match = this.matchesSearch(view.node.data);
+        this.drawBorder(view, match, !match, false);
+      } else if (hasTrace) {
         const inTrace = this.tracedPaths.has(path);
         this.drawBorder(view, inTrace, !inTrace, inTrace);
-      } else if (this.changedOnly) {
-        const changed = view.node.data.gitStatus !== null;
-        this.drawBorder(view, changed, !changed, false);
+      } else if (hasFilter) {
+        const matched = this.matchesActiveFilter(view.node.data);
+        this.drawBorder(view, matched, !matched, false);
       } else if (anchor) {
         const connected = this.isConnectedTo(anchor, path);
         this.drawBorder(view, connected, !connected, false);
-      } else if (hasSearch) {
-        const match = this.matchesSearch(view.node.data);
-        this.drawBorder(view, match, !match, false);
       } else {
         this.drawBorder(view, false, false, false);
       }

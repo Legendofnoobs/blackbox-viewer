@@ -65,6 +65,13 @@ export class WorkspaceMetadataStore {
     return data;
   }
 
+  public deleteFlow(name: string): WorkspaceMetadata {
+    const data = this.load();
+    data.savedFlows = data.savedFlows.filter((f) => f.name !== name);
+    this.save(data);
+    return data;
+  }
+
   public setNote(relativePath: string, note: string): WorkspaceMetadata {
     const data = this.load();
     const trimmed = note.trim();
