@@ -24,7 +24,7 @@ import type {
 } from './types';
 
 export type ZoomTier = 'MACRO' | 'MESO' | 'MICRO';
-export type QuickFilter = 'none' | 'changed' | 'errors' | 'cycles' | 'routes' | 'unused';
+export type QuickFilter = 'none' | 'changed' | 'errors' | 'cycles' | 'backwards' | 'routes' | 'unused';
 
 export interface ScreenRect {
   left: number;
@@ -57,7 +57,9 @@ interface NodeView {
   sprite: Sprite;
   border: Graphics;
   texture: Texture;
+  macroTexture: Texture;
   rasterScale: number;
+  showingMacro: boolean;
 }
 
 interface ActivePulse {
@@ -349,12 +351,14 @@ export class BlackboxCanvas {
   public getHealthCounts(): {
     errors: number;
     cycles: number;
+    backwards: number;
     modified: number;
     routes: number;
     unused: number;
   } {
     let errors = 0;
     let cycles = 0;
+    let backwards = 0;
     let modified = 0;
     let routes = 0;
     let unused = 0;
@@ -366,6 +370,9 @@ export class BlackboxCanvas {
       if (d.inCycle) {
         cycles++;
       }
+      if ((d.backwardsCount ?? 0) > 0) {
+        backwards++;
+      }
       if (d.gitStatus !== null) {
         modified++;
       }
@@ -376,7 +383,7 @@ export class BlackboxCanvas {
         unused++;
       }
     }
-    return { errors, cycles, modified, routes, unused };
+    return { errors, cycles, backwards, modified, routes, unused };
   }
 
   public matchesActiveFilter(node: GraphNode): boolean {
@@ -390,6 +397,8 @@ export class BlackboxCanvas {
         return (this.diagnosticsByFile.get(node.file.relativePath)?.errorCount ?? 0) > 0;
       case 'cycles':
         return node.inCycle;
+      case 'backwards':
+        return (node.backwardsCount ?? 0) > 0;
       case 'routes':
         return (this.routesByFile.get(node.file.relativePath)?.length ?? 0) > 0;
       case 'unused':
@@ -739,10 +748,15 @@ export class BlackboxCanvas {
     }
     const target = this.desiredRasterScale(nv.node.width, nv.node.height);
     const nextTex = this.renderCardTexture(nv.node, target);
-    nv.sprite.texture = nextTex;
+    const nextMacro = this.renderMacroTileTexture(nv.node);
+    const useMacro = this.currentTier === 'MACRO';
+    nv.sprite.texture = useMacro ? nextMacro : nextTex;
     nv.texture.destroy(true);
+    nv.macroTexture.destroy(true);
     nv.texture = nextTex;
+    nv.macroTexture = nextMacro;
     nv.rasterScale = target;
+    nv.showingMacro = useMacro;
   }
 
   public getNodeScreenRect(relativePath: string): ScreenRect | null {
@@ -912,7 +926,17 @@ export class BlackboxCanvas {
   }
 
   private updateLodTier(): void {
+    const prevTier = this.currentTier;
     this.currentTier = this.computeTier(this.zoom);
+    if (prevTier !== this.currentTier && (prevTier === 'MACRO' || this.currentTier === 'MACRO')) {
+      const useMacro = this.currentTier === 'MACRO';
+      for (const nv of this.nodeViews) {
+        if (nv.showingMacro !== useMacro) {
+          nv.sprite.texture = useMacro ? nv.macroTexture : nv.texture;
+          nv.showingMacro = useMacro;
+        }
+      }
+    }
     this.callbacks.onZoomChange(this.zoom, this.currentTier);
     if (this.hoveredPath) {
       const rect = this.getNodeScreenRect(this.hoveredPath);
@@ -1033,6 +1057,7 @@ export class BlackboxCanvas {
   private renderScene(): void {
     for (const nv of this.nodeViews) {
       nv.texture.destroy(true);
+      nv.macroTexture.destroy(true);
     }
     this.diffBadges.clear();
     this.nodeLayer.removeChildren().forEach((c) => c.destroy({ children: true }));
@@ -1059,7 +1084,9 @@ export class BlackboxCanvas {
     const { data, width, height } = node;
     const rasterScale = this.desiredRasterScale(width, height);
     const texture = this.renderCardTexture(node, rasterScale);
-    const sprite = new Sprite(texture);
+    const macroTexture = this.renderMacroTileTexture(node);
+    const showingMacro = this.currentTier === 'MACRO';
+    const sprite = new Sprite(showingMacro ? macroTexture : texture);
     sprite.width = width;
     sprite.height = height;
 
@@ -1070,7 +1097,16 @@ export class BlackboxCanvas {
     container.cursor = 'pointer';
     container.addChild(sprite, border);
 
-    const view: NodeView = { node, container, sprite, border, texture, rasterScale };
+    const view: NodeView = {
+      node,
+      container,
+      sprite,
+      border,
+      texture,
+      macroTexture,
+      rasterScale,
+      showingMacro,
+    };
     this.drawBorder(view, false, false, false);
 
     container.on('pointerover', () => {
@@ -1180,6 +1216,68 @@ export class BlackboxCanvas {
     });
 
     return view;
+  }
+
+  /**
+   * Clean architectural summary tile shown at MACRO zoom (< 0.42) so large repos
+   * stay readable instead of shrinking wrapped code into 2px noise.
+   */
+  private renderMacroTileTexture(node: LayoutNode): Texture {
+    const { data, width, height } = node;
+    const offscreen = document.createElement('canvas');
+    offscreen.width = width;
+    offscreen.height = height;
+    const ctx = offscreen.getContext('2d')!;
+
+    ctx.save();
+    roundRectPath(ctx, 0, 0, width, height, CARD_RADIUS);
+    ctx.clip();
+
+    ctx.fillStyle = '#19191b';
+    ctx.fillRect(0, 0, width, height);
+
+    const accentHex = `#${(ROLE_ACCENTS[data.file.category] ?? 0x52525b).toString(16).padStart(6, '0')}`;
+    ctx.fillStyle = accentHex;
+    ctx.globalAlpha = 0.72;
+    ctx.fillRect(0, 0, width, 10);
+    ctx.globalAlpha = 1;
+
+    const centerY = height / 2;
+    drawLanguageIcon(ctx, data.file.language, 24, Math.max(20, centerY - 46), 44);
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    const fileName =
+      data.file.name.length > 20 ? `${data.file.name.slice(0, 18)}…` : data.file.name;
+    ctx.fillStyle = '#ededed';
+    ctx.font = '600 32px ui-sans-serif, system-ui, -apple-system, sans-serif';
+    ctx.fillText(fileName, 82, Math.max(36, centerY - 24));
+
+    const parentDir = data.file.directory ? `${data.file.directory}/` : '/';
+    const dirShort = parentDir.length > 34 ? `…${parentDir.slice(-32)}` : parentDir;
+    ctx.fillStyle = '#85858b';
+    ctx.font = `400 18px ${CODE_FONT}`;
+    ctx.fillText(dirShort, 82, Math.max(62, centerY + 12));
+
+    const diag = this.diagnosticsByFile.get(data.file.relativePath);
+    const routes = this.routesByFile.get(data.file.relativePath) ?? [];
+    const metaParts = [
+      ROLE_LABELS[data.file.category],
+      `${data.incomingCount} in`,
+      `${data.outgoingCount} out`,
+    ];
+    if (routes.length > 0) {
+      metaParts.push(`${routes.length} routes`);
+    }
+    if (diag && diag.errorCount > 0) {
+      metaParts.push(`${diag.errorCount} err`);
+    }
+    ctx.fillStyle = '#a1a1a6';
+    ctx.font = `500 17px ${CODE_FONT}`;
+    ctx.fillText(metaParts.join('  ·  '), 82, Math.min(height - 22, Math.max(88, centerY + 46)));
+
+    ctx.restore();
+    return Texture.from(offscreen);
   }
 
   private renderCardTexture(node: LayoutNode, dpr: number): Texture {
@@ -1684,9 +1782,21 @@ export class BlackboxCanvas {
           (e) => e.source === this.hoveredPath && e.line === this.hoveredLine
         );
 
-      let color = edge.isCycleEdge ? 0xf43f5e : isRoute ? 0xd97706 : 0x52525b;
-      let alpha = edge.isCycleEdge ? 0.85 : isRoute ? 0.68 : 0.52;
-      let width = edge.isCycleEdge ? 1.7 : isRoute ? 1.5 : 1.05;
+      let color = edge.isCycleEdge
+        ? 0xf43f5e
+        : edge.isBackwardsEdge
+          ? 0xe07a47
+          : isRoute
+            ? 0xd97706
+            : 0x52525b;
+      let alpha = edge.isCycleEdge
+        ? 0.85
+        : edge.isBackwardsEdge
+          ? 0.82
+          : isRoute
+            ? 0.68
+            : 0.52;
+      let width = edge.isCycleEdge || edge.isBackwardsEdge ? 1.7 : isRoute ? 1.5 : 1.05;
 
       if (hasTrace) {
         if (inTrace) {

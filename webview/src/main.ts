@@ -834,6 +834,7 @@ function renderHealthPills(): void {
   const defs: { count: number; label: string; cls: string; filter: QuickFilter }[] = [
     { count: counts.errors, label: counts.errors === 1 ? 'error' : 'errors', cls: 'pill-error', filter: 'errors' },
     { count: counts.cycles, label: counts.cycles === 1 ? 'cycle' : 'cycles', cls: 'pill-cycle', filter: 'cycles' },
+    { count: counts.backwards, label: 'reverse', cls: 'pill-cycle', filter: 'backwards' },
     { count: counts.modified, label: 'mod', cls: 'pill-mod', filter: 'changed' },
   ];
 
