@@ -158,6 +158,7 @@ pub fn match_route_edges(
                     label: format!("{} {}", method_label(route.method), route.raw_path),
                     line: call.line,
                     is_cycle_edge: false,
+                    is_backwards_edge: false,
                 });
             }
         }

@@ -80,6 +80,7 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
             outgoing_count: 0,
             incoming_count: 0,
             in_cycle: false,
+            backwards_count: 0,
             is_hub: false,
             is_unreferenced: false,
             churn_count: 0,
@@ -113,6 +114,7 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
                         label: raw.specifier.clone(),
                         line: raw.line,
                         is_cycle_edge: false,
+                        is_backwards_edge: false,
                     };
                     graph.add_edge(src_idx, dst_idx, edge.clone());
                     graph[src_idx].outgoing_count += 1;
@@ -152,6 +154,21 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
     for edge in &mut edges {
         if cycle_nodes.contains(&edge.source) && cycle_nodes.contains(&edge.target) {
             edge.is_cycle_edge = true;
+        }
+        // Detect backwards layering edges (e.g. Service -> Controller, Data -> UI)
+        if let (Some(&src_idx), Some(&dst_idx)) = (
+            node_indices.get(&edge.source),
+            node_indices.get(&edge.target),
+        ) {
+            if let (Some(src_rank), Some(dst_rank)) = (
+                layer_rank(graph[src_idx].file.category),
+                layer_rank(graph[dst_idx].file.category),
+            ) {
+                if src_rank > dst_rank {
+                    edge.is_backwards_edge = true;
+                    graph[src_idx].backwards_count += 1;
+                }
+            }
         }
     }
 
@@ -346,6 +363,18 @@ pub fn trace_blast_radius(
         steps,
         summary,
     })
+}
+
+fn layer_rank(cat: FileCategory) -> Option<u8> {
+    match cat {
+        FileCategory::UiComponent | FileCategory::PageOrEntry => Some(0),
+        FileCategory::ApiClient => Some(1),
+        FileCategory::RouteOrRouter => Some(2),
+        FileCategory::ControllerOrHandler => Some(3),
+        FileCategory::ServiceOrDomain => Some(4),
+        FileCategory::DataOrSchema => Some(5),
+        _ => None,
+    }
 }
 
 fn read_git_status(root: &Path) -> HashMap<String, String> {

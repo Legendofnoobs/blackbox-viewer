@@ -317,9 +317,48 @@ function layoutByGroups(nodes: GraphNode[], edges: GraphEdge[]): CanvasLayout {
     const localNodes: LayoutNode[] = [];
     const localSections: LayoutSection[] = [];
 
-    const sortedFiles = [...folder.files].sort((a, b) =>
-      a.file.name.localeCompare(b.file.name)
-    );
+    // Order direct files inside this folder by intra-folder dependencies (roots left/top, leaves right/bottom)
+    const localPaths = new Set(folder.files.map((f) => f.file.relativePath));
+    const localIn = new Map<string, number>();
+    const localOut = new Map<string, string[]>();
+    for (const f of folder.files) {
+      localIn.set(f.file.relativePath, 0);
+      localOut.set(f.file.relativePath, []);
+    }
+    for (const e of edges) {
+      if (localPaths.has(e.source) && localPaths.has(e.target) && e.source !== e.target) {
+        localOut.get(e.source)!.push(e.target);
+        localIn.set(e.target, (localIn.get(e.target) ?? 0) + 1);
+      }
+    }
+    const localDepth = new Map<string, number>();
+    const bfsQ: string[] = [];
+    for (const f of folder.files) {
+      const p = f.file.relativePath;
+      if ((localIn.get(p) ?? 0) === 0) {
+        localDepth.set(p, 0);
+        bfsQ.push(p);
+      }
+    }
+    while (bfsQ.length > 0) {
+      const curr = bfsQ.shift()!;
+      const d = localDepth.get(curr) ?? 0;
+      for (const nxt of localOut.get(curr) ?? []) {
+        if (!localDepth.has(nxt)) {
+          localDepth.set(nxt, d + 1);
+          bfsQ.push(nxt);
+        }
+      }
+    }
+
+    const sortedFiles = [...folder.files].sort((a, b) => {
+      const da = localDepth.get(a.file.relativePath) ?? 999;
+      const db = localDepth.get(b.file.relativePath) ?? 999;
+      if (da !== db) {
+        return da - db;
+      }
+      return a.file.name.localeCompare(b.file.name);
+    });
     const sortedChildren = Array.from(folder.children.values()).sort((a, b) =>
       a.name.localeCompare(b.name)
     );

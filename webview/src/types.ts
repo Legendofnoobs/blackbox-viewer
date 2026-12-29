@@ -62,6 +62,7 @@ export interface GraphEdge {
   label: string;
   line: number;
   isCycleEdge: boolean;
+  isBackwardsEdge?: boolean;
 }
 
 export interface ScannedFile {
@@ -83,6 +84,7 @@ export interface GraphNode {
   outgoingCount: number;
   incomingCount: number;
   inCycle: boolean;
+  backwardsCount?: number;
   isHub: boolean;
   isUnreferenced: boolean;
   churnCount: number;
