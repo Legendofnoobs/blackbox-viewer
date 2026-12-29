@@ -1,8 +1,110 @@
 import type { Language } from './types';
 
+import tsSvg from './assets/symbols/ts.svg?raw';
+import reactTsSvg from './assets/symbols/react-ts.svg?raw';
+import reactSvg from './assets/symbols/react.svg?raw';
+import jsSvg from './assets/symbols/js.svg?raw';
+import pythonSvg from './assets/symbols/python.svg?raw';
+import rustSvg from './assets/symbols/rust.svg?raw';
+import goSvg from './assets/symbols/go.svg?raw';
+import databaseSvg from './assets/symbols/database.svg?raw';
+import bracketsGraySvg from './assets/symbols/brackets-gray.svg?raw';
+import yamlSvg from './assets/symbols/yaml.svg?raw';
+import gearSvg from './assets/symbols/gear.svg?raw';
+import markdownSvg from './assets/symbols/markdown.svg?raw';
+import codeBlueSvg from './assets/symbols/code-blue.svg?raw';
+import codeOrangeSvg from './assets/symbols/code-orange.svg?raw';
+import codeGraySvg from './assets/symbols/code-gray.svg?raw';
+import documentSvg from './assets/symbols/document.svg?raw';
+
+const RAW_ICONS: Record<string, string> = {
+  ts: tsSvg,
+  'react-ts': reactTsSvg,
+  react: reactSvg,
+  js: jsSvg,
+  python: pythonSvg,
+  rust: rustSvg,
+  go: goSvg,
+  database: databaseSvg,
+  'brackets-gray': bracketsGraySvg,
+  yaml: yamlSvg,
+  gear: gearSvg,
+  markdown: markdownSvg,
+  'code-blue': codeBlueSvg,
+  'code-orange': codeOrangeSvg,
+  'code-gray': codeGraySvg,
+  document: documentSvg,
+};
+
+const ICON_IMAGES = new Map<string, HTMLImageElement>();
+let preloadPromise: Promise<void> | null = null;
+
 /**
- * Draws a crisp, retina-sharp vector language icon inside a square `(x, y, size)`.
- * Zero external image/SVG assets required — scales cleanly at 2x/3x/4x zoom.
+ * Preloads the bundled MIT-licensed Symbols VS Code icon theme SVGs
+ * (github.com/miguelsolorio/vscode-symbols) as crisp Image bitmaps for HiDPI canvas rendering.
+ */
+export function preloadSymbolIcons(): Promise<void> {
+  if (preloadPromise) {
+    return preloadPromise;
+  }
+
+  const tasks = Object.entries(RAW_ICONS).map(
+    ([key, svg]) =>
+      new Promise<void>((resolve) => {
+        const img = new Image();
+        img.onload = () => {
+          ICON_IMAGES.set(key, img);
+          resolve();
+        };
+        img.onerror = () => resolve();
+        img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+      })
+  );
+
+  preloadPromise = Promise.all(tasks).then(() => undefined);
+  return preloadPromise;
+}
+
+function resolveIconKey(language: Language): string {
+  switch (language) {
+    case 'typeScript':
+      return 'ts';
+    case 'tsx':
+      return 'react-ts';
+    case 'jsx':
+      return 'react';
+    case 'javaScript':
+      return 'js';
+    case 'python':
+      return 'python';
+    case 'rust':
+      return 'rust';
+    case 'go':
+      return 'go';
+    case 'sql':
+      return 'database';
+    case 'json':
+      return 'brackets-gray';
+    case 'yaml':
+      return 'yaml';
+    case 'toml':
+      return 'gear';
+    case 'markdown':
+      return 'markdown';
+    case 'css':
+      return 'code-blue';
+    case 'html':
+      return 'code-orange';
+    case 'java':
+    case 'cSharp':
+      return 'code-gray';
+    default:
+      return 'document';
+  }
+}
+
+/**
+ * Draws the exact official Symbols icon theme SVG into `(x, y, size)` on a 2D canvas.
  */
 export function drawLanguageIcon(
   ctx: CanvasRenderingContext2D,
@@ -11,211 +113,8 @@ export function drawLanguageIcon(
   y: number,
   size: number
 ): void {
-  const cx = x + size / 2;
-  const cy = y + size / 2;
-
-  ctx.save();
-
-  switch (language) {
-    case 'typeScript': {
-      roundedSquare(ctx, x, y, size, 4, '#3178c6');
-      ctx.fillStyle = '#ffffff';
-      ctx.font = `800 ${Math.round(size * 0.48)}px ui-sans-serif, system-ui, sans-serif`;
-      ctx.textAlign = 'right';
-      ctx.textBaseline = 'bottom';
-      ctx.fillText('TS', x + size - 2.2, y + size - 1.8);
-      break;
-    }
-
-    case 'javaScript': {
-      roundedSquare(ctx, x, y, size, 4, '#f7df1e');
-      ctx.fillStyle = '#18181b';
-      ctx.font = `800 ${Math.round(size * 0.48)}px ui-sans-serif, system-ui, sans-serif`;
-      ctx.textAlign = 'right';
-      ctx.textBaseline = 'bottom';
-      ctx.fillText('JS', x + size - 2.2, y + size - 1.8);
-      break;
-    }
-
-    case 'tsx':
-    case 'jsx': {
-      const color = language === 'tsx' ? '#61dafb' : '#facc15';
-      roundedSquare(ctx, x, y, size, 5, '#191c22', '#2c313c');
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 1.15;
-      const rx = size * 0.36;
-      const ry = size * 0.14;
-      for (const angle of [0, Math.PI / 3, -Math.PI / 3]) {
-        ctx.save();
-        ctx.translate(cx, cy);
-        ctx.rotate(angle);
-        ctx.beginPath();
-        ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
-      }
-      ctx.fillStyle = color;
-      ctx.beginPath();
-      ctx.arc(cx, cy, size * 0.09, 0, Math.PI * 2);
-      ctx.fill();
-      break;
-    }
-
-    case 'python': {
-      roundedSquare(ctx, x, y, size, 5, '#171921', '#2c303d');
-      // Blue upper snake lobe
-      ctx.fillStyle = '#3b82f6';
-      ctx.beginPath();
-      ctx.roundRect(cx - size * 0.28, cy - size * 0.3, size * 0.34, size * 0.32, 3);
-      ctx.fill();
-      ctx.fillStyle = '#e5e7eb';
-      ctx.beginPath();
-      ctx.arc(cx - size * 0.16, cy - size * 0.2, 1.0, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Yellow lower snake lobe
-      ctx.fillStyle = '#facc15';
-      ctx.beginPath();
-      ctx.roundRect(cx - size * 0.06, cy - size * 0.02, size * 0.34, size * 0.32, 3);
-      ctx.fill();
-      ctx.fillStyle = '#18181b';
-      ctx.beginPath();
-      ctx.arc(cx + size * 0.16, cy + size * 0.2, 1.0, 0, Math.PI * 2);
-      ctx.fill();
-      break;
-    }
-
-    case 'rust': {
-      roundedSquare(ctx, x, y, size, 5, '#1c1816', '#3a2a21');
-      // Gear ring
-      ctx.strokeStyle = '#f97316';
-      ctx.lineWidth = 1.6;
-      const rOuter = size * 0.33;
-      const teeth = 8;
-      ctx.beginPath();
-      for (let i = 0; i < teeth * 2; i++) {
-        const a = (i * Math.PI) / teeth;
-        const r = i % 2 === 0 ? rOuter : rOuter * 0.78;
-        const px = cx + Math.cos(a) * r;
-        const py = cy + Math.sin(a) * r;
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      }
-      ctx.closePath();
-      ctx.stroke();
-
-      ctx.fillStyle = '#fdba74';
-      ctx.font = `800 ${Math.round(size * 0.36)}px ui-serif, Georgia, serif`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText('R', cx, cy + 0.5);
-      break;
-    }
-
-    case 'sql': {
-      roundedSquare(ctx, x, y, size, 5, '#1b1724', '#33284a');
-      ctx.strokeStyle = '#c084fc';
-      ctx.fillStyle = 'rgba(192, 132, 252, 0.22)';
-      ctx.lineWidth = 1.1;
-      const w = size * 0.52;
-      const h = size * 0.18;
-      ctx.beginPath();
-      ctx.ellipse(cx, cy - size * 0.2, w / 2, h / 2, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.moveTo(cx - w / 2, cy - size * 0.2);
-      ctx.lineTo(cx - w / 2, cy + size * 0.2);
-      ctx.moveTo(cx + w / 2, cy - size * 0.2);
-      ctx.lineTo(cx + w / 2, cy + size * 0.2);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.ellipse(cx, cy + size * 0.2, w / 2, h / 2, 0, 0, Math.PI);
-      ctx.stroke();
-      break;
-    }
-
-    case 'go': {
-      roundedSquare(ctx, x, y, size, 4, '#0891b2');
-      ctx.fillStyle = '#ffffff';
-      ctx.font = `800 ${Math.round(size * 0.44)}px ui-sans-serif, system-ui, sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText('GO', cx, cy + 0.5);
-      break;
-    }
-
-    case 'json':
-    case 'yaml':
-    case 'toml': {
-      roundedSquare(ctx, x, y, size, 5, '#1b1b22', '#2d2d38');
-      ctx.fillStyle = '#a1a1aa';
-      ctx.font = `700 ${Math.round(size * 0.5)}px ui-monospace, Menlo, monospace`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText('{}', cx, cy + 0.5);
-      break;
-    }
-
-    case 'markdown': {
-      roundedSquare(ctx, x, y, size, 5, '#181a24', '#2c3142');
-      ctx.strokeStyle = '#94a3b8';
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      ctx.moveTo(x + 5, y + 7);
-      ctx.lineTo(x + size - 5, y + 7);
-      ctx.moveTo(x + 5, y + 11.5);
-      ctx.lineTo(x + size - 7, y + 11.5);
-      ctx.moveTo(x + 5, y + 16);
-      ctx.lineTo(x + size - 9, y + 16);
-      ctx.stroke();
-      break;
-    }
-
-    default: {
-      roundedSquare(ctx, x, y, size, 5, '#1b1b22', '#2d2d38');
-      ctx.strokeStyle = '#71717a';
-      ctx.lineWidth = 1.15;
-      ctx.beginPath();
-      ctx.moveTo(cx - 4, cy - 3);
-      ctx.lineTo(cx - 7, cy);
-      ctx.lineTo(cx - 4, cy + 3);
-      ctx.moveTo(cx + 4, cy - 3);
-      ctx.lineTo(cx + 7, cy);
-      ctx.lineTo(cx + 4, cy + 3);
-      ctx.stroke();
-      break;
-    }
-  }
-
-  ctx.restore();
-}
-
-function roundedSquare(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  size: number,
-  r: number,
-  fill: string,
-  stroke?: string
-): void {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.lineTo(x + size - r, y);
-  ctx.quadraticCurveTo(x + size, y, x + size, y + r);
-  ctx.lineTo(x + size, y + size - r);
-  ctx.quadraticCurveTo(x + size, y + size, x + size - r, y + size);
-  ctx.lineTo(x + r, y + size);
-  ctx.quadraticCurveTo(x, y + size, x, y + size - r);
-  ctx.lineTo(x, y + r);
-  ctx.quadraticCurveTo(x, y, x + r, y);
-  ctx.closePath();
-  ctx.fillStyle = fill;
-  ctx.fill();
-  if (stroke) {
-    ctx.strokeStyle = stroke;
-    ctx.lineWidth = 1;
-    ctx.stroke();
+  const img = ICON_IMAGES.get(resolveIconKey(language)) ?? ICON_IMAGES.get('document');
+  if (img && img.complete && img.naturalWidth > 0) {
+    ctx.drawImage(img, x, y, size, size);
   }
 }
