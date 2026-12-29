@@ -2,6 +2,7 @@
 /target
 **/target/
 extension/bin/
+extension/webview-dist/
 
 # Node / pnpm
 node_modules/

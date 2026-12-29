@@ -34,3 +34,8 @@ bb-scanner = { path = "engine/crates/bb-scanner" }
 bb-parser = { path = "engine/crates/bb-parser" }
 bb-routes = { path = "engine/crates/bb-routes" }
 bb-graph = { path = "engine/crates/bb-graph" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
