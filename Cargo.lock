@@ -67,6 +67,8 @@ version = "0.1.0"
 dependencies = [
  "bb-protocol",
  "ignore",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
 ]
