@@ -1,17 +1,21 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
-use std::time::Instant;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use bb_parser::{parse_source, ParsedFile};
+use bb_parser::{extract_call_sites, parse_source, ParsedFile};
 use bb_protocol::{
     BlastRadiusResult, BlastRadiusSummary, EdgeKind, ExplodeResult, FileCategory, GraphEdge,
     GraphNode, GraphResult, GraphStats, HttpEndpoint, Language, ScannedFile, SymbolEdge,
     TraceResult, TraceStep,
 };
 use bb_routes::{extract_source_routes_with_clients, match_route_edges, ClientHttpCall};
-use bb_scanner::{scan_repository, BlackboxConfig, ScanError, MAX_LINE_COUNT_BYTES};
+use bb_scanner::{
+    normalize_canonical_path, scan_repository, scan_single_file, strip_bom, BlackboxConfig,
+    ScanError, MAX_LINE_COUNT_BYTES,
+};
 use petgraph::algo::tarjan_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
 use rayon::prelude::*;
@@ -91,7 +95,7 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
 
     let ts_configs = load_ts_configs(&root_path);
     let js_packages = load_js_workspace_packages(&root_path, &path_set);
-    let rust_crates = discover_rust_crates(&path_set);
+    let rust_crates = discover_rust_crates(&root_path, &path_set);
 
     let mut graph: DiGraph<GraphNode, GraphEdge> = DiGraph::new();
     let mut node_indices: HashMap<String, NodeIndex> = HashMap::new();
@@ -146,7 +150,7 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
         node_indices.insert(af.file.relative_path.clone(), idx);
     }
 
-    let mut seen_import_edges: HashSet<(String, String)> = HashSet::new();
+    let mut import_edge_idx: HashMap<(String, String), usize> = HashMap::new();
     let mut seen_route_edges: HashSet<(String, String, String)> = HashSet::new();
     let mut edges: Vec<GraphEdge> = Vec::new();
 
@@ -168,7 +172,14 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
                 if target_path == af.file.relative_path {
                     continue;
                 }
-                if !seen_import_edges.insert((af.file.relative_path.clone(), target_path.clone())) {
+                let key = (af.file.relative_path.clone(), target_path.clone());
+                if let Some(&existing_i) = import_edge_idx.get(&key) {
+                    // Upgrade an existing type-only edge if a runtime import also exists
+                    if edges[existing_i].is_type_only && !raw.is_type_only {
+                        edges[existing_i].is_type_only = false;
+                        edges[existing_i].line = raw.line;
+                        edges[existing_i].label = raw.specifier.clone();
+                    }
                     continue;
                 }
                 if let Some(&dst_idx) = node_indices.get(&target_path) {
@@ -186,6 +197,7 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
                     graph.add_edge(src_idx, dst_idx, edge.clone());
                     graph[src_idx].outgoing_count += 1;
                     graph[dst_idx].incoming_count += 1;
+                    import_edge_idx.insert(key, edges.len());
                     edges.push(edge);
                 }
             }
@@ -310,7 +322,290 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
         edges,
         routes: all_backend_routes,
         stats,
+        warnings: scan.warnings,
     })
+}
+
+/// Incrementally updates a single file inside a cached `GraphResult`, recomputing edges touching it,
+/// routes, SCC cycles, backwards layering edges, and summary stats without rescanning the repo.
+pub fn update_file_in_graph(
+    graph: &mut GraphResult,
+    root: &Path,
+    file_path: &str,
+    include_hidden: bool,
+) -> Result<(), GraphError> {
+    let rel = file_path.replace('\\', "/");
+    let Some(scanned) = scan_single_file(root, &rel, include_hidden) else {
+        remove_file_from_graph(graph, &rel);
+        return Ok(());
+    };
+    let root_path = PathBuf::from(&graph.root_path);
+    let config = BlackboxConfig::load_from_root(&root_path);
+    let extra_clients = &config.api_client_names;
+
+    let full_path = root_path.join(&scanned.relative_path);
+    let source = read_text_capped(&full_path, MAX_LINE_COUNT_BYTES).unwrap_or_default();
+    let parsed = parse_source(&source, scanned.language, &scanned.relative_path).unwrap_or_default();
+    let route_info = extract_source_routes_with_clients(&source, &scanned, extra_clients);
+    let preview_lines = build_preview_lines(&source, 10_000, 140);
+
+    let is_non_prod = matches!(
+        scanned.category,
+        FileCategory::Test | FileCategory::Config | FileCategory::Docs | FileCategory::Generated
+    );
+    let mut enriched_file = scanned.clone();
+    if !is_non_prod {
+        if !route_info.backend_routes.is_empty() {
+            enriched_file.category = FileCategory::RouteOrRouter;
+        } else if !route_info.client_calls.is_empty()
+            && !matches!(
+                enriched_file.category,
+                FileCategory::UiComponent
+                    | FileCategory::PageOrEntry
+                    | FileCategory::RouteOrRouter
+            )
+        {
+            enriched_file.category = FileCategory::ApiClient;
+        }
+    }
+    let summary = extract_file_summary(&preview_lines, enriched_file.language);
+
+    let new_node = GraphNode {
+        file: enriched_file,
+        symbols: parsed.symbols.clone(),
+        imports: parsed.imports.iter().map(|i| i.specifier.clone()).collect(),
+        preview_lines,
+        outgoing_count: 0,
+        incoming_count: 0,
+        in_cycle: false,
+        backwards_count: 0,
+        is_hub: false,
+        is_unreferenced: false,
+        churn_count: 0,
+        git_status: Some("M".to_string()),
+        summary,
+    };
+
+    if let Some(existing) = graph
+        .nodes
+        .iter_mut()
+        .find(|n| n.file.relative_path == scanned.relative_path)
+    {
+        let prev_churn = existing.churn_count;
+        *existing = new_node;
+        existing.churn_count = prev_churn;
+    } else {
+        graph.nodes.push(new_node);
+    }
+
+    graph
+        .routes
+        .retain(|r| r.file_path != scanned.relative_path);
+    if !is_non_prod {
+        graph.routes.extend(route_info.backend_routes.clone());
+    }
+
+    // Remove old edges originating from this file and re-resolve its imports + route calls
+    graph.edges.retain(|e| {
+        !(e.source == scanned.relative_path
+            || (e.kind == EdgeKind::RouteCall && e.target == scanned.relative_path))
+    });
+
+    let path_set: HashSet<String> = graph
+        .nodes
+        .iter()
+        .map(|n| n.file.relative_path.clone())
+        .collect();
+    let mut sorted_paths: Vec<&str> = path_set.iter().map(|s| s.as_str()).collect();
+    sorted_paths.sort_unstable();
+    let ts_configs = load_ts_configs(&root_path);
+    let js_packages = load_js_workspace_packages(&root_path, &path_set);
+    let rust_crates = discover_rust_crates(&root_path, &path_set);
+
+    let mut import_edge_idx: HashMap<String, usize> = HashMap::new();
+    for raw in &parsed.imports {
+        if let Some(target_path) = resolve_import(
+            &scanned,
+            &raw.specifier,
+            &path_set,
+            &sorted_paths,
+            &ts_configs,
+            &js_packages,
+            &rust_crates,
+        ) {
+            if target_path == scanned.relative_path {
+                continue;
+            }
+            if let Some(&idx) = import_edge_idx.get(&target_path) {
+                if graph.edges[idx].is_type_only && !raw.is_type_only {
+                    graph.edges[idx].is_type_only = false;
+                    graph.edges[idx].line = raw.line;
+                    graph.edges[idx].label = raw.specifier.clone();
+                }
+                continue;
+            }
+            import_edge_idx.insert(target_path.clone(), graph.edges.len());
+            graph.edges.push(GraphEdge {
+                source: scanned.relative_path.clone(),
+                target: target_path,
+                kind: EdgeKind::Import,
+                label: raw.specifier.clone(),
+                line: raw.line,
+                target_line: None,
+                is_type_only: raw.is_type_only,
+                is_cycle_edge: false,
+                is_backwards_edge: false,
+            });
+        }
+    }
+
+    if !is_non_prod {
+        let mut seen_routes: HashSet<(String, String, String)> = graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::RouteCall)
+            .map(|e| (e.source.clone(), e.target.clone(), e.label.clone()))
+            .collect();
+        for edge in match_route_edges(&route_info.client_calls, &graph.routes) {
+            if seen_routes.insert((edge.source.clone(), edge.target.clone(), edge.label.clone())) {
+                graph.edges.push(edge);
+            }
+        }
+        // Also rematch existing client files targeting this file's updated backend routes
+        if !route_info.backend_routes.is_empty() {
+            let other_calls: Vec<ClientHttpCall> = graph
+                .nodes
+                .iter()
+                .filter(|n| n.file.relative_path != scanned.relative_path)
+                .filter(|n| {
+                    !matches!(
+                        n.file.category,
+                        FileCategory::Test
+                            | FileCategory::Config
+                            | FileCategory::Docs
+                            | FileCategory::Generated
+                    )
+                })
+                .flat_map(|n| {
+                    let src = read_text_capped(
+                        &root_path.join(&n.file.relative_path),
+                        MAX_LINE_COUNT_BYTES,
+                    )
+                    .unwrap_or_default();
+                    extract_source_routes_with_clients(&src, &n.file, extra_clients).client_calls
+                })
+                .collect();
+            for edge in match_route_edges(&other_calls, &route_info.backend_routes) {
+                if seen_routes.insert((edge.source.clone(), edge.target.clone(), edge.label.clone()))
+                {
+                    graph.edges.push(edge);
+                }
+            }
+        }
+    }
+
+    recompute_graph_metrics(graph);
+    Ok(())
+}
+
+/// Removes a deleted or excluded file from a cached `GraphResult` and refreshes health metrics.
+pub fn remove_file_from_graph(graph: &mut GraphResult, file_path: &str) {
+    let rel = file_path.replace('\\', "/");
+    graph.nodes.retain(|n| n.file.relative_path != rel);
+    graph
+        .edges
+        .retain(|e| e.source != rel && e.target != rel);
+    graph.routes.retain(|r| r.file_path != rel);
+    recompute_graph_metrics(graph);
+}
+
+fn recompute_graph_metrics(graph: &mut GraphResult) {
+    let mut idx_by_path: HashMap<String, usize> = HashMap::new();
+    for (i, n) in graph.nodes.iter_mut().enumerate() {
+        n.incoming_count = 0;
+        n.outgoing_count = 0;
+        n.in_cycle = false;
+        n.backwards_count = 0;
+        idx_by_path.insert(n.file.relative_path.clone(), i);
+    }
+
+    let mut rt_graph: DiGraph<String, ()> = DiGraph::new();
+    let mut rt_idx: HashMap<String, NodeIndex> = HashMap::new();
+    for n in &graph.nodes {
+        let ni = rt_graph.add_node(n.file.relative_path.clone());
+        rt_idx.insert(n.file.relative_path.clone(), ni);
+    }
+
+    for e in &mut graph.edges {
+        e.is_cycle_edge = false;
+        e.is_backwards_edge = false;
+        if let Some(&si) = idx_by_path.get(&e.source) {
+            graph.nodes[si].outgoing_count += 1;
+        }
+        if let Some(&di) = idx_by_path.get(&e.target) {
+            graph.nodes[di].incoming_count += 1;
+        }
+        if !e.is_type_only {
+            if let (Some(&s), Some(&t)) = (rt_idx.get(&e.source), rt_idx.get(&e.target)) {
+                rt_graph.add_edge(s, t, ());
+            }
+        }
+    }
+
+    let mut scc_id: HashMap<String, usize> = HashMap::new();
+    for (sid, scc) in tarjan_scc(&rt_graph).into_iter().enumerate() {
+        if scc.len() > 1 {
+            for ni in scc {
+                let p = rt_graph[ni].clone();
+                scc_id.insert(p.clone(), sid);
+                if let Some(&idx) = idx_by_path.get(&p) {
+                    graph.nodes[idx].in_cycle = true;
+                }
+            }
+        }
+    }
+
+    for e in &mut graph.edges {
+        if e.is_type_only {
+            continue;
+        }
+        if let (Some(a), Some(b)) = (scc_id.get(&e.source), scc_id.get(&e.target)) {
+            if a == b {
+                e.is_cycle_edge = true;
+            }
+        }
+        if let (Some(&si), Some(&di)) = (idx_by_path.get(&e.source), idx_by_path.get(&e.target)) {
+            if let (Some(sr), Some(dr)) = (
+                layer_rank(graph.nodes[si].file.category),
+                layer_rank(graph.nodes[di].file.category),
+            ) {
+                if sr > dr {
+                    e.is_backwards_edge = true;
+                    graph.nodes[si].backwards_count += 1;
+                }
+            }
+        }
+    }
+
+    let mut total_symbols = 0u32;
+    for n in &mut graph.nodes {
+        total_symbols += n.symbols.len() as u32;
+        n.is_hub = n.incoming_count >= 8;
+        n.is_unreferenced = n.incoming_count == 0
+            && !matches!(
+                n.file.category,
+                FileCategory::UiComponent
+                    | FileCategory::PageOrEntry
+                    | FileCategory::RouteOrRouter
+                    | FileCategory::Config
+                    | FileCategory::Test
+                    | FileCategory::Docs
+            );
+    }
+
+    graph.stats.total_nodes = graph.nodes.len() as u32;
+    graph.stats.total_edges = graph.edges.len() as u32;
+    graph.stats.total_symbols = total_symbols;
 }
 
 const MAX_TRACE_STEPS: usize = 16;
@@ -571,18 +866,73 @@ fn layer_rank(cat: FileCategory) -> Option<u8> {
     }
 }
 
-fn read_git_prefix(root: &Path) -> String {
-    let Ok(output) = Command::new("git")
-        .args(["rev-parse", "--show-prefix"])
+fn has_git_ancestor(root: &Path) -> bool {
+    let mut curr = Some(root);
+    while let Some(dir) = curr {
+        if dir.join(".git").exists() {
+            return true;
+        }
+        curr = dir.parent();
+    }
+    false
+}
+
+fn run_git_with_timeout(root: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+    if !has_git_ancestor(root) {
+        return None;
+    }
+    let mut cmd = Command::new("git");
+    cmd.args(args)
         .current_dir(root)
-        .output()
-    else {
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout_pipe = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = reader.join().ok()?;
+                if status.success() {
+                    return Some(String::from_utf8_lossy(&bytes).into_owned());
+                }
+                return None;
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn read_git_prefix(root: &Path) -> String {
+    let Some(out) = run_git_with_timeout(
+        root,
+        &["rev-parse", "--show-prefix"],
+        Duration::from_secs(3),
+    ) else {
         return String::new();
     };
-    if !output.status.success() {
-        return String::new();
-    }
-    String::from_utf8_lossy(&output.stdout).trim().replace('\\', "/")
+    out.trim().replace('\\', "/")
 }
 
 fn strip_git_prefix(path_str: &str, prefix: &str) -> Option<String> {
@@ -596,17 +946,13 @@ fn strip_git_prefix(path_str: &str, prefix: &str) -> Option<String> {
 
 fn read_git_status(root: &Path, git_prefix: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    let Ok(output) = Command::new("git")
-        .args(["-c", "core.quotePath=false", "status", "--porcelain", "-uall"])
-        .current_dir(root)
-        .output()
-    else {
+    let Some(text) = run_git_with_timeout(
+        root,
+        &["-c", "core.quotePath=false", "status", "--porcelain", "-uall"],
+        Duration::from_secs(5),
+    ) else {
         return map;
     };
-    if !output.status.success() {
-        return map;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
     for line in text.lines() {
         if line.len() < 4 {
             continue;
@@ -638,24 +984,20 @@ fn read_git_status(root: &Path, git_prefix: &str) -> HashMap<String, String> {
 
 fn read_git_churn(root: &Path, git_prefix: &str) -> HashMap<String, u32> {
     let mut map = HashMap::new();
-    let Ok(output) = Command::new("git")
-        .args([
+    let Some(text) = run_git_with_timeout(
+        root,
+        &[
             "-c",
             "core.quotePath=false",
             "log",
             "--name-only",
             "--since=30 days ago",
             "--pretty=format:",
-        ])
-        .current_dir(root)
-        .output()
-    else {
+        ],
+        Duration::from_secs(5),
+    ) else {
         return map;
     };
-    if !output.status.success() {
-        return map;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -668,46 +1010,201 @@ fn read_git_churn(root: &Path, git_prefix: &str) -> HashMap<String, u32> {
     map
 }
 
-fn load_ts_configs(root: &Path) -> Vec<TsConfigAlias> {
-    let mut configs = Vec::new();
-    for rel in ["", "web", "frontend", "client", "app", "extension", "webview"] {
-        let base = if rel.is_empty() {
-            root.to_path_buf()
-        } else {
-            root.join(rel)
+/// Strips JSONC line (`//`) and block (`/* */`) comments plus trailing commas while preserving strings.
+fn strip_jsonc(input: &str) -> String {
+    let input = strip_bom(input);
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(chars.len());
+    let mut i = 0;
+    let mut in_str = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_str {
+            out.push(c);
+            if c == '\\' && i + 1 < chars.len() {
+                i += 1;
+                out.push(chars[i]);
+            } else if c == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i += 2;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+
+    // Remove trailing commas before `}` or `]`
+    let out_chars: Vec<char> = out.chars().collect();
+    let mut cleaned = String::with_capacity(out_chars.len());
+    let mut j = 0;
+    let mut in_s = false;
+    while j < out_chars.len() {
+        let c = out_chars[j];
+        if in_s {
+            cleaned.push(c);
+            if c == '\\' && j + 1 < out_chars.len() {
+                j += 1;
+                cleaned.push(out_chars[j]);
+            } else if c == '"' {
+                in_s = false;
+            }
+            j += 1;
+            continue;
+        }
+        if c == '"' {
+            in_s = true;
+            cleaned.push(c);
+            j += 1;
+            continue;
+        }
+        if c == ',' {
+            let mut k = j + 1;
+            while k < out_chars.len() && out_chars[k].is_whitespace() {
+                k += 1;
+            }
+            if k < out_chars.len() && matches!(out_chars[k], '}' | ']') {
+                j += 1;
+                continue;
+            }
+        }
+        cleaned.push(c);
+        j += 1;
+    }
+    cleaned
+}
+
+fn discover_ts_config_dirs(root: &Path, current: &Path, depth: usize, out: &mut Vec<String>) {
+    if depth > 3 {
+        return;
+    }
+    if current.join("tsconfig.json").is_file() || current.join("jsconfig.json").is_file() {
+        let rel = current
+            .strip_prefix(root)
+            .ok()
+            .map(|p| {
+                p.components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .unwrap_or_default();
+        out.push(rel);
+    }
+    let Ok(entries) = fs::read_dir(current) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
         };
-        for name in ["tsconfig.json", "jsconfig.json"] {
-            let cfg_path = base.join(name);
-            let Ok(raw) = fs::read_to_string(&cfg_path) else {
-                continue;
-            };
-            let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
-                continue;
-            };
-            let Some(co) = json.get("compilerOptions") else {
-                continue;
-            };
-            let base_url = co
-                .get("baseUrl")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let mut paths = Vec::new();
-            if let Some(pobj) = co.get("paths").and_then(|v| v.as_object()) {
-                for (pat, targets) in pobj {
-                    if let Some(arr) = targets.as_array() {
-                        let list: Vec<String> = arr
-                            .iter()
-                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                            .collect();
-                        if !list.is_empty() {
-                            paths.push((pat.clone(), list));
-                        }
+        if !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        if matches!(
+            name.as_str(),
+            ".git" | "node_modules" | "target" | "dist" | "build" | "out" | ".next" | ".turbo"
+        ) {
+            continue;
+        }
+        discover_ts_config_dirs(root, &entry.path(), depth + 1, out);
+    }
+}
+
+fn read_tsconfig_compiler_options(
+    cfg_path: &Path,
+    depth: usize,
+) -> (Option<String>, Vec<(String, Vec<String>)>) {
+    if depth > 4 {
+        return (None, Vec::new());
+    }
+    let Ok(raw) = fs::read_to_string(cfg_path) else {
+        return (None, Vec::new());
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&strip_jsonc(&raw)) else {
+        return (None, Vec::new());
+    };
+    let (mut base_url, mut paths) = if let Some(ext) = json.get("extends").and_then(|v| v.as_str()) {
+        if ext.starts_with('.') {
+            let parent_dir = cfg_path.parent().unwrap_or_else(|| Path::new(""));
+            let mut ext_path = parent_dir.join(ext);
+            if !ext_path.is_file() {
+                ext_path = parent_dir.join(format!("{ext}.json"));
+            }
+            read_tsconfig_compiler_options(&ext_path, depth + 1)
+        } else {
+            (None, Vec::new())
+        }
+    } else {
+        (None, Vec::new())
+    };
+
+    if let Some(co) = json.get("compilerOptions") {
+        if let Some(bu) = co.get("baseUrl").and_then(|v| v.as_str()) {
+            base_url = Some(bu.to_string());
+        }
+        if let Some(pobj) = co.get("paths").and_then(|v| v.as_object()) {
+            for (pat, targets) in pobj {
+                if let Some(arr) = targets.as_array() {
+                    let list: Vec<String> = arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect();
+                    if !list.is_empty() {
+                        paths.retain(|(p, _)| p != pat);
+                        paths.push((pat.clone(), list));
                     }
                 }
             }
+        }
+    }
+    (base_url, paths)
+}
+
+fn load_ts_configs(root: &Path) -> Vec<TsConfigAlias> {
+    let mut dirs = Vec::new();
+    discover_ts_config_dirs(root, root, 0, &mut dirs);
+    dirs.sort();
+    dirs.dedup();
+
+    let mut configs = Vec::new();
+    for rel in dirs {
+        let base = if rel.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(&rel)
+        };
+        for name in ["tsconfig.json", "jsconfig.json"] {
+            let cfg_path = base.join(name);
+            if !cfg_path.is_file() {
+                continue;
+            }
+            let (base_url, paths) = read_tsconfig_compiler_options(&cfg_path, 0);
             if base_url.is_some() || !paths.is_empty() {
                 configs.push(TsConfigAlias {
-                    dir: rel.to_string(),
+                    dir: rel.clone(),
                     base_url,
                     paths,
                 });
@@ -720,16 +1217,19 @@ fn load_ts_configs(root: &Path) -> Vec<TsConfigAlias> {
 fn load_js_workspace_packages(root: &Path, known: &HashSet<String>) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for candidate in known {
-        if let Some(stem) = candidate.strip_suffix("/src/index.ts")
+        if let Some(stem) = candidate
+            .strip_suffix("/src/index.ts")
             .or_else(|| candidate.strip_suffix("/src/index.tsx"))
             .or_else(|| candidate.strip_suffix("/index.ts"))
             .or_else(|| candidate.strip_suffix("/index.js"))
         {
             let pkg_path = root.join(stem).join("package.json");
             if let Ok(raw) = fs::read_to_string(pkg_path) {
-                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(strip_bom(&raw)) {
                     if let Some(name) = json.get("name").and_then(|v| v.as_str()) {
-                        map.entry(name.to_string()).or_insert_with(|| candidate.clone());
+                        let resolved = resolve_pkg_entry(&json, stem, known)
+                            .unwrap_or_else(|| candidate.clone());
+                        map.entry(name.to_string()).or_insert(resolved);
                     }
                 }
             }
@@ -738,20 +1238,89 @@ fn load_js_workspace_packages(root: &Path, known: &HashSet<String>) -> HashMap<S
     map
 }
 
-fn discover_rust_crates(known: &HashSet<String>) -> Vec<RustCrateInfo> {
+fn resolve_pkg_entry(
+    json: &serde_json::Value,
+    stem: &str,
+    known: &HashSet<String>,
+) -> Option<String> {
+    let mut candidates = Vec::new();
+    if let Some(exports) = json.get("exports") {
+        if let Some(s) = exports.as_str() {
+            candidates.push(s.to_string());
+        } else if let Some(dot) = exports.get(".") {
+            if let Some(s) = dot.as_str() {
+                candidates.push(s.to_string());
+            } else if let Some(obj) = dot.as_object() {
+                for key in ["import", "default", "types", "require"] {
+                    if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+                        candidates.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(main) = json.get("main").and_then(|v| v.as_str()) {
+        candidates.push(main.to_string());
+    }
+    for rel in candidates {
+        let joined = Path::new(stem).join(rel);
+        if let Some(norm) = normalize_posix_path_checked(&joined) {
+            if let Some(hit) = probe_js_candidates(&norm, known) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+fn parse_cargo_crate_name(cargo_toml: &Path) -> Option<String> {
+    let raw = fs::read_to_string(cargo_toml).ok()?;
+    let mut section = String::new();
+    let mut pkg_name = None;
+    let mut lib_name = None;
+    for line in strip_bom(&raw).lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed[1..trimmed.len() - 1].trim().to_string();
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim() == "name" {
+                let val = v.trim().trim_matches(|c| c == '"' || c == '\'');
+                if !val.is_empty() {
+                    if section == "lib" {
+                        lib_name = Some(val.replace('-', "_"));
+                    } else if section == "package" {
+                        pkg_name = Some(val.replace('-', "_"));
+                    }
+                }
+            }
+        }
+    }
+    lib_name.or(pkg_name)
+}
+
+fn discover_rust_crates(root: &Path, known: &HashSet<String>) -> Vec<RustCrateInfo> {
     let mut crates = Vec::new();
     for p in known {
         if let Some(root_dir) = p.strip_suffix("/src/lib.rs") {
-            let crate_dir_name = root_dir.rsplit('/').next().unwrap_or(root_dir);
-            let name = crate_dir_name.replace('-', "_");
+            let cargo_path = root.join(root_dir).join("Cargo.toml");
+            let name = parse_cargo_crate_name(&cargo_path).unwrap_or_else(|| {
+                let crate_dir_name = root_dir.rsplit('/').next().unwrap_or(root_dir);
+                crate_dir_name.replace('-', "_")
+            });
             crates.push(RustCrateInfo {
                 name,
                 root_dir: root_dir.to_string(),
                 lib_entry: Some(p.clone()),
             });
         } else if p == "src/lib.rs" {
+            let name = parse_cargo_crate_name(&root.join("Cargo.toml")).unwrap_or_default();
             crates.push(RustCrateInfo {
-                name: String::new(),
+                name,
                 root_dir: String::new(),
                 lib_entry: Some(p.clone()),
             });
@@ -1214,51 +1783,21 @@ fn resolve_safe_child(root: &Path, file_path: &str) -> Result<PathBuf, GraphErro
             )));
         }
     }
-    let canon_root = fs::canonicalize(root)
-        .map_err(|e| GraphError::Io(root.display().to_string(), e.to_string()))?;
+    let canon_root = normalize_canonical_path(
+        fs::canonicalize(root)
+            .map_err(|e| GraphError::Io(root.display().to_string(), e.to_string()))?,
+    );
     let candidate = canon_root.join(rel);
-    let canon_target = fs::canonicalize(&candidate)
-        .map_err(|e| GraphError::Io(file_path.to_string(), e.to_string()))?;
+    let canon_target = normalize_canonical_path(
+        fs::canonicalize(&candidate)
+            .map_err(|e| GraphError::Io(file_path.to_string(), e.to_string()))?,
+    );
     if !canon_target.starts_with(&canon_root) {
         return Err(GraphError::InvalidPath(format!(
             "Path escapes workspace root: {file_path}"
         )));
     }
     Ok(canon_target)
-}
-
-fn line_contains_symbol_call(line: &str, target: &str, is_component: bool) -> bool {
-    let trimmed = line.trim_start();
-    if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('#') {
-        return false;
-    }
-    let bytes = line.as_bytes();
-    let tbytes = target.as_bytes();
-    let tlen = tbytes.len();
-    if tlen < 2 || bytes.len() <= tlen {
-        return false;
-    }
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
-
-    let mut i = 0;
-    while i + tlen <= bytes.len() {
-        if &bytes[i..i + tlen] == tbytes {
-            let before_ok = i == 0 || !is_ident(bytes[i - 1]);
-            let after = bytes.get(i + tlen).copied();
-            let call_after = after == Some(b'(')
-                || (after == Some(b'<') && bytes[i + tlen..].contains(&b'('))
-                || (after == Some(b':')
-                    && bytes.get(i + tlen + 1) == Some(&b':')
-                    && bytes.get(i + tlen + 2) == Some(&b'<'));
-            let jsx_before = is_component && i > 0 && bytes[i - 1] == b'<';
-            let jsx_after = matches!(after, Some(b' ') | Some(b'/') | Some(b'>'));
-            if (before_ok && call_after) || (jsx_before && jsx_after) {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
 }
 
 /// Breaks a file open into its AST symbols and intra-file call edges.
@@ -1283,39 +1822,44 @@ pub fn explode_file_symbols(root: &Path, file_path: &str) -> Result<ExplodeResul
     let source = read_text_capped(&full, MAX_LINE_COUNT_BYTES)
         .ok_or_else(|| GraphError::Io(file_path.to_string(), "File unreadable or exceeds size cap".to_string()))?;
     let parsed = parse_source(&source, language, file_path).unwrap_or_default();
-    let lines: Vec<&str> = source.lines().collect();
+    let call_sites = extract_call_sites(&source, language);
+
+    // Build lookup from symbol name to matching symbols inside this file
+    let mut by_name: HashMap<&str, Vec<&bb_protocol::SymbolInfo>> = HashMap::new();
+    for sym in &parsed.symbols {
+        if sym.name.len() >= 2 {
+            by_name.entry(sym.name.as_str()).or_default().push(sym);
+        }
+    }
 
     let mut seen: HashSet<(u32, u32)> = HashSet::new();
     let mut edges: Vec<SymbolEdge> = Vec::new();
 
-    for sym in &parsed.symbols {
-        let start = (sym.start_line.saturating_sub(1) as usize).min(lines.len());
-        let end = (sym.end_line as usize).min(lines.len()).max(start);
-        for (offset, line) in lines[start..end].iter().enumerate() {
-            let line_no = (start + offset + 1) as u32;
-            // Skip declaration header line so `fn dry_run()` doesn't falsely match `run()`
-            if line_no == sym.start_line {
+    for (callee_name, line_no) in call_sites {
+        let Some(targets) = by_name.get(callee_name.as_str()) else {
+            continue;
+        };
+        // Find the innermost enclosing symbol whose body contains this call site
+        let caller = parsed
+            .symbols
+            .iter()
+            .filter(|s| line_no > s.start_line && line_no <= s.end_line)
+            .min_by_key(|s| s.end_line.saturating_sub(s.start_line));
+        let Some(sym) = caller else {
+            continue;
+        };
+        for target in targets {
+            if target.start_line == sym.start_line && target.name == sym.name {
                 continue;
             }
-            for target in &parsed.symbols {
-                if target.start_line == sym.start_line && target.name == sym.name {
-                    continue;
-                }
-                if target.name.len() < 2 {
-                    continue;
-                }
-                let is_comp = target.kind == bb_protocol::SymbolKind::Component;
-                if line_contains_symbol_call(line, &target.name, is_comp)
-                    && seen.insert((sym.start_line, target.start_line))
-                {
-                    edges.push(SymbolEdge {
-                        from_symbol: sym.name.clone(),
-                        to_symbol: target.name.clone(),
-                        line: line_no,
-                        from_line: sym.start_line,
-                        to_line: target.start_line,
-                    });
-                }
+            if seen.insert((sym.start_line, target.start_line)) {
+                edges.push(SymbolEdge {
+                    from_symbol: sym.name.clone(),
+                    to_symbol: target.name.clone(),
+                    line: line_no,
+                    from_line: sym.start_line,
+                    to_line: target.start_line,
+                });
             }
         }
     }
@@ -1333,7 +1877,8 @@ fn read_text_capped(path: &Path, max_bytes: u64) -> Option<String> {
             return None;
         }
     }
-    fs::read_to_string(path).ok()
+    let text = fs::read_to_string(path).ok()?;
+    Some(strip_bom(&text).to_string())
 }
 
 fn build_preview_lines(content: &str, max_lines: usize, max_chars: usize) -> Vec<String> {
@@ -1532,6 +2077,7 @@ mod tests {
             edges,
             routes: Vec::new(),
             stats: GraphStats::default(),
+            warnings: Vec::new(),
         };
         let blast = trace_blast_radius_from_graph(&graph, &target);
         assert!(blast.truncated);
@@ -1539,5 +2085,95 @@ mod tests {
         assert_eq!(blast.steps.len(), MAX_BLAST_STEPS);
         assert_eq!(blast.summary.total_files, 40);
         assert_eq!(blast.summary.ui_components, 40);
+    }
+
+    #[test]
+    fn runtime_import_upgrades_type_only_edge() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root,
+            "src/a.ts",
+            "import type { User } from './b';\nimport { saveUser } from './b';\nexport const run = saveUser;\n",
+        );
+        write_file(
+            root,
+            "src/b.ts",
+            "import { run } from './a';\nexport interface User { id: string }\nexport function saveUser() { return run; }\n",
+        );
+
+        let graph = build_repository_graph(root, false).unwrap();
+        let ab = graph
+            .edges
+            .iter()
+            .find(|e| e.source == "src/a.ts" && e.target == "src/b.ts")
+            .unwrap();
+        assert!(!ab.is_type_only, "runtime import must upgrade prior type-only edge");
+        assert!(ab.is_cycle_edge, "upgraded runtime edge should trigger cycle detection");
+    }
+
+    #[test]
+    fn reads_cargo_toml_crate_name_and_jsonc_tsconfig() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        write_file(
+            root,
+            "crates/core-dir/Cargo.toml",
+            "[package]\nname = \"actual_core\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(root, "crates/core-dir/src/lib.rs", "pub fn ping() {}\n");
+        write_file(root, "crates/app/src/main.rs", "use actual_core::ping;\nfn main() { ping(); }\n");
+
+        write_file(
+            root,
+            "apps/web/tsconfig.json",
+            "{\n  // comment\n  \"compilerOptions\": {\n    \"baseUrl\": \".\",\n    \"paths\": {\n      \"@/*\": [\"src/*\",],\n    },\n  },\n}\n",
+        );
+        write_file(root, "apps/web/src/util.ts", "export const ok = true;\n");
+        write_file(root, "apps/web/src/index.ts", "import { ok } from '@/util';\nexport { ok };\n");
+
+        let graph = build_repository_graph(root, false).unwrap();
+        assert!(graph
+            .edges
+            .iter()
+            .any(|e| e.source == "crates/app/src/main.rs" && e.target == "crates/core-dir/src/lib.rs"));
+        assert!(graph
+            .edges
+            .iter()
+            .any(|e| e.source == "apps/web/src/index.ts" && e.target == "apps/web/src/util.ts"));
+    }
+
+    #[test]
+    fn incrementally_updates_and_removes_single_file() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(root, "src/a.ts", "export const a = 1;\n");
+        write_file(root, "src/b.ts", "export const b = 2;\n");
+
+        let mut graph = build_repository_graph(root, false).unwrap();
+        assert_eq!(graph.stats.total_nodes, 2);
+        assert_eq!(graph.stats.total_edges, 0);
+
+        write_file(root, "src/a.ts", "import { b } from './b';\nexport const a = b;\n");
+        update_file_in_graph(&mut graph, root, "src/a.ts", false).unwrap();
+        assert_eq!(graph.stats.total_edges, 1);
+
+        remove_file_from_graph(&mut graph, "src/b.ts");
+        assert_eq!(graph.stats.total_nodes, 1);
+        assert_eq!(graph.stats.total_edges, 0);
+    }
+
+    #[test]
+    fn explode_ignores_calls_in_comments_and_strings() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root,
+            "src/sample.ts",
+            "export function target() { return 1; }\nexport function caller() {\n  // target()\n  const msg = 'target()';\n  return msg;\n}\n",
+        );
+        let res = explode_file_symbols(root, "src/sample.ts").unwrap();
+        assert!(res.edges.is_empty(), "comment/string mentions must not produce call edges");
     }
 }
