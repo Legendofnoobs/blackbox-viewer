@@ -1,0 +1,13 @@
+[package]
+name = "bb-scanner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bb-protocol.workspace = true
+ignore.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
