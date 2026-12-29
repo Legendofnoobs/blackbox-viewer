@@ -1,6 +1,6 @@
 import type { FileCategory, GraphEdge, GraphNode } from './types';
 
-export type LayoutMode = 'flow' | 'groups' | 'auto';
+export type LayoutMode = 'flow' | 'groups' | 'auto' | 'treemap';
 
 export interface LayoutNode {
   data: GraphNode;
@@ -183,6 +183,8 @@ export function computeGraphLayout(
       return layoutByGroups(nodes, edges, collapsedFolders);
     case 'auto':
       return layoutByTopology(nodes, edges);
+    case 'treemap':
+      return layoutByTreemap(nodes, edges);
     case 'flow':
     default:
       return layoutByFlowLayers(nodes, edges);
@@ -819,4 +821,69 @@ function layoutByTopology(nodes: GraphNode[], edges: GraphEdge[]): CanvasLayout 
   }
 
   return finalizeLayout('auto', placed, sections, edges);
+}
+
+/**
+ * 4. TREEMAP: Area-weighted slice-and-dice layout so large monolith files
+ *    stand out visually by line count.
+ */
+function layoutByTreemap(nodes: GraphNode[], edges: GraphEdge[]): CanvasLayout {
+  const placed: LayoutNode[] = [];
+  const sections: LayoutSection[] = [];
+  const sorted = [...nodes].sort((a, b) => (b.file.lineCount || 1) - (a.file.lineCount || 1));
+
+  const totalW = Math.max(1600, Math.round(Math.sqrt(sorted.length) * 520));
+  const totalH = Math.max(960, Math.round(totalW * 0.62));
+  const gap = 14;
+
+  const weightOf = (n: GraphNode): number => Math.max(20, n.file.lineCount || 20);
+
+  const partition = (
+    items: GraphNode[],
+    x: number,
+    y: number,
+    w: number,
+    h: number
+  ) => {
+    if (items.length === 0) {
+      return;
+    }
+    if (items.length === 1) {
+      const data = items[0];
+      placed.push({
+        data,
+        x: Math.round(x + gap / 2),
+        y: Math.round(y + gap / 2),
+        width: Math.max(180, Math.round(w - gap)),
+        height: Math.max(96, Math.round(h - gap)),
+      });
+      return;
+    }
+    const totalWeight = items.reduce((s, n) => s + weightOf(n), 0);
+    let acc = 0;
+    let split = 1;
+    for (let i = 0; i < items.length - 1; i++) {
+      acc += weightOf(items[i]);
+      split = i + 1;
+      if (acc >= totalWeight * 0.5) {
+        break;
+      }
+    }
+    const ratio = acc / Math.max(1, totalWeight);
+    const left = items.slice(0, split);
+    const right = items.slice(split);
+
+    if (w >= h) {
+      const lw = w * ratio;
+      partition(left, x, y, lw, h);
+      partition(right, x + lw, y, w - lw, h);
+    } else {
+      const lh = h * ratio;
+      partition(left, x, y, w, lh);
+      partition(right, x, y + lh, w, h - lh);
+    }
+  };
+
+  partition(sorted, 0, 0, totalW, totalH);
+  return finalizeLayout('treemap', placed, sections, edges);
 }
