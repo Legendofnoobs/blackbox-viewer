@@ -1,0 +1,18 @@
+{
+  "savedFlows": [
+    {
+      "name": "Checkout End-to-End",
+      "fromPath": "frontend/components/CheckoutPage.tsx",
+      "mode": "forward"
+    },
+    {
+      "name": "Order Schema Blast Radius",
+      "fromPath": "backend-ts/models/order.schema.ts",
+      "mode": "blast"
+    }
+  ],
+  "notes": {
+    "frontend/components/CheckoutPage.tsx": "Main revenue entry point — calls orders and payments APIs in sequence.",
+    "backend-ts/services/payments.service.ts": "Refactor target: remove circular dependency with audit.service.ts."
+  }
+}

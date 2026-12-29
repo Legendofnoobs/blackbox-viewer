@@ -1,0 +1,6 @@
+{
+  "name": "blackbox-showcase-app",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Polyglot showcase repository exercising every Blackbox Viewer feature (Phases 1-10)."
+}
