@@ -23,7 +23,7 @@
       <button id="na-trace" type="button" role="menuitem"><span>Trace flow</span><span class="menu-hint">T</span></button>
       <button id="na-impact" type="button" role="menuitem"><span>Blast radius</span><span class="menu-hint">B</span></button>
       <div class="menu-sep"></div>
-      <button id="na-explode" type="button" role="menuitem"><span>Symbols</span><span class="menu-hint">S</span></button>
+      <button id="na-explode" type="button" role="menuitem"><span>Exports</span><span class="menu-hint">E</span></button>
       <button id="na-fold" type="button" role="menuitem"><span>Fold card</span><span class="menu-hint">F</span></button>
       <button id="na-focus" type="button" role="menuitem"><span>Focus neighbors</span><span class="menu-hint">N</span></button>
       <div class="menu-sep"></div>
@@ -49,7 +49,7 @@
       <div class="insp-actions">
         <button id="insp-trace" type="button">Trace flow</button>
         <button id="insp-blast" type="button">Blast radius</button>
-        <button id="insp-explode" type="button">Symbols</button>
+        <button id="insp-explode" type="button">Exports</button>
       </div>
       <div id="insp-body" class="insp-body"></div>
     </aside>
@@ -75,7 +75,7 @@
             type="search"
             placeholder="Search"
             autocomplete="off"
-            aria-label="Search files or symbols"
+            aria-label="Search files or exports"
           />
           <span id="search-count" class="search-count hidden"></span>
           <button id="search-prev" type="button" class="search-nav hidden" title="Previous match (Shift+Enter)" aria-label="Previous match">↑</button>
@@ -116,6 +116,10 @@
               <label class="switch-row">
                 <span id="hidden-toggle-label">Configs &amp; Tests</span>
                 <input id="toggle-hidden" type="checkbox" />
+              </label>
+              <label class="switch-row" title="When on, plain mouse wheel scrolls inside the hovered card instead of requiring Shift">
+                <span>Scroll card on wheel</span>
+                <input id="toggle-card-scroll" type="checkbox" />
               </label>
             </div>
 
@@ -199,7 +203,13 @@
           <div class="popover-section">
             <div class="popover-title">Controls</div>
             <div class="help-grid">
-              <span>Pan canvas</span><kbd>Drag</kbd>
+              <span>Pan canvas</span><kbd>Arrows</kbd> or <kbd>Drag</kbd>
+              <span>Pan faster</span><kbd>Shift + Arrows</kbd>
+              <span>Next / prev file</span><kbd>Tab</kbd> / <kbd>Shift+Tab</kbd>
+              <span>Open selected file</span><kbd>Enter</kbd>
+              <span>Quick peek</span><kbd>Space</kbd>
+              <span>Trace / Blast / Exports</span><kbd>T</kbd> / <kbd>B</kbd> / <kbd>E</kbd>
+              <span>Fold / Focus neighbors</span><kbd>F</kbd> / <kbd>N</kbd>
               <span>Scroll card</span><kbd>Shift + Wheel</kbd>
               <span>Search</span><kbd>Cmd/Ctrl+F</kbd> or <kbd>/</kbd>
               <span>Cycle matches</span><kbd>Enter</kbd> / <kbd>Shift+Enter</kbd>

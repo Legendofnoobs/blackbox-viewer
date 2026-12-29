@@ -6,6 +6,7 @@ import {
   CARD_PAD_Y,
   MAX_PREVIEW_LINES,
   computeGraphLayout,
+  wrapCodeLine,
   type CanvasLayout,
   type LayoutMode,
   type LayoutNode,
@@ -161,6 +162,7 @@ export class BlackboxCanvas {
   private activeFilter: QuickFilter = 'none';
   private languageFilter: string | null = null;
   private heatmapMode = false;
+  private scrollCardWithoutShift = false;
   private searchQuery = '';
   private flowPhase = 0;
   private isDragging = false;
@@ -482,6 +484,39 @@ export class BlackboxCanvas {
     this.activeFilter = enabled ? 'changed' : 'none';
     this.applyHighlightState();
     this.redrawEdges();
+  }
+
+  public setScrollCardWithoutShift(enabled: boolean): void {
+    this.scrollCardWithoutShift = enabled;
+  }
+
+  public panBy(dx: number, dy: number): void {
+    this.world.position.set(this.world.position.x + dx, this.world.position.y + dy);
+    this.scheduleCull();
+    this.emitMinimap();
+  }
+
+  public selectNextNode(delta: number): string | null {
+    if (!this.layout || this.layout.nodes.length === 0) {
+      return null;
+    }
+    const list = this.layout.nodes.filter((n) => this.matchesActiveFilter(n.data));
+    if (list.length === 0) {
+      return null;
+    }
+    const currentIdx = this.selectedPath
+      ? list.findIndex((n) => n.data.file.relativePath === this.selectedPath)
+      : -1;
+    const nextIdx =
+      currentIdx < 0
+        ? delta >= 0
+          ? 0
+          : list.length - 1
+        : (currentIdx + delta + list.length) % list.length;
+    const targetPath = list[nextIdx].data.file.relativePath;
+    this.setSelectedPath(targetPath);
+    this.focusNode(targetPath);
+    return targetPath;
   }
 
   public setHeatmapMode(enabled: boolean): void {
@@ -1329,12 +1364,29 @@ export class BlackboxCanvas {
       }
     } else {
       const totalPreview = data.previewLines.length;
-      const offset = Math.max(0, Math.min(this.scrollOffsets.get(data.file.relativePath) ?? 0, Math.max(0, totalPreview - MAX_PREVIEW_LINES)));
-      const lines = data.previewLines.slice(offset, offset + MAX_PREVIEW_LINES);
+      const offset = Math.max(
+        0,
+        Math.min(
+          this.scrollOffsets.get(data.file.relativePath) ?? 0,
+          Math.max(0, totalPreview - MAX_PREVIEW_LINES)
+        )
+      );
+      const sourceSlice = data.previewLines.slice(offset);
 
-      for (let i = 0; i < lines.length; i++) {
+      // Build wrapped visual rows so long lines wrap cleanly instead of clipping mid-glyph
+      const visualRows: { lineNo: number; text: string; isFirst: boolean }[] = [];
+      for (let i = 0; i < sourceSlice.length && visualRows.length < MAX_PREVIEW_LINES; i++) {
         const lineNo = offset + i + 1;
-        const y = CARD_HEADER_HEIGHT + CARD_PAD_Y + i * CARD_LINE_HEIGHT;
+        const wrapped = wrapCodeLine(sourceSlice[i]);
+        for (let w = 0; w < wrapped.length && visualRows.length < MAX_PREVIEW_LINES; w++) {
+          visualRows.push({ lineNo, text: wrapped[w], isFirst: w === 0 });
+        }
+      }
+
+      for (let r = 0; r < visualRows.length; r++) {
+        const vr = visualRows[r];
+        const lineNo = vr.lineNo;
+        const y = CARD_HEADER_HEIGHT + CARD_PAD_Y + r * CARD_LINE_HEIGHT;
         const diagSev = diagByLine.get(lineNo);
         const changedKind = changedByLine.get(lineNo);
 
@@ -1364,25 +1416,24 @@ export class BlackboxCanvas {
           ctx.fillRect(GUTTER_X + 1, y - 1.5, width - GUTTER_X - 1, CARD_LINE_HEIGHT);
         }
 
-        // Line number
-        ctx.fillStyle =
-          diagSev === 'error'
-            ? '#f87171'
-            : changedKind === 'added'
-              ? '#34d399'
-              : routeLineSet.has(lineNo)
-                ? '#d97706'
-                : '#3f3f46';
-        ctx.textAlign = 'right';
-        ctx.fillText(String(lineNo), GUTTER_X - 8, y);
+        // Line number on first visual row only (wrapped continuation rows stay clean)
+        if (vr.isFirst) {
+          ctx.fillStyle =
+            diagSev === 'error'
+              ? '#f87171'
+              : changedKind === 'added'
+                ? '#34d399'
+                : routeLineSet.has(lineNo)
+                  ? '#d97706'
+                  : '#52525b';
+          ctx.textAlign = 'right';
+          ctx.fillText(String(lineNo), GUTTER_X - 8, y);
+        }
 
-        // Tokenized code line
+        // Tokenized wrapped code segment
         ctx.textAlign = 'left';
         let x = codeStartX;
-        for (const tok of tokenizeLine(lines[i], data.file.language)) {
-          if (x > width - 14) {
-            break;
-          }
+        for (const tok of tokenizeLine(vr.text, data.file.language)) {
           ctx.fillStyle = tok.color;
           ctx.fillText(tok.text, x, y);
           x += ctx.measureText(tok.text).width;
@@ -1829,8 +1880,9 @@ export class BlackboxCanvas {
       (e: WheelEvent) => {
         e.preventDefault();
 
-        // Shift+Wheel scrolls inside the hovered code card (handle macOS deltaX conversion too)
-        if (e.shiftKey && this.hoveredPath && !this.isNodeFolded(this.hoveredPath)) {
+        // Scroll inside hovered code card (Shift+Wheel by default, or plain Wheel when toggled)
+        const shouldScrollCard = this.scrollCardWithoutShift || e.shiftKey;
+        if (shouldScrollCard && this.hoveredPath && !this.isNodeFolded(this.hoveredPath)) {
           const nv = this.nodeViews.find(
             (v) => v.node.data.file.relativePath === this.hoveredPath
           );
@@ -1859,8 +1911,11 @@ export class BlackboxCanvas {
         const worldBeforeX = (cursorX - this.world.position.x) / this.zoom;
         const worldBeforeY = (cursorY - this.world.position.y) / this.zoom;
 
-        const delta = e.deltaY < 0 ? 1.12 : 0.89;
-        const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, this.zoom * delta));
+        // Smooth proportional exponential zoom (gentle on trackpads and mice)
+        const clampedDelta = Math.max(-100, Math.min(100, e.deltaY));
+        const sensitivity = e.ctrlKey ? 0.006 : 0.0016;
+        const factor = Math.exp(-clampedDelta * sensitivity);
+        const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, this.zoom * factor));
 
         this.zoom = nextZoom;
         this.world.scale.set(this.zoom);
