@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 bb-protocol.workspace = true
 ignore.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

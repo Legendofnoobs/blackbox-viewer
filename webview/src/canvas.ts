@@ -47,9 +47,11 @@ export class BlackboxCanvas {
   private pulseLayer = new Graphics();
   private nodeLayer = new Container();
   private layout: CanvasLayout | null = null;
+  private clusterViews: { container: Container; x: number; y: number; width: number; height: number }[] = [];
   private nodeViews: NodeView[] = [];
   private activePulses = new Map<string, ActivePulse>();
   private diffBadges = new Map<string, Text>();
+  private cullScheduled = false;
 
   private zoom = 1;
   private currentTier: ZoomTier = 'MESO';
@@ -358,6 +360,44 @@ export class BlackboxCanvas {
       }
     }
     this.callbacks.onZoomChange(this.zoom, this.currentTier);
+    this.scheduleCull();
+  }
+
+  private scheduleCull(): void {
+    if (this.cullScheduled) {
+      return;
+    }
+    this.cullScheduled = true;
+    requestAnimationFrame(() => {
+      this.cullScheduled = false;
+      this.cullViewport();
+    });
+  }
+
+  private cullViewport(): void {
+    if (!this.layout || !this.mounted) {
+      return;
+    }
+    const viewW = this.host.clientWidth || 800;
+    const viewH = this.host.clientHeight || 600;
+    const margin = 180 / Math.max(0.1, this.zoom);
+    const minX = -this.world.position.x / this.zoom - margin;
+    const minY = -this.world.position.y / this.zoom - margin;
+    const maxX = (viewW - this.world.position.x) / this.zoom + margin;
+    const maxY = (viewH - this.world.position.y) / this.zoom + margin;
+
+    for (const cv of this.clusterViews) {
+      cv.container.visible =
+        cv.x + cv.width >= minX && cv.x <= maxX && cv.y + cv.height >= minY && cv.y <= maxY;
+    }
+
+    for (const nv of this.nodeViews) {
+      const n = nv.node;
+      nv.container.visible =
+        n.x + n.width >= minX && n.x <= maxX && n.y + n.height >= minY && n.y <= maxY;
+    }
+
+    this.redrawEdges();
   }
 
   private matchesSearch(node: GraphNode): boolean {
@@ -389,6 +429,7 @@ export class BlackboxCanvas {
     this.clusterLayer.removeChildren().forEach((c) => c.destroy({ children: true }));
     this.nodeLayer.removeChildren().forEach((c) => c.destroy({ children: true }));
     this.edgeLayer.clear();
+    this.clusterViews = [];
     this.nodeViews = [];
 
     if (!this.layout) {
@@ -396,18 +437,27 @@ export class BlackboxCanvas {
     }
 
     for (const cluster of this.layout.clusters) {
+      const container = new Container();
       const g = new Graphics();
       g.roundRect(cluster.x, cluster.y, cluster.width, cluster.height, 14);
       g.fill({ color: 0x161b22, alpha: 0.72 });
       g.stroke({ color: 0x30363d, width: 1.2 });
-      this.clusterLayer.addChild(g);
+      container.addChild(g);
 
       const label = new Text({
         text: `${cluster.label} (${cluster.nodes.length})`,
         style: this.clusterStyle,
       });
       label.position.set(cluster.x + 16, cluster.y + 13);
-      this.clusterLayer.addChild(label);
+      container.addChild(label);
+      this.clusterLayer.addChild(container);
+      this.clusterViews.push({
+        container,
+        x: cluster.x,
+        y: cluster.y,
+        width: cluster.width,
+        height: cluster.height,
+      });
     }
 
     for (const node of this.layout.nodes) {
@@ -589,6 +639,14 @@ export class BlackboxCanvas {
     const hasTrace = this.tracedPaths.size > 0;
     const hasHover = this.hoveredPath !== null;
 
+    const viewW = this.host.clientWidth || 800;
+    const viewH = this.host.clientHeight || 600;
+    const cullMargin = 200 / Math.max(0.1, this.zoom);
+    const viewMinX = -this.world.position.x / this.zoom - cullMargin;
+    const viewMinY = -this.world.position.y / this.zoom - cullMargin;
+    const viewMaxX = (viewW - this.world.position.x) / this.zoom + cullMargin;
+    const viewMaxY = (viewH - this.world.position.y) / this.zoom + cullMargin;
+
     for (const edge of this.layout.edges) {
       const src = this.layout.nodeByPath.get(edge.source);
       const dst = this.layout.nodeByPath.get(edge.target);
@@ -598,6 +656,17 @@ export class BlackboxCanvas {
 
       const isRoute = edge.kind === 'routeCall';
       const inTrace = hasTrace && this.tracedPaths.has(edge.source) && this.tracedPaths.has(edge.target);
+
+      // Skip edges completely outside the viewport unless part of an active trace spotlight
+      if (!inTrace) {
+        const srcVis =
+          src.x + src.width >= viewMinX && src.x <= viewMaxX && src.y + src.height >= viewMinY && src.y <= viewMaxY;
+        const dstVis =
+          dst.x + dst.width >= viewMinX && dst.x <= viewMaxX && dst.y + dst.height >= viewMinY && dst.y <= viewMaxY;
+        if (!srcVis && !dstVis) {
+          continue;
+        }
+      }
       const isActive =
         inTrace ||
         (!hasTrace && hasHover && (edge.source === this.hoveredPath || edge.target === this.hoveredPath));
@@ -693,6 +762,7 @@ export class BlackboxCanvas {
         this.isDragging = true;
       }
       this.world.position.set(this.worldStartX + dx, this.worldStartY + dy);
+      this.scheduleCull();
     });
 
     window.addEventListener('pointerup', () => {

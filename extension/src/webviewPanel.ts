@@ -74,7 +74,10 @@ export class BlackboxWebviewPanel {
   private async handleMessage(msg: WebviewMessage): Promise<void> {
     switch (msg.type) {
       case 'webview:ready': {
-        await this.pingAndScan(false);
+        const includeHidden = vscode.workspace
+          .getConfiguration('blackbox')
+          .get<boolean>('includeHiddenByDefault', false);
+        await this.pingAndScan(includeHidden);
         break;
       }
       case 'repo:rescan': {

@@ -10,6 +10,8 @@
     "build:webview": "pnpm --filter blackbox-webview build",
     "build:extension": "pnpm --filter blackbox-viewer-extension build",
     "build": "pnpm build:engine:debug && pnpm build:webview && pnpm build:extension",
+    "build:release": "bash scripts/bundle-engine.sh && pnpm build:webview && pnpm build:extension",
+    "bench:scale": "cargo test --release -p bb-graph --test scale_bench -- --ignored --nocapture",
     "typecheck": "pnpm --filter blackbox-webview typecheck && pnpm --filter blackbox-viewer-extension typecheck"
   }
 }
