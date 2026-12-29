@@ -218,10 +218,10 @@ export class BlackboxCanvas {
 
     const labelStyle = new TextStyle({
       fontFamily: CODE_FONT,
-      fontSize: 11,
+      fontSize: 12.5,
       fontWeight: '700',
-      letterSpacing: 1.4,
-      fill: 0x52525b,
+      letterSpacing: 1.5,
+      fill: 0x71717a,
     });
 
     for (const s of this.layout.sections) {
