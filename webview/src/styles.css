@@ -570,3 +570,9 @@ button:hover {
   font-size: 10.5px;
   color: #38bdf8;
 }
+
+.btn-runtime.running {
+  color: #34d399;
+  border-color: rgba(16, 185, 129, 0.5);
+  background: rgba(16, 185, 129, 0.14);
+}
