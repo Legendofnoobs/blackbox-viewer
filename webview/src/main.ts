@@ -1,5 +1,6 @@
 import './styles.css';
 import { BlackboxCanvas, type ZoomTier } from './canvas';
+import { EditorPortal } from './editorPortal';
 import type { HostMessage } from './types';
 
 declare function acquireVsCodeApi(): {
@@ -9,8 +10,10 @@ declare function acquireVsCodeApi(): {
 const vscode = acquireVsCodeApi();
 
 const canvasRoot = document.getElementById('canvas-root')!;
+const editorPortalRoot = document.getElementById('editor-portal')!;
 const engineBadge = document.getElementById('engine-badge')!;
 const statsLabel = document.getElementById('stats-label')!;
+const livePill = document.getElementById('live-pill')!;
 const zoomLabel = document.getElementById('zoom-label')!;
 const lodBadge = document.getElementById('lod-badge')!;
 const searchInput = document.getElementById('search-input') as HTMLInputElement;
@@ -20,9 +23,23 @@ const btnFit = document.getElementById('btn-fit')!;
 const btnRescan = document.getElementById('btn-rescan')!;
 const toast = document.getElementById('toast')!;
 
+let latestEditedPath: string | null = null;
+
+const editors = new EditorPortal(editorPortalRoot, {
+  onEdit: (relativePath, content) => {
+    vscode.postMessage({ type: 'file:edit', relativePath, content });
+  },
+  onSave: (relativePath) => {
+    vscode.postMessage({ type: 'file:save', relativePath });
+  },
+  onOpenInTab: (relativePath) => {
+    vscode.postMessage({ type: 'file:open', relativePath });
+  },
+});
+
 const canvas = new BlackboxCanvas(canvasRoot, {
   onOpenFile: (relativePath) => {
-    vscode.postMessage({ type: 'file:open', relativePath });
+    vscode.postMessage({ type: 'file:read', relativePath });
   },
   onZoomChange: (zoom, tier: ZoomTier) => {
     zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
@@ -62,11 +79,34 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       canvas.setGraph(nodes, edges);
       break;
     }
+    case 'file:content': {
+      editors.openOrFocus(msg.payload);
+      break;
+    }
+    case 'live:edit': {
+      const { relativePath, addedLines, removedLines, source } = msg.payload;
+      latestEditedPath = relativePath;
+      canvas.markLiveEdit(relativePath, addedLines, removedLines);
+      editors.applyLiveEdit(msg.payload);
+      const name = relativePath.split('/').pop() ?? relativePath;
+      const tag = source === 'disk' ? 'AI' : 'LIVE';
+      livePill.textContent = `${tag}: ${name} (+${addedLines} -${removedLines})`;
+      livePill.classList.remove('hidden');
+      break;
+    }
     case 'engine:error': {
       showError(msg.payload.message);
       break;
     }
   }
+});
+
+livePill.addEventListener('click', () => {
+  if (!latestEditedPath) {
+    return;
+  }
+  canvas.focusNode(latestEditedPath);
+  vscode.postMessage({ type: 'file:read', relativePath: latestEditedPath });
 });
 
 searchInput.addEventListener('input', () => {
