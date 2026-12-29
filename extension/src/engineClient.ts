@@ -8,6 +8,8 @@ import type {
   PingResult,
   ScanParams,
   ScanResult,
+  TraceParams,
+  TraceResult,
 } from './protocol';
 
 interface PendingCall {
@@ -161,6 +163,10 @@ export class EngineClient {
 
   public getGraph(params: ScanParams): Promise<GraphResult> {
     return this.request<GraphResult>('repo/graph', params);
+  }
+
+  public traceFromFile(params: TraceParams): Promise<TraceResult> {
+    return this.request<TraceResult>('trace/fromFile', params);
   }
 
   public dispose(): void {
