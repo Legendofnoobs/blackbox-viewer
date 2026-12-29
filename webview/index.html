@@ -29,6 +29,11 @@
           placeholder="Search files or symbols… (Enter)"
           autocomplete="off"
         />
+        <div class="layout-switch" role="group" aria-label="Canvas layout mode">
+          <button type="button" data-layout="flow" class="active" title="Left-to-right architectural layers">Flow</button>
+          <button type="button" data-layout="groups" title="Grouped by app / folder">Groups</button>
+          <button type="button" data-layout="auto" title="Connected dependency islands">Auto</button>
+        </div>
         <label class="toggle">
           <input id="toggle-edges" type="checkbox" checked />
           <span>Edges</span>
