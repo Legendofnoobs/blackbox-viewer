@@ -1,6 +1,7 @@
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
+use bb_graph::build_repository_graph;
 use bb_protocol::{JsonRpcRequest, JsonRpcResponse, PingResult, ScanParams};
 use bb_scanner::scan_repository;
 
@@ -75,6 +76,23 @@ fn handle_line(raw: &str) -> JsonRpcResponse {
             };
 
             match scan_repository(Path::new(&params.root_path), params.include_hidden) {
+                Ok(result) => JsonRpcResponse::ok(req.id, serde_json::to_value(result).unwrap()),
+                Err(err) => JsonRpcResponse::err(req.id, INTERNAL_ERROR, err.to_string()),
+            }
+        }
+        "repo/graph" => {
+            let params: ScanParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    return JsonRpcResponse::err(
+                        req.id,
+                        INVALID_PARAMS,
+                        format!("Invalid repo/graph params: {err}"),
+                    );
+                }
+            };
+
+            match build_repository_graph(Path::new(&params.root_path), params.include_hidden) {
                 Ok(result) => JsonRpcResponse::ok(req.id, serde_json::to_value(result).unwrap()),
                 Err(err) => JsonRpcResponse::err(req.id, INTERNAL_ERROR, err.to_string()),
             }
