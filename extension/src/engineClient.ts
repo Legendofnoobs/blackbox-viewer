@@ -10,7 +10,6 @@ import type {
   JsonRpcResponse,
   PingResult,
   ScanParams,
-  ScanResult,
   TraceParams,
   TraceResult,
 } from './protocol';
@@ -18,7 +17,10 @@ import type {
 interface PendingCall {
   resolve: (value: unknown) => void;
   reject: (reason: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
 }
+
+const DEFAULT_TIMEOUT_MS = 30_000;
 
 export class EngineClient {
   private proc: ChildProcessWithoutNullStreams | null = null;
@@ -63,14 +65,19 @@ export class EngineClient {
     });
 
     this.proc = proc;
-    this.rl = readline.createInterface({ input: proc.stdout });
+    const rl = readline.createInterface({ input: proc.stdout });
+    this.rl = rl;
 
-    this.rl.on('line', (line) => {
+    rl.on('line', (line) => {
       const trimmed = line.trim();
       if (!trimmed) {
         return;
       }
       this.handleLine(trimmed);
+    });
+
+    proc.stdin.on('error', (err) => {
+      this.log(`[engine stdin error] ${err.message}`);
     });
 
     proc.stderr.on('data', (chunk: Buffer) => {
@@ -79,6 +86,9 @@ export class EngineClient {
 
     proc.on('exit', (code, signal) => {
       this.log(`Engine exited (code=${code}, signal=${signal})`);
+      if (this.proc !== proc) {
+        return;
+      }
       this.cleanupPending(new Error(`blackbox-engine exited (code=${code})`));
       this.proc = null;
       this.rl?.close();
@@ -87,7 +97,12 @@ export class EngineClient {
 
     proc.on('error', (err) => {
       this.log(`Engine spawn error: ${err.message}`);
+      if (this.proc !== proc) {
+        return;
+      }
       this.cleanupPending(err);
+      this.rl?.close();
+      this.rl = null;
       this.proc = null;
     });
   }
@@ -102,6 +117,9 @@ export class EngineClient {
     }
 
     if (typeof msg.id !== 'number') {
+      if (msg.error) {
+        this.log(`[engine error] [${msg.error.code}] ${msg.error.message}`);
+      }
       return;
     }
 
@@ -110,6 +128,7 @@ export class EngineClient {
       return;
     }
 
+    clearTimeout(pending.timer);
     this.pending.delete(msg.id);
     if (msg.error) {
       pending.reject(new Error(`[${msg.error.code}] ${msg.error.message}`));
@@ -120,17 +139,19 @@ export class EngineClient {
 
   private cleanupPending(err: Error): void {
     for (const call of this.pending.values()) {
+      clearTimeout(call.timer);
       call.reject(err);
     }
     this.pending.clear();
   }
 
-  public request<T>(method: string, params: unknown): Promise<T> {
+  public async request<T>(method: string, params: unknown, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
     if (!this.proc) {
       this.start();
     }
-    if (!this.proc) {
-      return Promise.reject(new Error('Failed to start blackbox-engine'));
+    const proc = this.proc;
+    if (!proc) {
+      throw new Error('Failed to start blackbox-engine');
     }
 
     const id = this.nextId++;
@@ -142,17 +163,44 @@ export class EngineClient {
     });
 
     return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pending.delete(id)) {
+          reject(new Error(`blackbox-engine request timed out: ${method}`));
+        }
+      }, timeoutMs);
+
       this.pending.set(id, {
         resolve: resolve as (value: unknown) => void,
         reject,
+        timer,
       });
 
-      this.proc!.stdin.write(payload + '\n', (err) => {
+      proc.stdin.write(payload + '\n', (err) => {
         if (err) {
-          this.pending.delete(id);
-          reject(err);
+          const call = this.pending.get(id);
+          if (call) {
+            clearTimeout(call.timer);
+            this.pending.delete(id);
+            reject(err);
+          }
         }
       });
+    });
+  }
+
+  public notify(method: string, params: unknown): void {
+    if (!this.proc) {
+      return;
+    }
+    const payload = JSON.stringify({
+      jsonrpc: '2.0',
+      method,
+      params,
+    });
+    this.proc.stdin.write(payload + '\n', (err) => {
+      if (err) {
+        this.log(`[engine notify error] ${err.message}`);
+      }
     });
   }
 
@@ -160,8 +208,8 @@ export class EngineClient {
     return this.request<PingResult>('engine/ping', {});
   }
 
-  public scanRepository(params: ScanParams): Promise<ScanResult> {
-    return this.request<ScanResult>('repo/scan', params);
+  public invalidateRepo(rootPath: string): void {
+    this.notify('repo/invalidate', { rootPath });
   }
 
   public getGraph(params: ScanParams): Promise<GraphResult> {

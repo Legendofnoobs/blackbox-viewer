@@ -89,7 +89,7 @@ export interface SymbolInfo {
   exported: boolean;
 }
 
-export type EdgeKind = 'import' | 'call' | 'routeCall';
+export type EdgeKind = 'import' | 'routeCall';
 
 export interface GraphEdge {
   source: string;
@@ -97,7 +97,10 @@ export interface GraphEdge {
   kind: EdgeKind;
   label: string;
   line: number;
+  targetLine?: number | null;
+  isTypeOnly?: boolean;
   isCycleEdge: boolean;
+  isBackwardsEdge: boolean;
 }
 
 export interface GraphNode {
@@ -108,6 +111,7 @@ export interface GraphNode {
   outgoingCount: number;
   incomingCount: number;
   inCycle: boolean;
+  backwardsCount: number;
   isHub: boolean;
   isUnreferenced: boolean;
   churnCount: number;
@@ -162,6 +166,8 @@ export interface TraceResult {
   originPath: string;
   steps: TraceStep[];
   matchedRoute: HttpEndpoint | null;
+  truncated: boolean;
+  totalReachable: number;
 }
 
 export interface BlastRadiusSummary {
@@ -175,6 +181,8 @@ export interface BlastRadiusResult {
   targetPath: string;
   steps: TraceStep[];
   summary: BlastRadiusSummary;
+  truncated: boolean;
+  totalReachable: number;
 }
 
 export interface ExplodeParams {
@@ -186,6 +194,8 @@ export interface SymbolEdge {
   fromSymbol: string;
   toSymbol: string;
   line: number;
+  fromLine?: number;
+  toLine?: number;
 }
 
 export interface ExplodeResult {

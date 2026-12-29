@@ -24,10 +24,19 @@ pub struct BlackboxConfig {
 impl BlackboxConfig {
     pub fn load_from_root(root: &Path) -> Self {
         let cfg_path = root.join(".blackboxrc.json");
-        let Ok(raw) = fs::read_to_string(cfg_path) else {
+        let Ok(raw) = fs::read_to_string(&cfg_path) else {
             return Self::default();
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        match serde_json::from_str(&raw) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                eprintln!(
+                    "[blackbox-engine] Warning: failed to parse {}: {err}",
+                    cfg_path.display()
+                );
+                Self::default()
+            }
+        }
     }
 }
 
@@ -42,6 +51,7 @@ pub enum ScanError {
 /// Directories that are always excluded and never traversed.
 const EXCLUDED_DIRS: &[&str] = &[
     ".git",
+    ".blackbox",
     "node_modules",
     "target",
     "dist",
@@ -79,8 +89,8 @@ const EXCLUDED_FILES: &[&str] = &[
     ".ds_store",
 ];
 
-/// Maximum file size (2 MB) for line counting.
-const MAX_LINE_COUNT_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum file size (2 MB) for line counting and text analysis.
+pub const MAX_LINE_COUNT_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Scans a repository root and returns classified files sorted by relative path.
 pub fn scan_repository(root: &Path, include_hidden: bool) -> Result<ScanResult, ScanError> {
@@ -98,16 +108,19 @@ pub fn scan_repository(root: &Path, include_hidden: bool) -> Result<ScanResult, 
         .exclude_dirs
         .iter()
         .map(|s| s.to_lowercase())
+        .filter(|s| !s.is_empty())
         .collect();
     let extra_exclude_files: Vec<String> = config
         .exclude_files
         .iter()
         .map(|s| s.to_lowercase())
+        .filter(|s| !s.is_empty())
         .collect();
     let hide_patterns: Vec<String> = config
         .hide_patterns
         .iter()
-        .map(|s| s.to_lowercase())
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
         .collect();
 
     let walker = WalkBuilder::new(&canonical_root)
@@ -132,10 +145,11 @@ pub fn scan_repository(root: &Path, include_hidden: bool) -> Result<ScanResult, 
     let mut total_lines: u32 = 0;
 
     for result in walker.flatten() {
-        let path = result.path();
-        if !path.is_file() {
+        // Do not follow symlinks that could escape the workspace root
+        if !result.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
+        let path = result.path();
 
         let rel = match path.strip_prefix(&canonical_root) {
             Ok(p) => p,
@@ -147,18 +161,17 @@ pub fn scan_repository(root: &Path, include_hidden: bool) -> Result<ScanResult, 
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let directory = rel
-            .parent()
-            .map(to_posix_string)
-            .unwrap_or_default();
+        let directory = rel.parent().map(to_posix_string).unwrap_or_default();
 
         let size_bytes = result.metadata().map(|m| m.len()).unwrap_or(0);
         let language = detect_language(&name);
         let rel_lower = relative_path.to_lowercase();
+        let (base_category, base_visibility) = classify_file(&relative_path, &name, language);
         let (category, visibility) = if hide_patterns.iter().any(|p| rel_lower.contains(p)) {
-            (FileCategory::Generated, FileVisibility::HiddenByDefault)
+            // Preserve the file's real architectural category when hidden via .blackboxrc.json
+            (base_category, FileVisibility::HiddenByDefault)
         } else {
-            classify_file(&relative_path, &name, language)
+            (base_category, base_visibility)
         };
 
         match visibility {
@@ -244,13 +257,18 @@ fn is_text_language(lang: Language) -> bool {
     !matches!(lang, Language::Other)
 }
 
+fn in_dir(rel_lower: &str, dir: &str) -> bool {
+    let needle = format!("/{dir}/");
+    let prefix = format!("{dir}/");
+    rel_lower.starts_with(&prefix) || rel_lower.contains(&needle)
+}
+
 fn classify_file(relative_path: &str, name: &str, language: Language) -> (FileCategory, FileVisibility) {
     let rel_lower = relative_path.to_lowercase();
     let name_lower = name.to_lowercase();
 
     // Generated files
-    if rel_lower.contains("/bindings/")
-        || rel_lower.starts_with("bindings/")
+    if in_dir(&rel_lower, "bindings")
         || name_lower.ends_with(".d.ts")
         || name_lower.ends_with(".pb.go")
         || name_lower.ends_with("_pb2.py")
@@ -295,7 +313,9 @@ fn classify_file(relative_path: &str, name: &str, language: Language) -> (FileCa
 fn is_config_file(name_lower: &str, language: Language) -> bool {
     if name_lower.starts_with('.')
         || name_lower == "dockerfile"
+        || name_lower.starts_with("dockerfile.")
         || name_lower == "makefile"
+        || name_lower.starts_with("makefile.")
         || name_lower == "procfile"
         || name_lower == "justfile"
         || matches!(language, Language::Json | Language::Yaml | Language::Toml)
@@ -303,34 +323,24 @@ fn is_config_file(name_lower: &str, language: Language) -> bool {
         return true;
     }
 
-    let config_markers = [
-        ".config.",
-        "tsconfig",
-        "eslint",
-        "prettier",
-        "vite.config",
-        "vitest.config",
-        "jest.config",
-        "webpack.config",
-        "rollup.config",
-        "tailwind.config",
-        "postcss.config",
-        "next.config",
-        "babel.config",
-        "tsup.config",
-        "setup.py",
-        "conftest.py",
-        "build.rs",
-    ];
+    if name_lower.contains(".config.")
+        || (name_lower.starts_with("tsconfig") && name_lower.ends_with(".json"))
+        || (name_lower.starts_with("jsconfig") && name_lower.ends_with(".json"))
+        || name_lower.starts_with("eslint.config.")
+        || name_lower.starts_with("prettier.config.")
+        || name_lower == "setup.py"
+        || name_lower == "conftest.py"
+        || name_lower == "build.rs"
+    {
+        return true;
+    }
 
-    config_markers.iter().any(|m| name_lower.contains(m))
+    false
 }
 
 fn is_test_file(rel_lower: &str, name_lower: &str) -> bool {
-    rel_lower.contains("/__tests__/")
-        || rel_lower.starts_with("__tests__/")
-        || rel_lower.contains("/tests/")
-        || rel_lower.starts_with("tests/")
+    in_dir(rel_lower, "__tests__")
+        || in_dir(rel_lower, "tests")
         || name_lower.contains(".test.")
         || name_lower.contains(".spec.")
         || name_lower.ends_with("_test.py")
@@ -341,18 +351,18 @@ fn is_test_file(rel_lower: &str, name_lower: &str) -> bool {
 
 fn classify_source_role(rel_lower: &str, name_lower: &str, language: Language) -> FileCategory {
     if matches!(language, Language::Sql)
-        || rel_lower.contains("/models/")
-        || rel_lower.contains("/schema/")
-        || rel_lower.contains("/schemas/")
-        || rel_lower.contains("/entities/")
+        || in_dir(rel_lower, "models")
+        || in_dir(rel_lower, "schema")
+        || in_dir(rel_lower, "schemas")
+        || in_dir(rel_lower, "entities")
         || name_lower.contains("schema.")
         || name_lower.contains("model.")
     {
         return FileCategory::DataOrSchema;
     }
 
-    if rel_lower.contains("/routes/")
-        || rel_lower.contains("/routers/")
+    if in_dir(rel_lower, "routes")
+        || in_dir(rel_lower, "routers")
         || name_lower == "route.ts"
         || name_lower == "route.js"
         || name_lower == "urls.py"
@@ -362,48 +372,73 @@ fn classify_source_role(rel_lower: &str, name_lower: &str, language: Language) -
         return FileCategory::RouteOrRouter;
     }
 
-    if rel_lower.contains("/controllers/")
-        || rel_lower.contains("/handlers/")
+    if in_dir(rel_lower, "controllers")
+        || in_dir(rel_lower, "handlers")
         || name_lower.contains("controller.")
         || name_lower.contains("handler.")
     {
         return FileCategory::ControllerOrHandler;
     }
 
-    if rel_lower.contains("/api/")
-        || rel_lower.contains("/clients/")
-        || name_lower.contains("client.")
-        || name_lower.contains("api.")
+    if in_dir(rel_lower, "api")
+        || in_dir(rel_lower, "clients")
+        || name_lower.ends_with("api.ts")
+        || name_lower.ends_with("api.tsx")
+        || name_lower.ends_with("api.js")
+        || name_lower.ends_with("api.jsx")
+        || name_lower.ends_with("apiclient.ts")
+        || name_lower.ends_with("apiclient.js")
+        || name_lower == "client.ts"
+        || name_lower == "client.js"
+        || name_lower == "api.ts"
+        || name_lower == "api.js"
     {
         return FileCategory::ApiClient;
     }
 
-    if rel_lower.contains("/services/")
-        || name_lower.contains("service.")
-    {
+    if in_dir(rel_lower, "services") || name_lower.contains("service.") {
         return FileCategory::ServiceOrDomain;
     }
 
-    if rel_lower.contains("/components/")
-        || matches!(language, Language::Tsx | Language::Jsx)
-    {
-        if rel_lower.contains("/pages/") || rel_lower.contains("/app/") || name_lower.starts_with("page.") || name_lower.starts_with("layout.") {
+    if in_dir(rel_lower, "components") || matches!(language, Language::Tsx | Language::Jsx) {
+        let is_next_entry = in_dir(rel_lower, "app")
+            && (name_lower.starts_with("page.")
+                || name_lower.starts_with("layout.")
+                || name_lower.starts_with("loading.")
+                || name_lower.starts_with("error.")
+                || name_lower.starts_with("not-found.")
+                || name_lower.starts_with("template."));
+        if in_dir(rel_lower, "pages")
+            || is_next_entry
+            || name_lower.starts_with("page.")
+            || name_lower.starts_with("layout.")
+        {
             return FileCategory::PageOrEntry;
         }
         return FileCategory::UiComponent;
     }
 
+    // Shared library/barrel files stay Source (not PageOrEntry rank 0) to avoid false backwards edges
     if matches!(
         name_lower,
-        "main.rs" | "lib.rs" | "main.py" | "app.py" | "index.ts" | "index.js" | "server.ts" | "server.js" | "main.ts" | "main.go"
-    ) || rel_lower.contains("/pages/")
+        "main.rs"
+            | "main.py"
+            | "app.py"
+            | "server.ts"
+            | "server.js"
+            | "main.ts"
+            | "main.go"
+            | "extension.ts"
+            | "extension.js"
+            | "index.html"
+    ) || in_dir(rel_lower, "pages")
     {
         return FileCategory::PageOrEntry;
     }
 
-    if rel_lower.contains("/utils/")
-        || rel_lower.contains("/helpers/")
-        || rel_lower.contains("/lib/")
+    if in_dir(rel_lower, "utils")
+        || in_dir(rel_lower, "helpers")
+        || in_dir(rel_lower, "lib")
         || name_lower.contains("util.")
         || name_lower.contains("helper.")
     {
@@ -455,51 +490,58 @@ mod tests {
         write_file(root, "node_modules/react/index.js", "module.exports = {};");
         write_file(root, "target/debug/app", "binary");
         write_file(root, "pnpm-lock.yaml", "lockfileVersion: '9.0'");
+        write_file(root, ".blackbox/workspace.json", "{}");
 
         // Hidden by default
         write_file(root, "package.json", "{\"name\":\"demo\"}\n");
         write_file(root, "tsconfig.json", "{}\n");
         write_file(root, "vite.config.ts", "export default {};\n");
+        write_file(root, "Dockerfile.prod", "FROM node:20\n");
         write_file(root, "README.md", "# Demo\n");
         write_file(root, "src/utils/math.test.ts", "test('ok', () => {});\n");
 
-        // Shown by default
+        // Shown by default (including root-level architectural dirs)
         write_file(root, "src/components/Button.tsx", "export function Button() {}\nline2\n");
+        write_file(root, "src/app/components/Card.tsx", "export function Card() {}\n");
         write_file(root, "src/api/orders.ts", "export const fetchOrders = () => {};\n");
-        write_file(root, "backend/routes/orders.py", "def get_orders(): pass\n");
+        write_file(root, "routes/orders.py", "def get_orders(): pass\n");
         write_file(root, "backend/controllers/order_controller.rs", "pub fn create() {}\n");
         write_file(root, "backend/services/order_service.ts", "export class OrderService {}\n");
+        write_file(root, "src/eslint_runner.ts", "export function run() {}\n");
+        write_file(root, "src/lib.rs", "pub fn helper() {}\n");
 
         let shown_only = scan_repository(root, false).unwrap();
-        assert_eq!(shown_only.stats.shown_files, 5);
-        assert_eq!(shown_only.stats.hidden_files, 5);
-        assert_eq!(shown_only.files.len(), 5);
-
-        let paths: Vec<&str> = shown_only.files.iter().map(|f| f.relative_path.as_str()).collect();
-        assert!(paths.contains(&"src/components/Button.tsx"));
-        assert!(paths.contains(&"src/api/orders.ts"));
-        assert!(paths.contains(&"backend/routes/orders.py"));
-        assert!(paths.contains(&"backend/controllers/order_controller.rs"));
-        assert!(paths.contains(&"backend/services/order_service.ts"));
+        assert_eq!(shown_only.stats.shown_files, 8);
+        assert_eq!(shown_only.stats.hidden_files, 6);
+        assert_eq!(shown_only.files.len(), 8);
 
         let button = shown_only.files.iter().find(|f| f.name == "Button.tsx").unwrap();
         assert_eq!(button.category, FileCategory::UiComponent);
         assert_eq!(button.language, Language::Tsx);
         assert_eq!(button.line_count, 2);
 
+        let card = shown_only.files.iter().find(|f| f.name == "Card.tsx").unwrap();
+        assert_eq!(card.category, FileCategory::UiComponent);
+
+        let routes = shown_only.files.iter().find(|f| f.relative_path == "routes/orders.py").unwrap();
+        assert_eq!(routes.category, FileCategory::RouteOrRouter);
+
+        let lib = shown_only.files.iter().find(|f| f.relative_path == "src/lib.rs").unwrap();
+        assert_eq!(lib.category, FileCategory::Source);
+
         let with_hidden = scan_repository(root, true).unwrap();
-        assert_eq!(with_hidden.files.len(), 10);
+        assert_eq!(with_hidden.files.len(), 14);
     }
 
     #[test]
-    fn respects_blackboxrc_config() {
+    fn respects_blackboxrc_config_and_preserves_category() {
         let dir = tempdir().unwrap();
         let root = dir.path();
 
         write_file(
             root,
             ".blackboxrc.json",
-            r#"{"excludeDirs":["storybook-static"],"hidePatterns":["migrations/"]}"#,
+            r#"{"excludeDirs":["storybook-static"],"hidePatterns":["migrations/",""]}"#,
         );
         write_file(root, "storybook-static/bundle.js", "console.log(1);");
         write_file(root, "db/migrations/001.sql", "CREATE TABLE t (id INT);");
@@ -511,6 +553,8 @@ mod tests {
 
         let all = scan_repository(root, true).unwrap();
         assert!(!all.files.iter().any(|f| f.relative_path.contains("storybook-static")));
-        assert!(all.files.iter().any(|f| f.relative_path == "db/migrations/001.sql"));
+        let mig = all.files.iter().find(|f| f.relative_path == "db/migrations/001.sql").unwrap();
+        assert_eq!(mig.category, FileCategory::DataOrSchema);
+        assert_eq!(mig.visibility, FileVisibility::HiddenByDefault);
     }
 }

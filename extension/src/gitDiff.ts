@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 
 export interface GitCommitSummary {
   hash: string;
@@ -17,12 +17,20 @@ export interface GitDiffResult {
 }
 
 const MAX_DIFF_LINES = 1200;
+const SAFE_GIT_REF_RE = /^[A-Za-z0-9._/~^@:{}-]+$/;
+
+function isSafeGitRef(ref: string): boolean {
+  if (!ref || ref.startsWith('-') || ref.length > 200) {
+    return false;
+  }
+  return SAFE_GIT_REF_RE.test(ref);
+}
 
 function runGit(rootPath: string, args: string[]): Promise<string> {
   return new Promise((resolve) => {
     execFile(
       'git',
-      args,
+      ['-c', 'core.quotePath=false', ...args],
       { cwd: rootPath, maxBuffer: 4 * 1024 * 1024 },
       (err, stdout) => {
         if (err) {
@@ -35,9 +43,64 @@ function runGit(rootPath: string, args: string[]): Promise<string> {
   });
 }
 
+function runGitStreamTruncated(
+  rootPath: string,
+  args: string[],
+  maxLines: number
+): Promise<{ text: string; totalLines: number; truncated: boolean }> {
+  return new Promise((resolve) => {
+    const proc = spawn('git', ['-c', 'core.quotePath=false', ...args], {
+      cwd: rootPath,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const collected: string[] = [];
+    let totalLines = 0;
+    let truncated = false;
+    let remainder = '';
+    let settled = false;
+
+    const finish = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (remainder && !truncated) {
+        totalLines++;
+        if (collected.length < maxLines) {
+          collected.push(remainder);
+        } else {
+          truncated = true;
+        }
+      }
+      resolve({ text: collected.join('\n'), totalLines, truncated });
+    };
+
+    proc.stdout.setEncoding('utf8');
+    proc.stdout.on('data', (chunk: string) => {
+      const data = remainder + chunk;
+      const lines = data.split('\n');
+      remainder = lines.pop() ?? '';
+      for (const line of lines) {
+        totalLines++;
+        if (collected.length < maxLines) {
+          collected.push(line);
+        } else {
+          truncated = true;
+          proc.kill();
+          finish();
+          return;
+        }
+      }
+    });
+
+    proc.on('error', finish);
+    proc.on('close', finish);
+  });
+}
+
 async function resolveDefaultBranch(rootPath: string): Promise<string> {
   const sym = (await runGit(rootPath, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'])).trim();
-  if (sym) {
+  if (sym && isSafeGitRef(sym)) {
     return sym;
   }
   for (const candidate of ['main', 'master', 'develop', 'trunk']) {
@@ -58,10 +121,11 @@ export async function listRecentCommits(
   if (!rootPath) {
     return [];
   }
+  const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
   const args = [
     'log',
-    `-n`,
-    String(limit),
+    '-n',
+    String(safeLimit),
     '--pretty=format:%H%x1f%h%x1f%an%x1f%ar%x1f%s',
   ];
   if (relativePath) {
@@ -95,51 +159,70 @@ export async function getDiffForRef(
   if (!rootPath) {
     return { label: 'Working tree', diffText: '', files: [], truncated: false, totalLines: 0 };
   }
-  let args: string[];
+  let diffArgs: string[];
+  let nameArgs: string[];
   let refLabel: string;
   if (ref === 'branch') {
     const base = await resolveDefaultBranch(rootPath);
-    args = ['diff', '--unified=3', `${base}...HEAD`];
+    diffArgs = ['diff', '--no-ext-diff', '--src-prefix=a/', '--dst-prefix=b/', '--unified=3', `${base}...HEAD`];
+    nameArgs = ['diff', '--name-only', '-z', `${base}...HEAD`];
     refLabel = `Branch vs ${base}`;
   } else if (ref === 'staged') {
-    args = ['diff', '--unified=3', '--cached'];
+    diffArgs = ['diff', '--no-ext-diff', '--src-prefix=a/', '--dst-prefix=b/', '--unified=3', '--cached'];
+    nameArgs = ['diff', '--name-only', '-z', '--cached'];
     refLabel = 'Staged changes';
   } else if (ref === 'unstaged') {
-    args = ['diff', '--unified=3'];
+    diffArgs = ['diff', '--no-ext-diff', '--src-prefix=a/', '--dst-prefix=b/', '--unified=3'];
+    nameArgs = ['diff', '--name-only', '-z'];
     refLabel = 'Unstaged changes';
   } else if (ref) {
-    args = ['show', '--unified=3', '--format=', ref];
+    if (!isSafeGitRef(ref)) {
+      return {
+        label: 'Invalid git ref',
+        diffText: '',
+        files: [],
+        truncated: false,
+        totalLines: 0,
+      };
+    }
+    diffArgs = ['show', '--no-ext-diff', '--src-prefix=a/', '--dst-prefix=b/', '--unified=3', '--format=', '--end-of-options', ref];
+    nameArgs = ['show', '--name-only', '--format=', '-z', '--end-of-options', ref];
     refLabel = `Commit ${ref.slice(0, 7)}`;
   } else {
-    // Working tree: show both staged and unstaged changes against HEAD
-    args = ['diff', '--unified=3', 'HEAD'];
+    diffArgs = ['diff', '--no-ext-diff', '--src-prefix=a/', '--dst-prefix=b/', '--unified=3', 'HEAD'];
+    nameArgs = ['diff', '--name-only', '-z', 'HEAD'];
     refLabel = 'Working tree (vs HEAD)';
   }
   if (relativePath) {
-    args.push('--', relativePath);
+    diffArgs.push('--', relativePath);
+    nameArgs.push('--', relativePath);
   }
-  let rawDiff = await runGit(rootPath, args);
-  if (!ref && !rawDiff.trim()) {
-    // Fallback for repos without an initial commit
-    const fallbackArgs = ['diff', '--unified=3'];
+
+  let [diffRes, namesRaw] = await Promise.all([
+    runGitStreamTruncated(rootPath, diffArgs, MAX_DIFF_LINES),
+    runGit(rootPath, nameArgs),
+  ]);
+
+  if (!ref && !diffRes.text.trim()) {
+    const fallbackDiff = ['diff', '--no-ext-diff', '--src-prefix=a/', '--dst-prefix=b/', '--unified=3'];
+    const fallbackNames = ['diff', '--name-only', '-z'];
     if (relativePath) {
-      fallbackArgs.push('--', relativePath);
+      fallbackDiff.push('--', relativePath);
+      fallbackNames.push('--', relativePath);
     }
-    rawDiff = await runGit(rootPath, fallbackArgs);
+    [diffRes, namesRaw] = await Promise.all([
+      runGitStreamTruncated(rootPath, fallbackDiff, MAX_DIFF_LINES),
+      runGit(rootPath, fallbackNames),
+    ]);
   }
-  const files: string[] = [];
-  const allLines = rawDiff.split('\n');
-  for (const line of allLines) {
-    if (line.startsWith('diff --git ')) {
-      const m = line.match(/b\/(.+)$/);
-      if (m && !files.includes(m[1])) {
-        files.push(m[1]);
-      }
-    }
-  }
-  const totalLines = allLines.length;
-  const truncated = totalLines > MAX_DIFF_LINES;
-  const diffText = truncated ? allLines.slice(0, MAX_DIFF_LINES).join('\n') : rawDiff;
+
+  const files = Array.from(new Set(namesRaw.split('\0').filter(Boolean)));
   const label = relativePath ? `${refLabel} · ${relativePath}` : refLabel;
-  return { label, diffText, files, truncated, totalLines };
+  return {
+    label,
+    diffText: diffRes.text,
+    files,
+    truncated: diffRes.truncated,
+    totalLines: diffRes.totalLines,
+  };
 }

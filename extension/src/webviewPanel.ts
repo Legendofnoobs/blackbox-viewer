@@ -9,12 +9,12 @@ import { RuntimeTelemetryServer } from './runtimeServer';
 import { resolveSymbolLinks } from './lspBridge';
 import { BlackboxMcpServer } from './mcpServer';
 import { getDiffForRef, listRecentCommits } from './gitDiff';
+import { resolveWithinRoot, toRelativePosix } from './pathUtils';
 
 type WebviewMessage =
   | { type: 'webview:ready' }
   | { type: 'repo:rescan'; includeHidden: boolean }
   | { type: 'file:open'; relativePath: string; line?: number }
-  | { type: 'file:preload'; relativePath: string }
   | { type: 'file:openInPlace'; relativePath: string; line?: number }
   | { type: 'file:read'; relativePath: string }
   | { type: 'file:edit'; relativePath: string; content: string }
@@ -30,7 +30,16 @@ type WebviewMessage =
   | { type: 'mcp:toggle'; enabled: boolean }
   | { type: 'git:commits'; relativePath?: string }
   | { type: 'git:diff'; ref?: string; relativePath?: string }
-  | { type: 'workspace:selectRoot'; rootPath: string };
+  | { type: 'workspace:selectRoot'; rootPath: string }
+  | { type: 'canvas:exportPng'; dataUrl: string };
+
+function resolveWebviewDist(extensionUri: vscode.Uri): vscode.Uri {
+  const bundled = vscode.Uri.joinPath(extensionUri, 'webview-dist');
+  if (fs.existsSync(path.join(bundled.fsPath, 'index.html'))) {
+    return bundled;
+  }
+  return vscode.Uri.joinPath(extensionUri, '..', 'webview', 'dist');
+}
 
 export class BlackboxWebviewPanel {
   public static current: BlackboxWebviewPanel | undefined;
@@ -43,8 +52,11 @@ export class BlackboxWebviewPanel {
   private readonly runtimeServer: RuntimeTelemetryServer;
   private readonly mcpServer: BlackboxMcpServer;
   private currentRoot: string;
+  private includeHidden: boolean;
   private initialGraphReady = false;
   private pendingTraceUri: vscode.Uri | undefined;
+  private disposed = false;
+  private scanGeneration = 0;
 
   public static createOrShow(
     context: vscode.ExtensionContext,
@@ -54,11 +66,12 @@ export class BlackboxWebviewPanel {
     const column = vscode.window.activeTextEditor?.viewColumn ?? vscode.ViewColumn.One;
 
     if (BlackboxWebviewPanel.current) {
-      BlackboxWebviewPanel.current.panel.reveal(column);
+      const existing = BlackboxWebviewPanel.current.panel;
+      existing.reveal(existing.viewColumn ?? column);
       return;
     }
 
-    const webviewDist = vscode.Uri.joinPath(context.extensionUri, '..', 'webview', 'dist');
+    const webviewDist = resolveWebviewDist(context.extensionUri);
     const panel = vscode.window.createWebviewPanel(
       'blackboxCanvas',
       'Blackbox Canvas',
@@ -81,35 +94,45 @@ export class BlackboxWebviewPanel {
   ) {
     this.panel = panel;
     this.currentRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '';
-    this.documentSync = new DocumentSyncManager(this.currentRoot, (msg) => {
-      this.panel.webview.postMessage(msg);
-    });
-    this.diagnosticsBridge = new DiagnosticsBridge(this.currentRoot, (msg) => {
-      this.panel.webview.postMessage(msg);
-    });
+    this.includeHidden = vscode.workspace
+      .getConfiguration('blackbox')
+      .get<boolean>('includeHiddenByDefault', false);
+
+    this.documentSync = new DocumentSyncManager(
+      this.currentRoot,
+      (msg) => this.postMessage(msg),
+      () => {
+        if (this.currentRoot) {
+          this.engine.invalidateRepo(this.currentRoot);
+        }
+      }
+    );
+    this.diagnosticsBridge = new DiagnosticsBridge(this.currentRoot, (msg) =>
+      this.postMessage(msg)
+    );
     this.metadataStore = new WorkspaceMetadataStore(this.currentRoot);
     this.runtimeServer = new RuntimeTelemetryServer((event) => {
-      this.panel.webview.postMessage({ type: 'runtime:request', payload: event });
+      this.postMessage({ type: 'runtime:request', payload: event });
     });
     this.mcpServer = new BlackboxMcpServer(this.engine, this.metadataStore, {
       getRootPath: () => this.currentRoot,
       onFocusFile: (relativePath) => {
-        this.panel.webview.postMessage({ type: 'canvas:focusFile', payload: { relativePath } });
+        this.postMessage({ type: 'canvas:focusFile', payload: { relativePath } });
       },
       onMetadataChanged: () => {
-        this.panel.webview.postMessage({
+        this.postMessage({
           type: 'workspace:metadata',
           payload: this.metadataStore.load(),
         });
       },
       onTraceResult: (result) => {
-        this.panel.webview.postMessage({ type: 'trace:result', payload: result });
+        this.postMessage({ type: 'trace:result', payload: result });
       },
       onBlastResult: (result) => {
-        this.panel.webview.postMessage({ type: 'blast:result', payload: result });
+        this.postMessage({ type: 'blast:result', payload: result });
       },
       onActivity: (tool, detail) => {
-        this.panel.webview.postMessage({
+        this.postMessage({
           type: 'mcp:activity',
           payload: { tool, detail, timestamp: Date.now() },
         });
@@ -125,16 +148,21 @@ export class BlackboxWebviewPanel {
     this.panel.webview.html = this.getHtml();
 
     this.panel.onDidDispose(() => this.dispose(), null, this.disposables);
+    vscode.workspace.onDidChangeWorkspaceFolders(
+      () => this.pushWorkspaceRoots(),
+      null,
+      this.disposables
+    );
     vscode.window.onDidChangeActiveTextEditor(
       (editor) => {
         if (!editor || editor.document.uri.scheme !== 'file' || !this.currentRoot) {
           return;
         }
-        const rel = path.relative(this.currentRoot, editor.document.uri.fsPath).split(path.sep).join('/');
-        if (!rel || rel.startsWith('..')) {
+        const rel = toRelativePosix(this.currentRoot, editor.document.uri.fsPath);
+        if (!rel) {
           return;
         }
-        this.panel.webview.postMessage({
+        this.postMessage({
           type: 'editor:active',
           payload: { relativePath: rel },
         });
@@ -145,22 +173,49 @@ export class BlackboxWebviewPanel {
     this.panel.onDidChangeViewState(
       (e) => {
         if (e.webviewPanel.visible) {
-          this.panel.webview.postMessage({ type: 'canvas:restoreCamera' });
+          this.postMessage({ type: 'canvas:restoreCamera' });
         }
       },
       null,
       this.disposables
     );
     this.panel.webview.onDidReceiveMessage(
-      (msg: WebviewMessage) => this.handleMessage(msg),
+      (msg: WebviewMessage) => {
+        void this.handleMessage(msg).catch((err) => {
+          const message = err instanceof Error ? err.message : String(err);
+          this.output.appendLine(`[Blackbox] Message error (${msg.type}): ${message}`);
+          this.postMessage({ type: 'engine:error', payload: { message } });
+        });
+      },
       null,
       this.disposables
     );
   }
 
+  private postMessage(msg: unknown): void {
+    if (this.disposed) {
+      return;
+    }
+    void this.panel.webview.postMessage(msg);
+  }
+
+  private pushWorkspaceRoots(): void {
+    const folders = (vscode.workspace.workspaceFolders ?? []).map((f) => ({
+      name: f.name,
+      path: f.uri.fsPath,
+    }));
+    if (folders.length > 0 && !folders.some((f) => f.path === this.currentRoot)) {
+      this.currentRoot = folders[0].path;
+    }
+    this.postMessage({
+      type: 'workspace:roots',
+      payload: { roots: folders, activeRoot: this.currentRoot },
+    });
+  }
+
   public revealAndRestoreCamera(): void {
     this.panel.reveal(this.panel.viewColumn ?? vscode.ViewColumn.One);
-    this.panel.webview.postMessage({ type: 'canvas:restoreCamera' });
+    this.postMessage({ type: 'canvas:restoreCamera' });
   }
 
   public async traceFileByUri(uri: vscode.Uri): Promise<void> {
@@ -168,54 +223,51 @@ export class BlackboxWebviewPanel {
       this.pendingTraceUri = uri;
       return;
     }
+    const matchingFolder = vscode.workspace.getWorkspaceFolder(uri);
+    if (matchingFolder && matchingFolder.uri.fsPath !== this.currentRoot) {
+      await this.scan(this.includeHidden, matchingFolder.uri.fsPath);
+      this.pushWorkspaceRoots();
+      this.diagnosticsBridge.pushSnapshot();
+      this.postMessage({ type: 'workspace:metadata', payload: this.metadataStore.load() });
+    }
     if (!this.currentRoot) {
       this.currentRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '';
     }
     if (!this.currentRoot) {
       return;
     }
-    const rel = path.relative(this.currentRoot, uri.fsPath).split(path.sep).join('/');
-    if (!rel || rel.startsWith('..')) {
+    const rel = toRelativePosix(this.currentRoot, uri.fsPath);
+    if (!rel) {
       return;
     }
     this.panel.reveal(this.panel.viewColumn ?? vscode.ViewColumn.One);
-    const includeHidden = vscode.workspace
-      .getConfiguration('blackbox')
-      .get<boolean>('includeHiddenByDefault', false);
     try {
       const result = await this.engine.traceFromFile({
         rootPath: this.currentRoot,
         fromPath: rel,
-        includeHidden,
+        includeHidden: this.includeHidden,
       });
-      this.panel.webview.postMessage({ type: 'trace:result', payload: result });
+      this.postMessage({ type: 'trace:result', payload: result });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      this.panel.webview.postMessage({ type: 'engine:error', payload: { message } });
+      this.postMessage({ type: 'engine:error', payload: { message } });
     }
   }
 
   private async handleMessage(msg: WebviewMessage): Promise<void> {
     switch (msg.type) {
       case 'webview:ready': {
-        const includeHidden = vscode.workspace
+        this.includeHidden = vscode.workspace
           .getConfiguration('blackbox')
           .get<boolean>('includeHiddenByDefault', false);
-        const folders = (vscode.workspace.workspaceFolders ?? []).map((f) => ({
-          name: f.name,
-          path: f.uri.fsPath,
-        }));
-        this.panel.webview.postMessage({
-          type: 'workspace:roots',
-          payload: { roots: folders, activeRoot: this.currentRoot },
-        });
-        this.panel.webview.postMessage({
+        this.pushWorkspaceRoots();
+        this.postMessage({
           type: 'config:sync',
-          payload: { includeHidden },
+          payload: { includeHidden: this.includeHidden },
         });
-        await this.pingAndScan(includeHidden);
+        await this.pingAndScan(this.includeHidden);
         this.diagnosticsBridge.pushSnapshot();
-        this.panel.webview.postMessage({
+        this.postMessage({
           type: 'workspace:metadata',
           payload: this.metadataStore.load(),
         });
@@ -228,14 +280,15 @@ export class BlackboxWebviewPanel {
         break;
       }
       case 'repo:rescan': {
-        await this.scan(msg.includeHidden);
+        this.includeHidden = Boolean(msg.includeHidden);
+        await this.scan(this.includeHidden);
         break;
       }
       case 'file:open': {
-        if (!this.currentRoot) {
+        const target = resolveWithinRoot(this.currentRoot, msg.relativePath);
+        if (!target) {
           return;
         }
-        const target = path.join(this.currentRoot, msg.relativePath);
         const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(target));
         const editor = await vscode.window.showTextDocument(doc, vscode.ViewColumn.Beside);
         if (msg.line && msg.line > 0) {
@@ -245,19 +298,13 @@ export class BlackboxWebviewPanel {
         }
         break;
       }
-      case 'file:preload': {
-        // Intentionally no-op: aggressive hover preloading floods VS Code language servers
-        break;
-      }
       case 'file:openInPlace': {
-        if (!this.currentRoot) {
+        const target = resolveWithinRoot(this.currentRoot, msg.relativePath);
+        if (!target) {
           return;
         }
-        const target = path.join(this.currentRoot, msg.relativePath);
         const uri = vscode.Uri.file(target);
-        const existing = vscode.workspace.textDocuments.find(
-          (d) => d.uri.fsPath === uri.fsPath
-        );
+        const existing = vscode.workspace.textDocuments.find((d) => d.uri.fsPath === uri.fsPath);
         const doc = existing ?? (await vscode.workspace.openTextDocument(uri));
         const editor = await vscode.window.showTextDocument(doc, {
           viewColumn: this.panel.viewColumn ?? vscode.ViewColumn.Active,
@@ -275,13 +322,8 @@ export class BlackboxWebviewPanel {
         if (!this.currentRoot) {
           return;
         }
-        try {
-          const payload = await this.documentSync.readFile(msg.relativePath);
-          this.panel.webview.postMessage({ type: 'file:content', payload });
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          this.panel.webview.postMessage({ type: 'engine:error', payload: { message } });
-        }
+        const payload = await this.documentSync.readFile(msg.relativePath);
+        this.postMessage({ type: 'file:content', payload });
         break;
       }
       case 'file:edit': {
@@ -295,61 +337,53 @@ export class BlackboxWebviewPanel {
         if (!this.currentRoot) {
           return;
         }
-        await this.documentSync.saveFile(msg.relativePath);
-        this.panel.webview.postMessage({
-          type: 'file:saved',
-          payload: { relativePath: msg.relativePath },
-        });
+        const saved = await this.documentSync.saveFile(msg.relativePath);
+        if (saved) {
+          this.postMessage({
+            type: 'file:saved',
+            payload: { relativePath: msg.relativePath },
+          });
+        } else {
+          this.postMessage({
+            type: 'engine:error',
+            payload: { message: `Could not save ${msg.relativePath}` },
+          });
+        }
         break;
       }
       case 'trace:request': {
         if (!this.currentRoot) {
           return;
         }
-        try {
-          const result = await this.engine.traceFromFile({
-            rootPath: this.currentRoot,
-            fromPath: msg.fromPath,
-            includeHidden: msg.includeHidden,
-          });
-          this.panel.webview.postMessage({ type: 'trace:result', payload: result });
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          this.panel.webview.postMessage({ type: 'engine:error', payload: { message } });
-        }
+        const result = await this.engine.traceFromFile({
+          rootPath: this.currentRoot,
+          fromPath: msg.fromPath,
+          includeHidden: Boolean(msg.includeHidden),
+        });
+        this.postMessage({ type: 'trace:result', payload: result });
         break;
       }
       case 'blast:request': {
         if (!this.currentRoot) {
           return;
         }
-        try {
-          const result = await this.engine.traceBlastRadius({
-            rootPath: this.currentRoot,
-            fromPath: msg.fromPath,
-            includeHidden: msg.includeHidden,
-          });
-          this.panel.webview.postMessage({ type: 'blast:result', payload: result });
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          this.panel.webview.postMessage({ type: 'engine:error', payload: { message } });
-        }
+        const result = await this.engine.traceBlastRadius({
+          rootPath: this.currentRoot,
+          fromPath: msg.fromPath,
+          includeHidden: Boolean(msg.includeHidden),
+        });
+        this.postMessage({ type: 'blast:result', payload: result });
         break;
       }
       case 'symbol:explode': {
         if (!this.currentRoot) {
           return;
         }
-        try {
-          const result = await this.engine.explodeFile({
-            rootPath: this.currentRoot,
-            filePath: msg.filePath,
-          });
-          this.panel.webview.postMessage({ type: 'symbol:exploded', payload: result });
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          this.panel.webview.postMessage({ type: 'engine:error', payload: { message } });
-        }
+        const result = await this.engine.explodeFile({
+          rootPath: this.currentRoot,
+          filePath: msg.filePath,
+        });
+        this.postMessage({ type: 'symbol:exploded', payload: result });
         break;
       }
       case 'flow:save': {
@@ -358,17 +392,17 @@ export class BlackboxWebviewPanel {
           fromPath: msg.fromPath,
           mode: msg.mode,
         });
-        this.panel.webview.postMessage({ type: 'workspace:metadata', payload: updated });
+        this.postMessage({ type: 'workspace:metadata', payload: updated });
         break;
       }
       case 'flow:delete': {
         const updated = this.metadataStore.deleteFlow(msg.name);
-        this.panel.webview.postMessage({ type: 'workspace:metadata', payload: updated });
+        this.postMessage({ type: 'workspace:metadata', payload: updated });
         break;
       }
       case 'note:set': {
         const updated = this.metadataStore.setNote(msg.relativePath, msg.note);
-        this.panel.webview.postMessage({ type: 'workspace:metadata', payload: updated });
+        this.postMessage({ type: 'workspace:metadata', payload: updated });
         break;
       }
       case 'lsp:symbolLinks': {
@@ -381,94 +415,111 @@ export class BlackboxWebviewPanel {
           msg.line,
           msg.symbolName
         );
-        this.panel.webview.postMessage({ type: 'lsp:linksResult', payload });
+        this.postMessage({ type: 'lsp:linksResult', payload });
         break;
       }
       case 'runtime:toggle': {
-        try {
-          if (msg.enabled) {
-            const port = await this.runtimeServer.start(4319);
-            this.panel.webview.postMessage({
-              type: 'runtime:status',
-              payload: { running: true, port },
-            });
-          } else {
-            const port = this.runtimeServer.getPort();
-            this.runtimeServer.stop();
-            this.panel.webview.postMessage({
-              type: 'runtime:status',
-              payload: { running: false, port },
-            });
-          }
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          this.panel.webview.postMessage({ type: 'engine:error', payload: { message } });
+        if (msg.enabled) {
+          const port = await this.runtimeServer.start(4319);
+          this.postMessage({
+            type: 'runtime:status',
+            payload: { running: true, port },
+          });
+        } else {
+          const port = this.runtimeServer.getPort();
+          this.runtimeServer.stop();
+          this.postMessage({
+            type: 'runtime:status',
+            payload: { running: false, port },
+          });
         }
         break;
       }
       case 'mcp:toggle': {
-        try {
-          if (msg.enabled) {
-            const port = await this.mcpServer.start(4320);
-            this.panel.webview.postMessage({
-              type: 'mcp:status',
-              payload: { running: true, port },
-            });
-          } else {
-            const port = this.mcpServer.getPort();
-            this.mcpServer.stop();
-            this.panel.webview.postMessage({
-              type: 'mcp:status',
-              payload: { running: false, port },
-            });
-          }
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          this.panel.webview.postMessage({ type: 'engine:error', payload: { message } });
+        if (msg.enabled) {
+          const port = await this.mcpServer.start(4320);
+          this.postMessage({
+            type: 'mcp:status',
+            payload: { running: true, port, token: this.mcpServer.getToken() },
+          });
+        } else {
+          const port = this.mcpServer.getPort();
+          this.mcpServer.stop();
+          this.postMessage({
+            type: 'mcp:status',
+            payload: { running: false, port, token: this.mcpServer.getToken() },
+          });
         }
         break;
       }
       case 'git:commits': {
-        const commits = await listRecentCommits(this.currentRoot, 20, msg.relativePath);
-        this.panel.webview.postMessage({
+        const safeRel = msg.relativePath
+          ? resolveWithinRoot(this.currentRoot, msg.relativePath)
+            ? msg.relativePath
+            : undefined
+          : undefined;
+        const commits = await listRecentCommits(this.currentRoot, 20, safeRel);
+        this.postMessage({
           type: 'git:commitsResult',
-          payload: { relativePath: msg.relativePath ?? null, commits },
+          payload: { relativePath: safeRel ?? null, commits },
         });
         break;
       }
       case 'git:diff': {
-        const diff = await getDiffForRef(this.currentRoot, msg.ref, msg.relativePath);
-        this.panel.webview.postMessage({ type: 'git:diffResult', payload: diff });
+        const safeRel = msg.relativePath
+          ? resolveWithinRoot(this.currentRoot, msg.relativePath)
+            ? msg.relativePath
+            : undefined
+          : undefined;
+        const diff = await getDiffForRef(this.currentRoot, msg.ref, safeRel);
+        this.postMessage({ type: 'git:diffResult', payload: diff });
         break;
       }
       case 'workspace:selectRoot': {
-        if (!msg.rootPath) {
+        const allowed = (vscode.workspace.workspaceFolders ?? []).find(
+          (f) => f.uri.fsPath === msg.rootPath
+        );
+        if (!allowed) {
           return;
         }
-        const includeHidden = vscode.workspace
-          .getConfiguration('blackbox')
-          .get<boolean>('includeHiddenByDefault', false);
-        await this.scan(includeHidden, msg.rootPath);
+        await this.scan(this.includeHidden, allowed.uri.fsPath);
+        this.postMessage({
+          type: 'config:sync',
+          payload: { includeHidden: this.includeHidden },
+        });
         this.diagnosticsBridge.pushSnapshot();
-        this.panel.webview.postMessage({
+        this.postMessage({
           type: 'workspace:metadata',
           payload: this.metadataStore.load(),
         });
+        break;
+      }
+      case 'canvas:exportPng': {
+        if (!msg.dataUrl.startsWith('data:image/png;base64,')) {
+          return;
+        }
+        const defaultUri = this.currentRoot
+          ? vscode.Uri.file(path.join(this.currentRoot, 'blackbox-canvas.png'))
+          : undefined;
+        const dest = await vscode.window.showSaveDialog({
+          defaultUri,
+          filters: { 'PNG Image': ['png'] },
+        });
+        if (!dest) {
+          return;
+        }
+        const b64 = msg.dataUrl.slice('data:image/png;base64,'.length);
+        await fs.promises.writeFile(dest.fsPath, Buffer.from(b64, 'base64'));
+        vscode.window.showInformationMessage(`Saved canvas snapshot to ${path.basename(dest.fsPath)}`);
         break;
       }
     }
   }
 
   private async pingAndScan(includeHidden: boolean): Promise<void> {
-    try {
-      const ping = await this.engine.ping();
-      this.panel.webview.postMessage({ type: 'engine:status', payload: ping });
-      await this.scan(includeHidden);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.output.appendLine(`[Blackbox] Error: ${message}`);
-      this.panel.webview.postMessage({ type: 'engine:error', payload: { message } });
-    }
+    const ping = await this.engine.ping();
+    this.postMessage({ type: 'engine:status', payload: ping });
+    await this.scan(includeHidden);
   }
 
   private async scan(includeHidden: boolean, explicitRoot?: string): Promise<void> {
@@ -478,24 +529,22 @@ export class BlackboxWebviewPanel {
     this.diagnosticsBridge.setRootPath(this.currentRoot);
     this.metadataStore.setRootPath(this.currentRoot);
     if (!this.currentRoot) {
-      this.panel.webview.postMessage({
+      this.postMessage({
         type: 'engine:error',
         payload: { message: 'Open a folder/workspace in VS Code to scan it on the canvas.' },
       });
       return;
     }
 
-    try {
-      const result = await this.engine.getGraph({
-        rootPath: this.currentRoot,
-        includeHidden,
-      });
-      this.panel.webview.postMessage({ type: 'repo:graphResult', payload: result });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.output.appendLine(`[Blackbox] Graph build failed: ${message}`);
-      this.panel.webview.postMessage({ type: 'engine:error', payload: { message } });
+    const gen = ++this.scanGeneration;
+    const result = await this.engine.getGraph({
+      rootPath: this.currentRoot,
+      includeHidden,
+    });
+    if (gen !== this.scanGeneration || this.disposed) {
+      return;
     }
+    this.postMessage({ type: 'repo:graphResult', payload: result });
   }
 
   private getHtml(): string {
@@ -532,9 +581,14 @@ export class BlackboxWebviewPanel {
   }
 
   public dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
     BlackboxWebviewPanel.current = undefined;
     while (this.disposables.length) {
       this.disposables.pop()?.dispose();
     }
+    this.panel.dispose();
   }
 }

@@ -13,22 +13,23 @@ fn indexes_5000_files_within_budget() {
 
     for i in 0..5000 {
         let bucket = i / 50;
+        let group = i / 4;
         let (rel, body) = match i % 4 {
             0 => (
-                format!("web/mod_{bucket}/Component_{i}.tsx"),
-                format!("import {{ callApi_{i} }} from './api_{i}';\nexport function Component_{i}() {{ return callApi_{i}(); }}\n"),
+                format!("web/mod_{bucket}/Component_{group}.tsx"),
+                format!("import {{ callApi_{group} }} from './api_{group}';\nexport function Component_{group}() {{ return callApi_{group}(); }}\n"),
             ),
             1 => (
-                format!("web/mod_{bucket}/api_{i}.ts"),
-                format!("export async function callApi_{i}() {{ return fetch('/api/res/{i}'); }}\n"),
+                format!("web/mod_{bucket}/api_{group}.ts"),
+                format!("export async function callApi_{group}() {{ return fetch('/api/res/{group}'); }}\n"),
             ),
             2 => (
-                format!("py/mod_{bucket}/route_{i}.py"),
-                format!("@router.get('/api/res/{i}')\ndef get_res_{i}():\n    return {i}\n"),
+                format!("py/mod_{bucket}/route_{group}.py"),
+                format!("@router.get('/api/res/{group}')\ndef get_res_{group}():\n    return {group}\n"),
             ),
             _ => (
-                format!("rs/mod_{bucket}/handler_{i}.rs"),
-                format!("pub fn handle_{i}() -> i32 {{ {i} }}\n"),
+                format!("rs/mod_{bucket}/handler_{group}.rs"),
+                format!("pub fn handle_{group}() -> i32 {{ {group} }}\n"),
             ),
         };
         let full = root.join(rel);
@@ -55,6 +56,15 @@ fn indexes_5000_files_within_budget() {
     );
 
     assert_eq!(graph.stats.total_nodes, 5000);
+    assert!(
+        graph.stats.total_edges > 1000,
+        "Expected realistic edges in scale benchmark, got {}",
+        graph.stats.total_edges
+    );
+    assert!(
+        !graph.routes.is_empty(),
+        "Expected extracted routes in scale benchmark"
+    );
     assert!(
         elapsed_ms < 4000,
         "Expected 5,000-file cold index < 4000ms, got {elapsed_ms}ms"

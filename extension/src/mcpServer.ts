@@ -1,9 +1,13 @@
+import * as crypto from 'node:crypto';
 import * as http from 'node:http';
 import * as vscode from 'vscode';
 import type { EngineClient } from './engineClient';
+import { isNoisePath, toRelativePosix } from './pathUtils';
 import type { WorkspaceMetadataStore } from './workspaceState';
 
 const DEFAULT_MCP_PORT = 4320;
+const FALLBACK_START_PORT = 4340;
+const MAX_BODY_BYTES = 512 * 1024;
 
 export interface McpServerHooks {
   getRootPath: () => string;
@@ -82,14 +86,36 @@ const TOOL_DEFINITIONS = [
   },
 ];
 
+function isValidLocalHost(hostHeader: string | undefined, port: number): boolean {
+  if (!hostHeader) {
+    return false;
+  }
+  const lower = hostHeader.trim().toLowerCase();
+  return lower === `127.0.0.1:${port}` || lower === `localhost:${port}`;
+}
+
+function constantTimeTokenMatch(header: string | undefined, expectedToken: string): boolean {
+  if (!header || !header.startsWith('Bearer ')) {
+    return false;
+  }
+  const provided = Buffer.from(header.slice('Bearer '.length).trim(), 'utf8');
+  const expected = Buffer.from(expectedToken, 'utf8');
+  if (provided.length !== expected.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(provided, expected);
+}
+
 /**
- * Localhost-only JSON-RPC MCP server (127.0.0.1:4320/mcp) so AI coding agents
- * (Claude Code, Antigravity, Codex) can query the graph, trace flows, and annotate nodes.
+ * Localhost-only JSON-RPC MCP server (127.0.0.1:4320/mcp) protected by Host/Origin/Content-Type
+ * validation and a per-session Bearer token so AI agents can query the graph safely.
  */
 export class BlackboxMcpServer implements vscode.Disposable {
   private server: http.Server | undefined;
   private running = false;
   private boundPort = DEFAULT_MCP_PORT;
+  private startPromise: Promise<number> | null = null;
+  private readonly authToken = crypto.randomBytes(24).toString('hex');
 
   constructor(
     private readonly engine: EngineClient,
@@ -105,58 +131,119 @@ export class BlackboxMcpServer implements vscode.Disposable {
     return this.boundPort;
   }
 
+  public getToken(): string {
+    return this.authToken;
+  }
+
   public start(preferredPort: number = DEFAULT_MCP_PORT): Promise<number> {
     if (this.server && this.running) {
       return Promise.resolve(this.boundPort);
     }
+    if (this.startPromise) {
+      return this.startPromise;
+    }
 
-    const tryListen = (port: number, remaining: number): Promise<number> =>
+    const ports = [preferredPort];
+    for (let p = FALLBACK_START_PORT; p < FALLBACK_START_PORT + 10; p++) {
+      if (p !== preferredPort) {
+        ports.push(p);
+      }
+    }
+
+    const tryListen = (idx: number): Promise<number> =>
       new Promise((resolve, reject) => {
-        const server = http.createServer(async (req, res) => {
+        const port = ports[idx];
+        const server = http.createServer((req, res) => {
           res.setHeader('Content-Type', 'application/json');
-          if (req.method === 'GET' && req.url === '/health') {
+
+          if (!isValidLocalHost(req.headers.host, port)) {
+            res.writeHead(403).end(JSON.stringify({ error: 'Forbidden host header' }));
+            return;
+          }
+          if (req.headers.origin) {
+            res.writeHead(403).end(JSON.stringify({ error: 'Cross-origin requests are not allowed' }));
+            return;
+          }
+
+          const urlPath = (req.url ?? '').split('?')[0];
+          if (req.method === 'GET' && urlPath === '/health') {
             res.writeHead(200).end(JSON.stringify({ ok: true, server: 'blackbox-mcp', port }));
             return;
           }
-          if (req.method !== 'POST') {
+          if (req.method !== 'POST' || urlPath !== '/mcp') {
             res.writeHead(405).end(JSON.stringify({ error: 'Use POST /mcp with JSON-RPC 2.0' }));
             return;
           }
 
-          let body = '';
+          if (!constantTimeTokenMatch(req.headers.authorization, this.authToken)) {
+            res.writeHead(401).end(JSON.stringify({ error: 'Missing or invalid Bearer token' }));
+            return;
+          }
+
+          const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
+          if (!contentType.startsWith('application/json')) {
+            res.writeHead(415).end(JSON.stringify({ error: 'Content-Type must be application/json' }));
+            return;
+          }
+
+          const chunks: Buffer[] = [];
+          let totalBytes = 0;
+          let aborted = false;
+
           req.on('data', (chunk: Buffer) => {
-            body += chunk.toString('utf8');
-            if (body.length > 512 * 1024) {
-              req.destroy();
+            if (aborted) {
+              return;
             }
+            totalBytes += chunk.length;
+            if (totalBytes > MAX_BODY_BYTES) {
+              aborted = true;
+              res.writeHead(413).end(JSON.stringify({ error: 'Payload too large' }));
+              req.destroy();
+              return;
+            }
+            chunks.push(chunk);
           });
 
-          req.on('end', async () => {
-            try {
-              const rpc = JSON.parse(body || '{}') as {
-                id?: number | string | null;
-                method?: string;
-                params?: Record<string, unknown>;
-              };
-              const response = await this.handleRpc(rpc.id ?? null, rpc.method ?? '', rpc.params ?? {});
-              res.writeHead(200).end(JSON.stringify(response));
-            } catch (err) {
-              const message = err instanceof Error ? err.message : String(err);
-              res.writeHead(400).end(
-                JSON.stringify({
-                  jsonrpc: '2.0',
-                  id: null,
-                  error: { code: -32700, message },
-                })
-              );
+          req.on('end', () => {
+            if (aborted || res.writableEnded) {
+              return;
             }
+            void (async () => {
+              try {
+                const body = Buffer.concat(chunks).toString('utf8');
+                const rpc = JSON.parse(body || '{}') as {
+                  id?: number | string | null;
+                  method?: string;
+                  params?: Record<string, unknown>;
+                };
+                if (rpc.method === 'notifications/initialized' && rpc.id === undefined) {
+                  res.writeHead(202).end();
+                  return;
+                }
+                const response = await this.handleRpc(rpc.id ?? null, rpc.method ?? '', rpc.params ?? {});
+                if (!res.writableEnded) {
+                  res.writeHead(200).end(JSON.stringify(response));
+                }
+              } catch (err) {
+                const message = err instanceof Error ? err.message : String(err);
+                if (!res.writableEnded) {
+                  res.writeHead(400).end(
+                    JSON.stringify({
+                      jsonrpc: '2.0',
+                      id: null,
+                      error: { code: -32700, message },
+                    })
+                  );
+                }
+              }
+            })();
           });
         });
 
         server.once('error', (err: NodeJS.ErrnoException) => {
           server.close();
-          if (err.code === 'EADDRINUSE' && remaining > 0) {
-            tryListen(port + 1, remaining - 1).then(resolve, reject);
+          if (err.code === 'EADDRINUSE' && idx + 1 < ports.length) {
+            tryListen(idx + 1).then(resolve, reject);
           } else {
             reject(err);
           }
@@ -170,11 +257,15 @@ export class BlackboxMcpServer implements vscode.Disposable {
         });
       });
 
-    return tryListen(preferredPort, 10);
+    this.startPromise = tryListen(0).finally(() => {
+      this.startPromise = null;
+    });
+    return this.startPromise;
   }
 
   public stop(): void {
     if (this.server) {
+      this.server.closeAllConnections?.();
       this.server.close();
       this.server = undefined;
     }
@@ -257,7 +348,7 @@ export class BlackboxMcpServer implements vscode.Disposable {
         });
         const cycles = res.nodes.filter((n) => n.inCycle).map((n) => n.file.relativePath);
         const backwards = res.edges
-          .filter((e) => (e as { isBackwardsEdge?: boolean }).isBackwardsEdge)
+          .filter((e) => e.isBackwardsEdge)
           .map((e) => `${e.source} -> ${e.target}`);
         return {
           stats: res.stats,
@@ -275,7 +366,10 @@ export class BlackboxMcpServer implements vscode.Disposable {
         };
       }
       case 'blackbox_trace_flow': {
-        const fromPath = String(args.filePath ?? '');
+        const fromPath = String(args.filePath ?? '').trim();
+        if (!fromPath) {
+          throw new Error('filePath is required.');
+        }
         const res = await this.engine.traceFromFile({
           rootPath,
           fromPath,
@@ -285,7 +379,10 @@ export class BlackboxMcpServer implements vscode.Disposable {
         return res;
       }
       case 'blackbox_blast_radius': {
-        const fromPath = String(args.filePath ?? '');
+        const fromPath = String(args.filePath ?? '').trim();
+        if (!fromPath) {
+          throw new Error('filePath is required.');
+        }
         const res = await this.engine.traceBlastRadius({
           rootPath,
           fromPath,
@@ -295,14 +392,20 @@ export class BlackboxMcpServer implements vscode.Disposable {
         return res;
       }
       case 'blackbox_add_note': {
-        const filePath = String(args.filePath ?? '');
+        const filePath = String(args.filePath ?? '').trim();
+        if (!filePath) {
+          throw new Error('filePath is required.');
+        }
         const note = String(args.note ?? '');
         this.metadataStore.setNote(filePath, note);
         this.hooks.onMetadataChanged();
         return { ok: true, filePath, note };
       }
       case 'blackbox_focus_file': {
-        const filePath = String(args.filePath ?? '');
+        const filePath = String(args.filePath ?? '').trim();
+        if (!filePath) {
+          throw new Error('filePath is required.');
+        }
         this.hooks.onFocusFile(filePath);
         return { ok: true, focused: filePath };
       }
@@ -312,10 +415,14 @@ export class BlackboxMcpServer implements vscode.Disposable {
           if (uri.scheme !== 'file' || diags.length === 0) {
             continue;
           }
+          const rel = toRelativePosix(rootPath, uri.fsPath);
+          if (!rel || isNoisePath(rel)) {
+            continue;
+          }
           for (const d of diags) {
             if (d.severity === vscode.DiagnosticSeverity.Error || d.severity === vscode.DiagnosticSeverity.Warning) {
               out.push({
-                file: uri.fsPath,
+                file: rel,
                 line: d.range.start.line + 1,
                 severity: d.severity === vscode.DiagnosticSeverity.Error ? 'error' : 'warning',
                 message: d.message,

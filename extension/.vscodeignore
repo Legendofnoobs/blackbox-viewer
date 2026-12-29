@@ -1,4 +1,4 @@
 src/**
 tsconfig.json
-*.map
+**/*.map
 .DS_Store

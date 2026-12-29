@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { execFile } from 'node:child_process';
 import * as vscode from 'vscode';
+import { isNoisePath, resolveWithinRoot, toRelativePosix } from './pathUtils';
 
 export interface ChangedLine {
   line: number;
@@ -25,16 +26,25 @@ export interface FileContentPayload {
   languageId: string;
 }
 
+const MAX_CONCURRENT_GIT_SHOW = 4;
+
 export class DocumentSyncManager implements vscode.Disposable {
   private readonly disposables: vscode.Disposable[] = [];
-  private readonly applyingFromCanvas = new Set<string>();
+  private readonly applyingInFlight = new Map<string, number>();
+  private readonly postSaveSuppressUntil = new Map<string, number>();
+  private readonly fileQueues = new Map<string, Promise<unknown>>();
   private readonly lastSnapshots = new Map<string, string>();
+  private readonly diskDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private watcher: vscode.FileSystemWatcher | undefined;
+  private activeGitShows = 0;
+  private readonly gitQueue: (() => void)[] = [];
 
   constructor(
     private rootPath: string,
-    private readonly postToWebview: (message: unknown) => void
+    private readonly postToWebview: (message: unknown) => void,
+    private readonly onGraphStale?: (relativePath: string, reason: 'create' | 'delete' | 'edit') => void
   ) {
+    this.seedOpenDocuments();
     this.setupListeners();
   }
 
@@ -43,11 +53,44 @@ export class DocumentSyncManager implements vscode.Disposable {
       return;
     }
     this.rootPath = rootPath;
+    this.lastSnapshots.clear();
+    this.applyingInFlight.clear();
+    this.postSaveSuppressUntil.clear();
+    for (const t of this.diskDebounceTimers.values()) {
+      clearTimeout(t);
+    }
+    this.diskDebounceTimers.clear();
     this.watcher?.dispose();
+    this.seedOpenDocuments();
     this.setupFileWatcher();
   }
 
+  private seedOpenDocuments(): void {
+    if (!this.rootPath) {
+      return;
+    }
+    for (const doc of vscode.workspace.textDocuments) {
+      if (doc.uri.scheme !== 'file') {
+        continue;
+      }
+      const rel = toRelativePosix(this.rootPath, doc.uri.fsPath);
+      if (rel && !isNoisePath(rel)) {
+        this.lastSnapshots.set(rel, normalizeLf(doc.getText()));
+      }
+    }
+  }
+
   private setupListeners(): void {
+    const docOpen = vscode.workspace.onDidOpenTextDocument((doc) => {
+      if (!this.rootPath || doc.uri.scheme !== 'file') {
+        return;
+      }
+      const rel = toRelativePosix(this.rootPath, doc.uri.fsPath);
+      if (rel && !isNoisePath(rel) && !this.lastSnapshots.has(rel)) {
+        this.lastSnapshots.set(rel, normalizeLf(doc.getText()));
+      }
+    });
+
     const docChange = vscode.workspace.onDidChangeTextDocument((event) => {
       if (!this.rootPath || event.document.uri.scheme !== 'file') {
         return;
@@ -56,30 +99,39 @@ export class DocumentSyncManager implements vscode.Disposable {
         return;
       }
 
-      const rel = this.toRelativePosix(event.document.uri.fsPath);
-      if (!rel || this.isNoisePath(rel)) {
+      const rel = toRelativePosix(this.rootPath, event.document.uri.fsPath);
+      if (!rel || isNoisePath(rel)) {
         return;
       }
-      if (this.applyingFromCanvas.has(rel)) {
+      if ((this.applyingInFlight.get(rel) ?? 0) > 0) {
         return;
       }
 
-      const nextContent = event.document.getText();
-      const prevContent = this.lastSnapshots.get(rel) ?? nextContent;
+      const nextContent = normalizeLf(event.document.getText());
+      const prevContent = this.lastSnapshots.get(rel);
       this.lastSnapshots.set(rel, nextContent);
 
-      const { addedLines, removedLines, changedLines } = computeLineDiff(prevContent, nextContent);
-      this.emitLiveEdit(rel, addedLines, removedLines, changedLines, 'editor', nextContent);
-      if (hasImportChange(prevContent, nextContent, changedLines)) {
-        this.postToWebview({
-          type: 'graph:stale',
-          payload: { reason: 'edit', relativePath: rel },
-        });
+      if (prevContent === undefined) {
+        this.emitLiveEdit(rel, 0, 0, [], 'editor', nextContent);
+        return;
+      }
+      const diff = computeLineDiff(prevContent, nextContent);
+      this.emitLiveEdit(rel, diff.addedLines, diff.removedLines, diff.changedLines, 'editor', nextContent);
+      if (hasImportChange(prevContent, nextContent)) {
+        this.emitStale(rel, 'edit');
       }
     });
 
-    this.disposables.push(docChange);
+    this.disposables.push(docOpen, docChange);
     this.setupFileWatcher();
+  }
+
+  private emitStale(relativePath: string, reason: 'create' | 'delete' | 'edit'): void {
+    this.onGraphStale?.(relativePath, reason);
+    this.postToWebview({
+      type: 'graph:stale',
+      payload: { reason, relativePath },
+    });
   }
 
   private setupFileWatcher(): void {
@@ -89,59 +141,78 @@ export class DocumentSyncManager implements vscode.Disposable {
     const pattern = new vscode.RelativePattern(this.rootPath, '**/*');
     this.watcher = vscode.workspace.createFileSystemWatcher(pattern);
 
-    const onDiskChange = async (uri: vscode.Uri) => {
-      const rel = this.toRelativePosix(uri.fsPath);
-      if (!rel || this.isNoisePath(rel) || this.applyingFromCanvas.has(rel)) {
+    const scheduleDiskChange = (uri: vscode.Uri) => {
+      const rel = toRelativePosix(this.rootPath, uri.fsPath);
+      if (!rel || isNoisePath(rel)) {
         return;
       }
-      try {
-        const stat = await fs.promises.stat(uri.fsPath);
-        if (!stat.isFile() || stat.size > 512 * 1024) {
-          return;
-        }
-        const nextContent = await fs.promises.readFile(uri.fsPath, 'utf8');
-        let prevContent = this.lastSnapshots.get(rel);
-        if (prevContent === nextContent) {
-          return;
-        }
-        if (prevContent === undefined) {
-          prevContent = await this.readGitHead(rel);
-        }
-        this.lastSnapshots.set(rel, nextContent);
-        if (prevContent === undefined) {
-          // No baseline available; avoid faking a full-file diff
-          this.emitLiveEdit(rel, 0, 0, [], 'disk', nextContent);
-          return;
-        }
-        const { addedLines, removedLines, changedLines } = computeLineDiff(prevContent, nextContent);
-        this.emitLiveEdit(rel, addedLines, removedLines, changedLines, 'disk', nextContent);
-      } catch {
-        // Ignore transient or deleted files
+      const prev = this.diskDebounceTimers.get(rel);
+      if (prev) {
+        clearTimeout(prev);
       }
+      this.diskDebounceTimers.set(
+        rel,
+        setTimeout(() => {
+          this.diskDebounceTimers.delete(rel);
+          void this.handleDiskChange(uri, rel);
+        }, 120)
+      );
     };
 
-    this.watcher.onDidChange(onDiskChange);
+    this.watcher.onDidChange(scheduleDiskChange);
     this.watcher.onDidCreate((uri) => {
-      onDiskChange(uri);
-      const rel = this.toRelativePosix(uri.fsPath);
-      if (rel && !this.isNoisePath(rel)) {
-        this.postToWebview({
-          type: 'graph:stale',
-          payload: { reason: 'create', relativePath: rel },
-        });
+      scheduleDiskChange(uri);
+      const rel = toRelativePosix(this.rootPath, uri.fsPath);
+      if (rel && !isNoisePath(rel)) {
+        this.emitStale(rel, 'create');
       }
     });
     this.watcher.onDidDelete((uri) => {
-      const rel = this.toRelativePosix(uri.fsPath);
-      if (!rel || this.isNoisePath(rel)) {
+      const rel = toRelativePosix(this.rootPath, uri.fsPath);
+      if (!rel || isNoisePath(rel)) {
         return;
       }
       this.lastSnapshots.delete(rel);
-      this.postToWebview({
-        type: 'graph:stale',
-        payload: { reason: 'delete', relativePath: rel },
-      });
+      this.emitStale(rel, 'delete');
     });
+  }
+
+  private async handleDiskChange(uri: vscode.Uri, rel: string): Promise<void> {
+    if ((this.applyingInFlight.get(rel) ?? 0) > 0) {
+      return;
+    }
+    const suppressUntil = this.postSaveSuppressUntil.get(rel) ?? 0;
+    if (Date.now() < suppressUntil) {
+      return;
+    }
+    try {
+      const stat = await fs.promises.stat(uri.fsPath);
+      if (!stat.isFile() || stat.size > 512 * 1024) {
+        return;
+      }
+      const rawNext = await fs.promises.readFile(uri.fsPath, 'utf8');
+      const nextContent = normalizeLf(rawNext);
+      let prevContent = this.lastSnapshots.get(rel);
+      if (prevContent === nextContent) {
+        return;
+      }
+      if (prevContent === undefined) {
+        prevContent = await this.readGitHead(rel);
+      }
+      this.lastSnapshots.set(rel, nextContent);
+      if (prevContent === undefined) {
+        this.emitLiveEdit(rel, 0, 0, [], 'disk', nextContent);
+        return;
+      }
+      const normPrev = normalizeLf(prevContent);
+      const diff = computeLineDiff(normPrev, nextContent);
+      this.emitLiveEdit(rel, diff.addedLines, diff.removedLines, diff.changedLines, 'disk', nextContent);
+      if (hasImportChange(normPrev, nextContent)) {
+        this.emitStale(rel, 'edit');
+      }
+    } catch {
+      // Ignore transient or deleted files
+    }
   }
 
   private emitLiveEdit(
@@ -164,11 +235,28 @@ export class DocumentSyncManager implements vscode.Disposable {
     this.postToWebview({ type: 'live:edit', payload });
   }
 
+  private enqueueFileOp<T>(relativePath: string, op: () => Promise<T>): Promise<T> {
+    const prev = this.fileQueues.get(relativePath) ?? Promise.resolve();
+    const next = prev.then(op, op);
+    this.fileQueues.set(
+      relativePath,
+      next.finally(() => {
+        if (this.fileQueues.get(relativePath) === next) {
+          this.fileQueues.delete(relativePath);
+        }
+      })
+    );
+    return next;
+  }
+
   public async readFile(relativePath: string): Promise<FileContentPayload> {
-    const fullPath = path.join(this.rootPath, relativePath);
+    const fullPath = resolveWithinRoot(this.rootPath, relativePath);
+    if (!fullPath) {
+      throw new Error(`Invalid workspace path: ${relativePath}`);
+    }
     const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(fullPath));
     const content = doc.getText();
-    this.lastSnapshots.set(relativePath, content);
+    this.lastSnapshots.set(relativePath, normalizeLf(content));
     return {
       relativePath,
       content,
@@ -177,96 +265,129 @@ export class DocumentSyncManager implements vscode.Disposable {
     };
   }
 
-  public async applyCanvasEdit(relativePath: string, content: string): Promise<void> {
-    const fullPath = path.join(this.rootPath, relativePath);
-    const uri = vscode.Uri.file(fullPath);
-    const doc = await vscode.workspace.openTextDocument(uri);
-    const currentText = doc.getText();
-    if (currentText === content) {
-      return;
-    }
-
-    this.applyingFromCanvas.add(relativePath);
-    try {
-      const { start, oldEnd, insertText } = computeTextPatch(currentText, content);
-      if (start === oldEnd && insertText.length === 0) {
-        return;
+  public applyCanvasEdit(relativePath: string, content: string): Promise<boolean> {
+    return this.enqueueFileOp(relativePath, async () => {
+      const fullPath = resolveWithinRoot(this.rootPath, relativePath);
+      if (!fullPath) {
+        return false;
       }
-      const range = new vscode.Range(
-        doc.positionAt(start),
-        doc.positionAt(oldEnd)
-      );
-      const edit = new vscode.WorkspaceEdit();
-      edit.replace(uri, range, insertText);
-      await vscode.workspace.applyEdit(edit);
-      this.lastSnapshots.set(relativePath, content);
-    } finally {
-      // Clear on next tick so synchronous onDidChangeTextDocument skips echoing
-      setTimeout(() => this.applyingFromCanvas.delete(relativePath), 50);
-    }
+      const uri = vscode.Uri.file(fullPath);
+      const doc = await vscode.workspace.openTextDocument(uri);
+      const currentText = doc.getText();
+      const targetText =
+        doc.eol === vscode.EndOfLine.CRLF
+          ? normalizeLf(content).replace(/\n/g, '\r\n')
+          : normalizeLf(content);
+      if (currentText === targetText) {
+        return true;
+      }
+
+      const prevCount = this.applyingInFlight.get(relativePath) ?? 0;
+      this.applyingInFlight.set(relativePath, prevCount + 1);
+      try {
+        const { start, oldEnd, insertText } = computeTextPatch(currentText, targetText);
+        if (start === oldEnd && insertText.length === 0) {
+          return true;
+        }
+        const range = new vscode.Range(doc.positionAt(start), doc.positionAt(oldEnd));
+        const edit = new vscode.WorkspaceEdit();
+        edit.replace(uri, range, insertText);
+        const applied = await vscode.workspace.applyEdit(edit);
+        if (applied) {
+          this.lastSnapshots.set(relativePath, normalizeLf(targetText));
+        }
+        return applied;
+      } finally {
+        const remaining = (this.applyingInFlight.get(relativePath) ?? 1) - 1;
+        if (remaining <= 0) {
+          this.applyingInFlight.delete(relativePath);
+        } else {
+          this.applyingInFlight.set(relativePath, remaining);
+        }
+      }
+    });
+  }
+
+  public saveFile(relativePath: string): Promise<boolean> {
+    return this.enqueueFileOp(relativePath, async () => {
+      const fullPath = resolveWithinRoot(this.rootPath, relativePath);
+      if (!fullPath) {
+        return false;
+      }
+      const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(fullPath));
+      if (!doc.isDirty) {
+        return true;
+      }
+      // Suppress format-on-save disk echo briefly so user saves aren't labeled as "AI" edits
+      this.postSaveSuppressUntil.set(relativePath, Date.now() + 800);
+      const saved = await doc.save();
+      if (saved) {
+        this.lastSnapshots.set(relativePath, normalizeLf(doc.getText()));
+      }
+      return saved;
+    });
+  }
+
+  private runWithGitLimit(fn: () => Promise<string | undefined>): Promise<string | undefined> {
+    return new Promise((resolve) => {
+      const start = () => {
+        this.activeGitShows++;
+        fn().then(resolve, () => resolve(undefined)).finally(() => {
+          this.activeGitShows--;
+          const next = this.gitQueue.shift();
+          if (next) {
+            next();
+          }
+        });
+      };
+      if (this.activeGitShows < MAX_CONCURRENT_GIT_SHOW) {
+        start();
+      } else {
+        this.gitQueue.push(start);
+      }
+    });
   }
 
   private readGitHead(relativePath: string): Promise<string | undefined> {
     if (!this.rootPath) {
       return Promise.resolve(undefined);
     }
-    return new Promise((resolve) => {
-      execFile(
-        'git',
-        ['show', `HEAD:${relativePath}`],
-        { cwd: this.rootPath, maxBuffer: 2 * 1024 * 1024 },
-        (err, stdout) => {
-          if (err) {
-            resolve(undefined);
-          } else {
-            resolve(stdout);
-          }
-        }
-      );
-    });
-  }
-
-  public async saveFile(relativePath: string): Promise<void> {
-    const fullPath = path.join(this.rootPath, relativePath);
-    const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(fullPath));
-    if (doc.isDirty) {
-      await doc.save();
-    }
-  }
-
-  private toRelativePosix(fsPath: string): string | null {
-    if (!this.rootPath) {
-      return null;
-    }
-    const rel = path.relative(this.rootPath, fsPath);
-    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
-      return null;
-    }
-    return rel.split(path.sep).join('/');
-  }
-
-  private isNoisePath(rel: string): boolean {
-    const lower = rel.toLowerCase();
-    return (
-      lower.startsWith('.git/') ||
-      lower.includes('/node_modules/') ||
-      lower.startsWith('node_modules/') ||
-      lower.startsWith('target/') ||
-      lower.includes('/target/') ||
-      lower.startsWith('dist/') ||
-      lower.includes('/dist/')
+    return this.runWithGitLimit(
+      () =>
+        new Promise((resolve) => {
+          execFile(
+            'git',
+            ['show', `HEAD:${relativePath}`],
+            { cwd: this.rootPath, maxBuffer: 2 * 1024 * 1024 },
+            (err, stdout) => {
+              if (err) {
+                resolve(undefined);
+              } else {
+                resolve(stdout);
+              }
+            }
+          );
+        })
     );
   }
 
   public dispose(): void {
     this.watcher?.dispose();
+    for (const t of this.diskDebounceTimers.values()) {
+      clearTimeout(t);
+    }
+    this.diskDebounceTimers.clear();
     while (this.disposables.length) {
       this.disposables.pop()?.dispose();
     }
   }
 }
 
-function computeLineDiff(
+function normalizeLf(text: string): string {
+  return text.includes('\r\n') ? text.replace(/\r\n/g, '\n') : text;
+}
+
+export function computeLineDiff(
   prev: string,
   next: string
 ): { addedLines: number; removedLines: number; changedLines: ChangedLine[] } {
@@ -300,22 +421,34 @@ function computeLineDiff(
   return { addedLines, removedLines, changedLines };
 }
 
-function hasImportChange(prev: string, next: string, changedLines: ChangedLine[]): boolean {
-  if (changedLines.length === 0) {
+export function hasImportChange(prev: string, next: string): boolean {
+  if (prev === next) {
     return false;
   }
-  const importRe = /^\s*(import\b|export\b.*\bfrom\b|from\s+\S+\s+import\b|use\s+|mod\s+|.*require\s*\()/;
-  const nextLines = next.split('\n');
-  for (const cl of changedLines.slice(0, 40)) {
-    const line = nextLines[cl.line - 1] ?? '';
-    if (importRe.test(line)) {
+  const a = prev.split('\n');
+  const b = next.split('\n');
+  const minLen = Math.min(a.length, b.length);
+  let prefix = 0;
+  while (prefix < minLen && a[prefix] === b[prefix]) {
+    prefix++;
+  }
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+  const importRe = /^\s*(import\b|export\b.*\bfrom\b|from\s+\S+\s+import\b|use\s+|pub(?:\([^)]*\))?\s+use\s+|mod\s+|.*require\s*\()/;
+  const endOld = a.length - suffix;
+  for (let i = prefix; i < endOld && i - prefix < 80; i++) {
+    if (importRe.test(a[i] ?? '')) {
       return true;
     }
   }
-  const prevLines = prev.split('\n');
-  for (const cl of changedLines.slice(0, 20)) {
-    const line = prevLines[cl.line - 1] ?? '';
-    if (importRe.test(line)) {
+  const endNew = b.length - suffix;
+  for (let i = prefix; i < endNew && i - prefix < 80; i++) {
+    if (importRe.test(b[i] ?? '')) {
       return true;
     }
   }

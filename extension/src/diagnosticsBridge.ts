@@ -1,5 +1,5 @@
-import * as path from 'node:path';
 import * as vscode from 'vscode';
+import { isNoisePath, toRelativePosix } from './pathUtils';
 
 export interface DiagnosticLine {
   line: number;
@@ -29,11 +29,19 @@ export class DiagnosticsBridge implements vscode.Disposable {
   }
 
   public setRootPath(rootPath: string): void {
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = undefined;
+    }
     this.rootPath = rootPath;
+    if (!rootPath) {
+      this.postToWebview({ type: 'diagnostics:update', payload: [] });
+    }
   }
 
   public pushSnapshot(): void {
     if (!this.rootPath) {
+      this.postToWebview({ type: 'diagnostics:update', payload: [] });
       return;
     }
 
@@ -42,8 +50,8 @@ export class DiagnosticsBridge implements vscode.Disposable {
       if (uri.scheme !== 'file' || diagnostics.length === 0) {
         continue;
       }
-      const rel = this.toRelativePosix(uri.fsPath);
-      if (!rel || this.isNoisePath(rel)) {
+      const rel = toRelativePosix(this.rootPath, uri.fsPath);
+      if (!rel || isNoisePath(rel)) {
         continue;
       }
 
@@ -90,30 +98,6 @@ export class DiagnosticsBridge implements vscode.Disposable {
       this.debounceTimer = undefined;
       this.pushSnapshot();
     }, 120);
-  }
-
-  private toRelativePosix(fsPath: string): string | null {
-    if (!this.rootPath) {
-      return null;
-    }
-    const rel = path.relative(this.rootPath, fsPath);
-    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
-      return null;
-    }
-    return rel.split(path.sep).join('/');
-  }
-
-  private isNoisePath(rel: string): boolean {
-    const lower = rel.toLowerCase();
-    return (
-      lower.startsWith('.git/') ||
-      lower.includes('/node_modules/') ||
-      lower.startsWith('node_modules/') ||
-      lower.startsWith('target/') ||
-      lower.includes('/target/') ||
-      lower.startsWith('dist/') ||
-      lower.includes('/dist/')
-    );
   }
 
   public dispose(): void {

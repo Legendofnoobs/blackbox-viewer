@@ -27,20 +27,24 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   });
 
-  const traceActiveFile = vscode.commands.registerCommand('blackbox.traceActiveFile', () => {
-    const activeUri = vscode.window.activeTextEditor?.document.uri;
-    if (!activeUri || activeUri.scheme !== 'file') {
-      vscode.window.showInformationMessage('Open a source file first to trace its request flow.');
-      return;
+  const traceActiveFile = vscode.commands.registerCommand(
+    'blackbox.traceActiveFile',
+    (uri?: vscode.Uri) => {
+      const targetUri = uri ?? vscode.window.activeTextEditor?.document.uri;
+      if (!targetUri || targetUri.scheme !== 'file') {
+        vscode.window.showInformationMessage('Open a source file first to trace its request flow.');
+        return;
+      }
+      BlackboxWebviewPanel.createOrShow(context, engine, output);
+      void BlackboxWebviewPanel.current?.traceFileByUri(targetUri);
     }
-    BlackboxWebviewPanel.createOrShow(context, engine, output);
-    BlackboxWebviewPanel.current?.traceFileByUri(activeUri);
-  });
+  );
 
   context.subscriptions.push(output, statusItem, openCanvas, backToCanvas, traceActiveFile);
 }
 
 export function deactivate(): void {
+  BlackboxWebviewPanel.current?.dispose();
   engineClient?.dispose();
   engineClient = undefined;
 }

@@ -37,6 +37,11 @@ export class CanvasMinimap {
   }
 
   public render(state: MinimapState): void {
+    // Skip painting when minimap is collapsed
+    if (this.canvas.parentElement?.classList.contains('collapsed')) {
+      return;
+    }
+
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = this.canvas.clientWidth || 210;
     const h = this.canvas.clientHeight || 136;
@@ -45,6 +50,7 @@ export class CanvasMinimap {
       this.canvas.height = Math.round(h * dpr);
     }
 
+    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
     const ctx = this.ctx;
     ctx.save();
     ctx.scale(dpr, dpr);
@@ -79,9 +85,9 @@ export class CanvasMinimap {
       } else if (state.tracedPaths.has(p)) {
         ctx.fillStyle = '#38bdf8';
       } else if (state.searchMatchPaths?.has(p)) {
-        ctx.fillStyle = '#e5e7eb';
+        ctx.fillStyle = isLight ? '#18181b' : '#e5e7eb';
       } else {
-        ctx.fillStyle = 'rgba(113, 113, 122, 0.55)';
+        ctx.fillStyle = isLight ? 'rgba(82, 82, 91, 0.4)' : 'rgba(113, 113, 122, 0.55)';
       }
       ctx.fillRect(nx, ny, nw, nh);
       if (state.selectedPath && p === state.selectedPath) {
@@ -91,7 +97,7 @@ export class CanvasMinimap {
       }
     }
 
-    // Active viewport rectangle
+    // Active viewport rectangle (theme-aware stroke)
     const visMinX = -state.worldX / state.zoom;
     const visMinY = -state.worldY / state.zoom;
     const visW = state.viewW / state.zoom;
@@ -102,8 +108,8 @@ export class CanvasMinimap {
     const vw = visW * scale;
     const vh = visH * scale;
 
-    ctx.strokeStyle = 'rgba(228, 228, 231, 0.78)';
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
+    ctx.strokeStyle = isLight ? 'rgba(24, 24, 27, 0.72)' : 'rgba(228, 228, 231, 0.78)';
+    ctx.fillStyle = isLight ? 'rgba(24, 24, 27, 0.06)' : 'rgba(255, 255, 255, 0.06)';
     ctx.lineWidth = 1;
     ctx.fillRect(vx, vy, vw, vh);
     ctx.strokeRect(vx, vy, vw, vh);
@@ -126,6 +132,9 @@ export class CanvasMinimap {
 
   private bindPointer(): void {
     this.canvas.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) {
+        return;
+      }
       this.isDragging = true;
       this.canvas.setPointerCapture(e.pointerId);
       this.navigateFromEvent(e);
