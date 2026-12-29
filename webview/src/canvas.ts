@@ -172,6 +172,8 @@ export class BlackboxCanvas {
   private languageFilter: string | null = null;
   private heatmapMode = false;
   private scrollCardWithoutShift = false;
+  private showLenses = false;
+  private maxZoom = MAX_ZOOM;
   private searchQuery = '';
   private flowPhase = 0;
   private isDragging = false;
@@ -524,7 +526,7 @@ export class BlackboxCanvas {
     const cy = viewH / 2;
     const worldBeforeX = (cx - this.world.position.x) / this.zoom;
     const worldBeforeY = (cy - this.world.position.y) / this.zoom;
-    const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, this.zoom * factor));
+    const nextZoom = Math.max(MIN_ZOOM, Math.min(this.maxZoom, this.zoom * factor));
     const targetX = cx - worldBeforeX * nextZoom;
     const targetY = cy - worldBeforeY * nextZoom;
     this.animateCameraTo(targetX, targetY, nextZoom, 140);
@@ -557,6 +559,27 @@ export class BlackboxCanvas {
 
   public setScrollCardWithoutShift(enabled: boolean): void {
     this.scrollCardWithoutShift = enabled;
+  }
+
+  public setShowLenses(enabled: boolean): void {
+    if (this.showLenses === enabled) {
+      return;
+    }
+    this.showLenses = enabled;
+    for (const nv of this.nodeViews) {
+      if (!nv.node.isFolder) {
+        this.rebakeSingleNode(nv.node.data.file.relativePath);
+      }
+    }
+  }
+
+  public setMaxZoom(maxZoom: number): void {
+    this.maxZoom = Math.max(1.2, Math.min(5, maxZoom));
+    if (this.zoom > this.maxZoom) {
+      this.zoom = this.maxZoom;
+      this.world.scale.set(this.zoom);
+      this.updateLodTier();
+    }
   }
 
   public panBy(dx: number, dy: number): void {
@@ -1743,6 +1766,22 @@ export class BlackboxCanvas {
           ctx.fillText(String(lineNo), GUTTER_X - 8, y);
         }
 
+        // Optional On-Card Symbol Outline ("Lenses") scope brackets
+        if (this.showLenses) {
+          const covering = data.symbols.filter(
+            (s) => lineNo >= s.startLine && lineNo <= s.endLine
+          );
+          if (covering.length > 0) {
+            const bracketColors = ['#38bdf8', '#4cc38a', '#e5a93b'];
+            for (let b = 0; b < Math.min(3, covering.length); b++) {
+              ctx.fillStyle = bracketColors[b];
+              ctx.globalAlpha = 0.55;
+              ctx.fillRect(GUTTER_X + 2 + b * 3, y - 1.5, 1.5, CARD_LINE_HEIGHT);
+              ctx.globalAlpha = 1;
+            }
+          }
+        }
+
         // Tokenized wrapped code segment
         ctx.textAlign = 'left';
         let x = codeStartX;
@@ -2241,7 +2280,7 @@ export class BlackboxCanvas {
         const clampedDelta = Math.max(-100, Math.min(100, e.deltaY));
         const sensitivity = e.ctrlKey ? 0.006 : 0.0016;
         const factor = Math.exp(-clampedDelta * sensitivity);
-        const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, this.zoom * factor));
+        const nextZoom = Math.max(MIN_ZOOM, Math.min(this.maxZoom, this.zoom * factor));
 
         this.zoom = nextZoom;
         this.world.scale.set(this.zoom);

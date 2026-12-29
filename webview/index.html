@@ -62,6 +62,7 @@
           <span id="engine-dot" class="engine-dot dot-loading" title="Connecting to Rust engine"></span>
           Blackbox
         </span>
+        <select id="root-select" class="root-select hidden" aria-label="Workspace root" title="Switch workspace folder"></select>
         <span id="health-pills" class="health-pills"></span>
         <div id="live-pill-wrap" class="live-pill-wrap hidden">
           <button id="live-pill" type="button" class="live-pill" title="Jump to latest change"></button>
@@ -122,6 +123,10 @@
               <label class="switch-row" title="When on, plain mouse wheel scrolls inside the hovered card instead of requiring Shift">
                 <span>Scroll card on wheel</span>
                 <input id="toggle-card-scroll" type="checkbox" />
+              </label>
+              <label class="switch-row" title="Show nested scope brackets along the left edge of code cards">
+                <span>Symbol outlines (lenses)</span>
+                <input id="toggle-lenses" type="checkbox" />
               </label>
             </div>
 
@@ -210,6 +215,27 @@
       </div>
     </div>
 
+    <div id="settings-backdrop" class="prompt-backdrop hidden" role="dialog" aria-modal="true" aria-label="Settings">
+      <div class="prompt-dialog">
+        <div class="popover-row-between">
+          <div class="prompt-title">Settings</div>
+          <button id="settings-close" type="button" class="insp-close" aria-label="Close settings">×</button>
+        </div>
+        <label class="switch-row">
+          <span>Max zoom (<span id="max-zoom-val">3.5x</span>)</span>
+          <input id="setting-max-zoom" type="range" min="1.5" max="5" step="0.5" value="3.5" />
+        </label>
+        <label class="switch-row">
+          <span>Symbol outlines (lenses)</span>
+          <input id="setting-lenses" type="checkbox" />
+        </label>
+        <label class="switch-row">
+          <span>Scroll card on wheel</span>
+          <input id="setting-card-scroll" type="checkbox" />
+        </label>
+      </div>
+    </div>
+
     <div id="edge-pill" class="edge-pill hidden"></div>
 
     <div id="dock-bottom-left" class="dock-bottom-left">
@@ -240,6 +266,17 @@
               <span>Zoom</span><kbd>+</kbd> / <kbd>−</kbd>
               <span>Close / clear</span><kbd>Esc</kbd>
               <span>Return to canvas</span><kbd>Cmd/Ctrl+Alt+B</kbd>
+            </div>
+          </div>
+          <div class="popover-sep"></div>
+          <div class="popover-section">
+            <div class="popover-title">Guide</div>
+            <div class="chip-grid">
+              <button type="button" class="chip" data-guide-target="search-input">Search</button>
+              <button type="button" class="chip" data-guide-target="btn-view-popover">Filters</button>
+              <button type="button" class="chip" data-guide-target="btn-live-popover">Live &amp; MCP</button>
+              <button type="button" class="chip" data-guide-target="btn-palette">Commands</button>
+              <button type="button" class="chip" id="btn-open-settings">Settings</button>
             </div>
           </div>
           <div class="popover-sep"></div>

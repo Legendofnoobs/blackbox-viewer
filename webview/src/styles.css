@@ -1612,3 +1612,19 @@ textarea:focus-visible {
   color: var(--text-muted);
   white-space: nowrap;
 }
+
+.root-select {
+  height: 28px;
+  max-width: 160px;
+  background: var(--bg-card);
+  color: var(--text-primary);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-sm);
+  padding: 0 8px;
+  cursor: pointer;
+}
+
+.guide-highlight {
+  outline: 2px solid var(--accent) !important;
+  outline-offset: 2px;
+}
