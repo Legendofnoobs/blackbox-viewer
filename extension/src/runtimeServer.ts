@@ -13,6 +13,9 @@ export interface RuntimeRequestEvent {
 const DEFAULT_PORT = 4319;
 const FALLBACK_START_PORT = 4330;
 const MAX_BODY_BYTES = 256 * 1024;
+const MAX_EVENTS_PER_WINDOW = 60;
+const RATE_WINDOW_MS = 1000;
+const BATCH_FLUSH_MS = 100;
 
 function isValidLocalHost(hostHeader: string | undefined, port: number): boolean {
   if (!hostHeader) {
@@ -31,8 +34,38 @@ export class RuntimeTelemetryServer implements vscode.Disposable {
   private running = false;
   private boundPort = DEFAULT_PORT;
   private startPromise: Promise<number> | null = null;
+  private windowStart = Date.now();
+  private windowCount = 0;
+  private pendingEvents: RuntimeRequestEvent[] = [];
+  private flushTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(private readonly onEvent: (event: RuntimeRequestEvent) => void) {}
+
+  private allowRate(): boolean {
+    const now = Date.now();
+    if (now - this.windowStart >= RATE_WINDOW_MS) {
+      this.windowStart = now;
+      this.windowCount = 0;
+    }
+    this.windowCount++;
+    return this.windowCount <= MAX_EVENTS_PER_WINDOW;
+  }
+
+  private enqueueEvent(ev: RuntimeRequestEvent): void {
+    this.pendingEvents.push(ev);
+    if (this.pendingEvents.length > 100) {
+      this.pendingEvents.shift();
+    }
+    if (!this.flushTimer) {
+      this.flushTimer = setTimeout(() => {
+        this.flushTimer = undefined;
+        const batch = this.pendingEvents.splice(0, this.pendingEvents.length);
+        for (const item of batch) {
+          this.onEvent(item);
+        }
+      }, BATCH_FLUSH_MS);
+    }
+  }
 
   public isRunning(): boolean {
     return this.running;
@@ -75,6 +108,10 @@ export class RuntimeTelemetryServer implements vscode.Disposable {
             res.writeHead(405).end(JSON.stringify({ error: 'Use POST /event or POST /v1/traces' }));
             return;
           }
+          if (!this.allowRate()) {
+            res.writeHead(429).end(JSON.stringify({ error: 'Rate limit exceeded' }));
+            return;
+          }
           const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
           if (!contentType.startsWith('application/json')) {
             res.writeHead(415).end(JSON.stringify({ error: 'Content-Type must be application/json' }));
@@ -110,12 +147,12 @@ export class RuntimeTelemetryServer implements vscode.Disposable {
               if (urlPath.startsWith('/v1/traces')) {
                 const events = parseOtlpTraces(parsed);
                 for (const ev of events) {
-                  this.onEvent(ev);
+                  this.enqueueEvent(ev);
                 }
               } else {
                 const ev = parseSimpleEvent(parsed);
                 if (ev) {
-                  this.onEvent(ev);
+                  this.enqueueEvent(ev);
                 }
               }
               res.writeHead(202).end(JSON.stringify({ ok: true }));
@@ -150,6 +187,11 @@ export class RuntimeTelemetryServer implements vscode.Disposable {
   }
 
   public stop(): void {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
+    }
+    this.pendingEvents = [];
     if (this.server) {
       this.server.closeAllConnections?.();
       this.server.close();

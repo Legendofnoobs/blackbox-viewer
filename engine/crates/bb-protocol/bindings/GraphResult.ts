@@ -7,4 +7,4 @@ import type { HttpEndpoint } from "./HttpEndpoint";
 /**
  * Result payload for `repo/graph`.
  */
-export type GraphResult = { rootPath: string, nodes: Array<GraphNode>, edges: Array<GraphEdge>, routes: Array<HttpEndpoint>, stats: GraphStats, };
+export type GraphResult = { rootPath: string, nodes: Array<GraphNode>, edges: Array<GraphEdge>, routes: Array<HttpEndpoint>, stats: GraphStats, warnings: Array<string>, };

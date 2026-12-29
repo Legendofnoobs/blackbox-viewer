@@ -9,7 +9,7 @@ import { RuntimeTelemetryServer } from './runtimeServer';
 import { resolveSymbolLinks } from './lspBridge';
 import { BlackboxMcpServer } from './mcpServer';
 import { getDiffForRef, listRecentCommits } from './gitDiff';
-import { resolveWithinRoot, toRelativePosix } from './pathUtils';
+import { normalizePathCase, resolveWithinRoot, toRelativePosix } from './pathUtils';
 
 type WebviewMessage =
   | { type: 'webview:ready' }
@@ -57,6 +57,11 @@ export class BlackboxWebviewPanel {
   private pendingTraceUri: vscode.Uri | undefined;
   private disposed = false;
   private scanGeneration = 0;
+  private traceGeneration = 0;
+  private blastGeneration = 0;
+  private explodeGeneration = 0;
+  private lspGeneration = 0;
+  private gitGeneration = 0;
 
   public static createOrShow(
     context: vscode.ExtensionContext,
@@ -355,11 +360,15 @@ export class BlackboxWebviewPanel {
         if (!this.currentRoot) {
           return;
         }
+        const gen = ++this.traceGeneration;
         const result = await this.engine.traceFromFile({
           rootPath: this.currentRoot,
           fromPath: msg.fromPath,
           includeHidden: Boolean(msg.includeHidden),
         });
+        if (gen !== this.traceGeneration || this.disposed) {
+          return;
+        }
         this.postMessage({ type: 'trace:result', payload: result });
         break;
       }
@@ -367,11 +376,15 @@ export class BlackboxWebviewPanel {
         if (!this.currentRoot) {
           return;
         }
+        const gen = ++this.blastGeneration;
         const result = await this.engine.traceBlastRadius({
           rootPath: this.currentRoot,
           fromPath: msg.fromPath,
           includeHidden: Boolean(msg.includeHidden),
         });
+        if (gen !== this.blastGeneration || this.disposed) {
+          return;
+        }
         this.postMessage({ type: 'blast:result', payload: result });
         break;
       }
@@ -379,10 +392,14 @@ export class BlackboxWebviewPanel {
         if (!this.currentRoot) {
           return;
         }
+        const gen = ++this.explodeGeneration;
         const result = await this.engine.explodeFile({
           rootPath: this.currentRoot,
           filePath: msg.filePath,
         });
+        if (gen !== this.explodeGeneration || this.disposed) {
+          return;
+        }
         this.postMessage({ type: 'symbol:exploded', payload: result });
         break;
       }
@@ -409,17 +426,28 @@ export class BlackboxWebviewPanel {
         if (!this.currentRoot) {
           return;
         }
+        const gen = ++this.lspGeneration;
         const payload = await resolveSymbolLinks(
           this.currentRoot,
           msg.relativePath,
           msg.line,
           msg.symbolName
         );
+        if (gen !== this.lspGeneration || this.disposed) {
+          return;
+        }
         this.postMessage({ type: 'lsp:linksResult', payload });
         break;
       }
       case 'runtime:toggle': {
         if (msg.enabled) {
+          if (!vscode.workspace.isTrusted) {
+            this.postMessage({
+              type: 'engine:error',
+              payload: { message: 'Trust this workspace to enable the localhost Runtime Listener.' },
+            });
+            return;
+          }
           const port = await this.runtimeServer.start(4319);
           this.postMessage({
             type: 'runtime:status',
@@ -437,6 +465,13 @@ export class BlackboxWebviewPanel {
       }
       case 'mcp:toggle': {
         if (msg.enabled) {
+          if (!vscode.workspace.isTrusted) {
+            this.postMessage({
+              type: 'engine:error',
+              payload: { message: 'Trust this workspace to enable the localhost MCP server.' },
+            });
+            return;
+          }
           const port = await this.mcpServer.start(4320);
           this.postMessage({
             type: 'mcp:status',
@@ -453,12 +488,23 @@ export class BlackboxWebviewPanel {
         break;
       }
       case 'git:commits': {
+        if (!vscode.workspace.isTrusted) {
+          this.postMessage({
+            type: 'engine:error',
+            payload: { message: 'Trust this workspace to run git history commands.' },
+          });
+          return;
+        }
+        const gen = ++this.gitGeneration;
         const safeRel = msg.relativePath
           ? resolveWithinRoot(this.currentRoot, msg.relativePath)
             ? msg.relativePath
             : undefined
           : undefined;
         const commits = await listRecentCommits(this.currentRoot, 20, safeRel);
+        if (gen !== this.gitGeneration || this.disposed) {
+          return;
+        }
         this.postMessage({
           type: 'git:commitsResult',
           payload: { relativePath: safeRel ?? null, commits },
@@ -466,18 +512,30 @@ export class BlackboxWebviewPanel {
         break;
       }
       case 'git:diff': {
+        if (!vscode.workspace.isTrusted) {
+          this.postMessage({
+            type: 'engine:error',
+            payload: { message: 'Trust this workspace to run git diff commands.' },
+          });
+          return;
+        }
+        const gen = ++this.gitGeneration;
         const safeRel = msg.relativePath
           ? resolveWithinRoot(this.currentRoot, msg.relativePath)
             ? msg.relativePath
             : undefined
           : undefined;
         const diff = await getDiffForRef(this.currentRoot, msg.ref, safeRel);
+        if (gen !== this.gitGeneration || this.disposed) {
+          return;
+        }
         this.postMessage({ type: 'git:diffResult', payload: diff });
         break;
       }
       case 'workspace:selectRoot': {
+        const targetNorm = normalizePathCase(msg.rootPath);
         const allowed = (vscode.workspace.workspaceFolders ?? []).find(
-          (f) => f.uri.fsPath === msg.rootPath
+          (f) => normalizePathCase(f.uri.fsPath) === targetNorm
         );
         if (!allowed) {
           return;
@@ -518,6 +576,12 @@ export class BlackboxWebviewPanel {
 
   private async pingAndScan(includeHidden: boolean): Promise<void> {
     const ping = await this.engine.ping();
+    const expectedVersion = '0.1.0';
+    if (ping.version !== expectedVersion) {
+      this.output.appendLine(
+        `[Blackbox] Warning: engine version ${ping.version} differs from extension version ${expectedVersion}`
+      );
+    }
     this.postMessage({ type: 'engine:status', payload: ping });
     await this.scan(includeHidden);
   }
@@ -566,6 +630,8 @@ export class BlackboxWebviewPanel {
 
     const csp = [
       `default-src 'none'`,
+      `connect-src 'none'`,
+      `worker-src 'none'`,
       `img-src ${webview.cspSource} data: blob:`,
       `style-src ${webview.cspSource} 'unsafe-inline'`,
       `script-src ${webview.cspSource} 'unsafe-eval'`,

@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use bb_protocol::{FileCategory, FileVisibility, Language, ScanResult, ScanStats, ScannedFile};
@@ -23,20 +23,40 @@ pub struct BlackboxConfig {
 
 impl BlackboxConfig {
     pub fn load_from_root(root: &Path) -> Self {
+        Self::load_from_root_with_warning(root).0
+    }
+
+    pub fn load_from_root_with_warning(root: &Path) -> (Self, Option<String>) {
         let cfg_path = root.join(".blackboxrc.json");
         let Ok(raw) = fs::read_to_string(&cfg_path) else {
-            return Self::default();
+            return (Self::default(), None);
         };
-        match serde_json::from_str(&raw) {
-            Ok(cfg) => cfg,
+        let cleaned = strip_bom(&raw);
+        match serde_json::from_str(cleaned) {
+            Ok(cfg) => (cfg, None),
             Err(err) => {
-                eprintln!(
-                    "[blackbox-engine] Warning: failed to parse {}: {err}",
-                    cfg_path.display()
-                );
-                Self::default()
+                let msg = format!("Failed to parse {}: {err}", cfg_path.display());
+                eprintln!("[blackbox-engine] Warning: {msg}");
+                (Self::default(), Some(msg))
             }
         }
+    }
+}
+
+/// Strips a leading UTF-8 BOM (`\u{FEFF}`) if present.
+pub fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{FEFF}').unwrap_or(text)
+}
+
+/// Strips Windows verbatim path prefixes (`\\?\` / `\\?\UNC\`) returned by `fs::canonicalize()`.
+pub fn normalize_canonical_path(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
     }
 }
 
@@ -70,6 +90,15 @@ const EXCLUDED_DIRS: &[&str] = &[
     ".pnpm-store",
     ".idea",
     ".vscode-test",
+    "vendor",
+    ".gradle",
+    "pods",
+    ".terraform",
+    ".svelte-kit",
+    ".angular",
+    ".dart_tool",
+    "bin",
+    "obj",
 ];
 
 /// Lockfiles and noisy generated artifacts that are always skipped.
@@ -102,8 +131,13 @@ pub fn scan_repository(root: &Path, include_hidden: bool) -> Result<ScanResult, 
     }
 
     let start = Instant::now();
-    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let config = BlackboxConfig::load_from_root(&canonical_root);
+    let canonical_root =
+        normalize_canonical_path(fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+    let (config, config_warning) = BlackboxConfig::load_from_root_with_warning(&canonical_root);
+    let mut warnings = Vec::new();
+    if let Some(w) = config_warning {
+        warnings.push(w);
+    }
     let extra_exclude_dirs: Vec<String> = config
         .exclude_dirs
         .iter()
@@ -125,6 +159,7 @@ pub fn scan_repository(root: &Path, include_hidden: bool) -> Result<ScanResult, 
 
     let walker = WalkBuilder::new(&canonical_root)
         .hidden(false)
+        .require_git(false)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
@@ -216,6 +251,102 @@ pub fn scan_repository(root: &Path, include_hidden: bool) -> Result<ScanResult, 
         root_path: canonical_root.display().to_string(),
         files,
         stats,
+        warnings,
+    })
+}
+
+/// Scans and classifies a single file relative to `root`, returning `None` if excluded/missing.
+pub fn scan_single_file(
+    root: &Path,
+    relative_path: &str,
+    include_hidden: bool,
+) -> Option<ScannedFile> {
+    let canonical_root =
+        normalize_canonical_path(fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+    let rel = Path::new(relative_path);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+    {
+        return None;
+    }
+    let full = canonical_root.join(rel);
+    if !full.is_file() {
+        return None;
+    }
+    let canon_file = normalize_canonical_path(fs::canonicalize(&full).ok()?);
+    if !canon_file.starts_with(&canonical_root) {
+        return None;
+    }
+    let config = BlackboxConfig::load_from_root(&canonical_root);
+    let extra_exclude_dirs: Vec<String> = config
+        .exclude_dirs
+        .iter()
+        .map(|s| s.to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let extra_exclude_files: Vec<String> = config
+        .exclude_files
+        .iter()
+        .map(|s| s.to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let hide_patterns: Vec<String> = config
+        .hide_patterns
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let clean_rel = canon_file.strip_prefix(&canonical_root).ok()?;
+    let rel_posix = to_posix_string(clean_rel);
+    let name = clean_rel
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name_lower = name.to_lowercase();
+    if EXCLUDED_FILES.contains(&name_lower.as_str())
+        || extra_exclude_files.iter().any(|f| f == &name_lower)
+    {
+        return None;
+    }
+    let directory = clean_rel.parent().map(to_posix_string).unwrap_or_default();
+    for seg in directory.split('/').filter(|s| !s.is_empty()) {
+        let seg_lower = seg.to_lowercase();
+        if EXCLUDED_DIRS.contains(&seg_lower.as_str())
+            || extra_exclude_dirs.iter().any(|d| d == &seg_lower)
+        {
+            return None;
+        }
+    }
+
+    let size_bytes = fs::metadata(&canon_file).map(|m| m.len()).unwrap_or(0);
+    let language = detect_language(&name);
+    let rel_lower = rel_posix.to_lowercase();
+    let (base_category, base_visibility) = classify_file(&rel_posix, &name, language);
+    let (category, visibility) = if hide_patterns.iter().any(|p| rel_lower.contains(p)) {
+        (base_category, FileVisibility::HiddenByDefault)
+    } else {
+        (base_category, base_visibility)
+    };
+    if !include_hidden && visibility == FileVisibility::HiddenByDefault {
+        return None;
+    }
+    let line_count = if size_bytes <= MAX_LINE_COUNT_BYTES && is_text_language(language) {
+        count_lines(&canon_file)
+    } else {
+        0
+    };
+    Some(ScannedFile {
+        relative_path: rel_posix,
+        name,
+        directory,
+        size_bytes,
+        line_count,
+        language,
+        category,
+        visibility,
     })
 }
 
@@ -550,11 +681,31 @@ mod tests {
         let shown = scan_repository(root, false).unwrap();
         assert_eq!(shown.files.len(), 1);
         assert_eq!(shown.files[0].relative_path, "src/app.ts");
+        assert!(shown.warnings.is_empty());
 
         let all = scan_repository(root, true).unwrap();
         assert!(!all.files.iter().any(|f| f.relative_path.contains("storybook-static")));
         let mig = all.files.iter().find(|f| f.relative_path == "db/migrations/001.sql").unwrap();
         assert_eq!(mig.category, FileCategory::DataOrSchema);
         assert_eq!(mig.visibility, FileVisibility::HiddenByDefault);
+    }
+
+    #[test]
+    fn respects_gitignore_without_git_and_warns_on_bad_config() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        write_file(root, ".gitignore", "ignored_dir/\n");
+        write_file(root, "ignored_dir/skip.ts", "export const nope = 1;");
+        write_file(root, ".blackboxrc.json", "{ invalid json");
+        write_file(root, "vendor/lib.go", "package vendor");
+        write_file(root, "src/keep.ts", "export const yes = 1;");
+
+        let res = scan_repository(root, true).unwrap();
+        assert!(!res.files.iter().any(|f| f.relative_path.contains("ignored_dir")));
+        assert!(!res.files.iter().any(|f| f.relative_path.contains("vendor/")));
+        assert!(res.files.iter().any(|f| f.relative_path == "src/keep.ts"));
+        assert_eq!(res.warnings.len(), 1);
+        assert!(res.warnings[0].contains(".blackboxrc.json"));
     }
 }

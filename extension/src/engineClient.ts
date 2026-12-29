@@ -6,6 +6,7 @@ import type {
   BlastRadiusResult,
   ExplodeParams,
   ExplodeResult,
+  FileMutationParams,
   GraphResult,
   JsonRpcResponse,
   PingResult,
@@ -21,16 +22,21 @@ interface PendingCall {
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
+const MAX_RESTART_ATTEMPTS = 3;
 
 export class EngineClient {
   private proc: ChildProcessWithoutNullStreams | null = null;
   private nextId = 1;
   private pending = new Map<number, PendingCall>();
   private rl: readline.Interface | null = null;
+  private restartAttempts = 0;
+  private lastCrashAt = 0;
+  private disposed = false;
 
   constructor(
     private readonly extensionPath: string,
-    private readonly log: (message: string) => void
+    private readonly log: (message: string) => void,
+    private readonly timeoutMs: number = DEFAULT_TIMEOUT_MS
   ) {}
 
   private resolveBinaryPath(): string {
@@ -43,6 +49,15 @@ export class EngineClient {
 
     for (const candidate of candidates) {
       if (fs.existsSync(candidate)) {
+        if (process.platform !== 'win32') {
+          try {
+            fs.accessSync(candidate, fs.constants.X_OK);
+          } catch {
+            throw new Error(
+              `blackbox-engine binary is not executable: ${candidate}. Run "chmod +x ${candidate}" and try again.`
+            );
+          }
+        }
         return candidate;
       }
     }
@@ -53,7 +68,7 @@ export class EngineClient {
   }
 
   public start(): void {
-    if (this.proc) {
+    if (this.proc || this.disposed) {
       return;
     }
 
@@ -62,6 +77,7 @@ export class EngineClient {
 
     const proc = spawn(binaryPath, [], {
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
     });
 
     this.proc = proc;
@@ -93,18 +109,63 @@ export class EngineClient {
       this.proc = null;
       this.rl?.close();
       this.rl = null;
+      if (!this.disposed && code !== 0) {
+        const now = Date.now();
+        if (now - this.lastCrashAt > 60_000) {
+          this.restartAttempts = 0;
+        }
+        this.lastCrashAt = now;
+        this.restartAttempts++;
+      }
     });
 
-    proc.on('error', (err) => {
-      this.log(`Engine spawn error: ${err.message}`);
+    proc.on('error', (err: NodeJS.ErrnoException) => {
+      const hint =
+        err.code === 'EACCES'
+          ? ' (permission denied — check execute permissions or OS Gatekeeper quarantine)'
+          : err.code === 'ENOEXEC'
+            ? ' (incompatible binary format — ensure the engine matches your OS/CPU architecture)'
+            : '';
+      this.log(`Engine spawn error: ${err.message}${hint}`);
       if (this.proc !== proc) {
         return;
       }
-      this.cleanupPending(err);
+      this.cleanupPending(new Error(`Failed to spawn blackbox-engine: ${err.message}${hint}`));
       this.rl?.close();
       this.rl = null;
       this.proc = null;
     });
+  }
+
+  public restart(): void {
+    this.stopProcess();
+    this.restartAttempts = 0;
+    this.start();
+  }
+
+  private stopProcess(): void {
+    this.cleanupPending(new Error('Engine restarting'));
+    this.rl?.close();
+    this.rl = null;
+    const proc = this.proc;
+    this.proc = null;
+    if (proc) {
+      try {
+        proc.kill('SIGTERM');
+      } catch {
+        return;
+      }
+      const timer = setTimeout(() => {
+        if (!proc.killed) {
+          try {
+            proc.kill('SIGKILL');
+          } catch {
+            // already exited
+          }
+        }
+      }, 2000);
+      timer.unref?.();
+    }
   }
 
   private handleLine(line: string): void {
@@ -145,8 +206,16 @@ export class EngineClient {
     this.pending.clear();
   }
 
-  public async request<T>(method: string, params: unknown, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
+  public async request<T>(method: string, params: unknown, timeoutMs = this.timeoutMs): Promise<T> {
+    if (this.disposed) {
+      throw new Error('Engine client is disposed');
+    }
     if (!this.proc) {
+      if (this.restartAttempts > MAX_RESTART_ATTEMPTS) {
+        throw new Error(
+          'blackbox-engine crashed repeatedly. Use "Blackbox: Restart Engine" after checking Engine Logs.'
+        );
+      }
       this.start();
     }
     const proc = this.proc;
@@ -228,13 +297,17 @@ export class EngineClient {
     return this.request<ExplodeResult>('symbol/explode', params);
   }
 
+  public updateFile(params: FileMutationParams): Promise<GraphResult> {
+    return this.request<GraphResult>('repo/updateFile', params);
+  }
+
+  public removeFile(params: FileMutationParams): Promise<GraphResult> {
+    return this.request<GraphResult>('repo/removeFile', params);
+  }
+
   public dispose(): void {
+    this.disposed = true;
     this.cleanupPending(new Error('Engine disposed'));
-    this.rl?.close();
-    this.rl = null;
-    if (this.proc) {
-      this.proc.kill();
-      this.proc = null;
-    }
+    this.stopProcess();
   }
 }

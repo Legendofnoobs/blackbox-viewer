@@ -135,6 +135,7 @@ pub fn extract_source_routes_with_clients(
     file: &ScannedFile,
     extra_client_names: &[String],
 ) -> FileRouteInfo {
+    let source = source.strip_prefix('\u{FEFF}').unwrap_or(source);
     let mut info = FileRouteInfo::default();
 
     match file.language {
@@ -148,9 +149,11 @@ pub fn extract_source_routes_with_clients(
             extract_js_ts_backend_routes(source, &file.relative_path, &mut info.backend_routes);
         }
         Language::Python => {
+            extract_python_client_calls(source, &file.relative_path, &mut info.client_calls);
             extract_python_routes(source, &file.relative_path, &mut info.backend_routes);
         }
         Language::Rust => {
+            extract_rust_client_calls(source, &file.relative_path, &mut info.client_calls);
             extract_rust_routes(source, &file.relative_path, &mut info.backend_routes);
         }
         _ => {}
@@ -160,7 +163,16 @@ pub fn extract_source_routes_with_clients(
 }
 
 /// Returns the app-scoping prefix for route matching inside monorepos (e.g. `fixtures/showcase-app`).
+/// Recognizes both `<monorepo>/frontend/...` and `<monorepo>/apps/web/...` layouts.
 fn app_scope_prefix(file_path: &str) -> &str {
+    // Handle `.../apps/<app>/...` and `.../packages/<pkg>/...` so sibling web/api apps stay paired
+    for group in ["apps/", "packages/", "services/"] {
+        if let Some(pos) = file_path.find(group) {
+            if pos == 0 || file_path.as_bytes()[pos - 1] == b'/' {
+                return file_path[..pos].trim_end_matches('/');
+            }
+        }
+    }
     for marker in [
         "/frontend/",
         "/backend-",
@@ -308,43 +320,16 @@ fn extract_js_ts_client_calls(
         }
         let line_no = idx as u32 + 1;
 
+        // Capture both single-line `fetch('/x')` and multi-line `fetch(\n  '/x',\n  { method: 'POST' }\n)`
+        let mut matched_fetch = false;
         for cap in re_fetch.captures_iter(line) {
+            matched_fetch = true;
             let raw = cap[1].to_string();
             if !looks_like_route(&raw) {
                 continue;
             }
-            // Limit method lookahead to the matching closing paren of this fetch(...) call
-            let window_end = (idx + 6).min(lines.len());
-            let mut window = String::new();
-            let mut depth = 0i32;
-            let mut started = false;
-            let mut done = false;
             let call_start = cap.get(0).map(|m| m.start()).unwrap_or(0);
-            for (w_off, wline) in lines[idx..window_end].iter().enumerate() {
-                let slice = if w_off == 0 { &wline[call_start..] } else { *wline };
-                for ch in slice.chars() {
-                    window.push(ch);
-                    if ch == '(' {
-                        started = true;
-                        depth += 1;
-                    } else if ch == ')' && started {
-                        depth -= 1;
-                        if depth == 0 {
-                            done = true;
-                            break;
-                        }
-                    }
-                }
-                window.push(' ');
-                if done {
-                    break;
-                }
-            }
-            let method = re_method
-                .captures(&window)
-                .map(|m| parse_method(&m[1]))
-                .unwrap_or(RouteMethod::Get);
-
+            let method = extract_fetch_method(&lines, idx, call_start, re_method);
             out.push(ClientHttpCall {
                 method,
                 normalized_path: normalize_route_path(&raw),
@@ -352,6 +337,27 @@ fn extract_js_ts_client_calls(
                 file_path: file_path.to_string(),
                 line: line_no,
             });
+        }
+        if !matched_fetch && line.trim_end().ends_with("fetch(") {
+            if let Some(next_line) = lines.get(idx + 1) {
+                static RE_QUOTED_FIRST: OnceLock<Regex> = OnceLock::new();
+                let re_q = RE_QUOTED_FIRST
+                    .get_or_init(|| Regex::new(r#"^\s*['"`]([^'"`]+)['"`]"#).unwrap());
+                if let Some(cap) = re_q.captures(next_line) {
+                    let raw = cap[1].to_string();
+                    if looks_like_route(&raw) {
+                        let call_start = line.find("fetch(").unwrap_or(0);
+                        let method = extract_fetch_method(&lines, idx, call_start, re_method);
+                        out.push(ClientHttpCall {
+                            method,
+                            normalized_path: normalize_route_path(&raw),
+                            raw_path: raw,
+                            file_path: file_path.to_string(),
+                            line: line_no,
+                        });
+                    }
+                }
+            }
         }
 
         for cap in re_axios.captures_iter(line) {
@@ -385,6 +391,113 @@ fn extract_js_ts_client_calls(
                 });
             }
         }
+    }
+}
+
+fn extract_fetch_method(lines: &[&str], idx: usize, call_start: usize, re_method: &Regex) -> RouteMethod {
+    let window_end = (idx + 8).min(lines.len());
+    let mut window = String::new();
+    let mut depth = 0i32;
+    let mut started = false;
+    let mut done = false;
+    for (w_off, wline) in lines[idx..window_end].iter().enumerate() {
+        let slice = if w_off == 0 {
+            wline.get(call_start..).unwrap_or(wline)
+        } else {
+            *wline
+        };
+        for ch in slice.chars() {
+            window.push(ch);
+            if ch == '(' {
+                started = true;
+                depth += 1;
+            } else if ch == ')' && started {
+                depth -= 1;
+                if depth == 0 {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        window.push(' ');
+        if done {
+            break;
+        }
+    }
+    re_method
+        .captures(&window)
+        .map(|m| parse_method(&m[1]))
+        .unwrap_or(RouteMethod::Get)
+}
+
+fn extract_python_client_calls(source: &str, file_path: &str, out: &mut Vec<ClientHttpCall>) {
+    static RE_PY_HTTP: OnceLock<Regex> = OnceLock::new();
+    let re = RE_PY_HTTP.get_or_init(|| {
+        Regex::new(r#"\b(?:requests|httpx|client|session)\.(get|post|put|patch|delete)\(\s*[fFrR]?['"]([^'"]+)['"]"#)
+            .unwrap()
+    });
+    for (idx, line) in source.lines().enumerate() {
+        if is_comment_line(line, true) {
+            continue;
+        }
+        for cap in re.captures_iter(line) {
+            let raw = cap[2].to_string();
+            if !looks_like_route(&raw) {
+                continue;
+            }
+            out.push(ClientHttpCall {
+                method: parse_method(&cap[1]),
+                normalized_path: normalize_route_path(&raw),
+                raw_path: raw,
+                file_path: file_path.to_string(),
+                line: idx as u32 + 1,
+            });
+        }
+    }
+}
+
+fn extract_rust_client_calls(source: &str, file_path: &str, out: &mut Vec<ClientHttpCall>) {
+    static RE_REQWEST: OnceLock<Regex> = OnceLock::new();
+    let re = RE_REQWEST.get_or_init(|| {
+        Regex::new(r#"\.(get|post|put|patch|delete)\(\s*(?:format!\(\s*)?"([^"]+)""#).unwrap()
+    });
+    let active = strip_rust_test_section(source);
+    for (idx, line) in active.lines().enumerate() {
+        if is_comment_line(line, false) {
+            continue;
+        }
+        if !line.contains("http") && !line.contains("client") && !line.contains("reqwest") && !line.contains("/api/") {
+            continue;
+        }
+        for cap in re.captures_iter(line) {
+            let raw = cap[2].to_string();
+            if !looks_like_route(&raw) {
+                continue;
+            }
+            out.push(ClientHttpCall {
+                method: parse_method(&cap[1]),
+                normalized_path: normalize_route_path(&raw),
+                raw_path: raw,
+                file_path: file_path.to_string(),
+                line: idx as u32 + 1,
+            });
+        }
+    }
+}
+
+fn strip_nextjs_route_groups(route_path: &str) -> String {
+    let segs: Vec<&str> = route_path
+        .split('/')
+        .filter(|s| {
+            !s.is_empty()
+                && !(s.starts_with('(') && s.ends_with(')'))
+                && !s.starts_with('@')
+        })
+        .collect();
+    if segs.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", segs.join("/"))
     }
 }
 
@@ -432,7 +545,7 @@ fn extract_js_ts_backend_routes(source: &str, file_path: &str, out: &mut Vec<Htt
             .unwrap()
     });
 
-    // Next.js App Router: `.../app/**/route.ts` (safe UTF-8 slicing)
+    // Next.js App Router: `.../app/**/route.ts` (strip `(group)` and `@slot` segments)
     let lower_path = file_path.to_ascii_lowercase();
     let suffix_len = if lower_path.ends_with("/route.ts") || lower_path.ends_with("/route.js") {
         "/route.ts".len()
@@ -440,11 +553,13 @@ fn extract_js_ts_backend_routes(source: &str, file_path: &str, out: &mut Vec<Htt
         0
     };
     if suffix_len > 0 {
-        let base_route = if let Some(api_idx) = lower_path.find("/api/") {
-            Some(&file_path[api_idx..file_path.len() - suffix_len])
-        } else if let Some(app_idx) = lower_path.find("/app/") {
+        let base_route = if let Some(app_idx) = lower_path.find("/app/") {
             let after_app = &file_path[app_idx + "/app".len()..file_path.len() - suffix_len];
-            Some(if after_app.is_empty() { "/" } else { after_app })
+            Some(strip_nextjs_route_groups(after_app))
+        } else if let Some(api_idx) = lower_path.find("/api/") {
+            Some(strip_nextjs_route_groups(
+                &file_path[api_idx..file_path.len() - suffix_len],
+            ))
         } else {
             None
         };
@@ -457,8 +572,8 @@ fn extract_js_ts_backend_routes(source: &str, file_path: &str, out: &mut Vec<Htt
                     let method = parse_method(&cap[1]);
                     out.push(HttpEndpoint {
                         method,
-                        raw_path: route_raw.to_string(),
-                        normalized_path: normalize_route_path(route_raw),
+                        raw_path: route_raw.clone(),
+                        normalized_path: normalize_route_path(&route_raw),
                         file_path: file_path.to_string(),
                         line: idx as u32 + 1,
                         handler_name: cap[1].to_string(),
@@ -466,6 +581,22 @@ fn extract_js_ts_backend_routes(source: &str, file_path: &str, out: &mut Vec<Htt
                     });
                 }
             }
+        }
+    }
+
+    // Collect Express/Fastify `app.use('/prefix', router)` mount prefixes declared in the same file
+    static RE_USE_MOUNT: OnceLock<Regex> = OnceLock::new();
+    let re_use_mount = RE_USE_MOUNT.get_or_init(|| {
+        Regex::new(r#"\b(?:app|server|fastify)\.use\(\s*['"`](/[^'"`]*)['"`]\s*,\s*([a-zA-Z0-9_$]+)"#)
+            .unwrap()
+    });
+    let mut router_prefixes: HashMap<String, String> = HashMap::new();
+    for line in source.lines() {
+        if is_comment_line(line, false) {
+            continue;
+        }
+        if let Some(cap) = re_use_mount.captures(line) {
+            router_prefixes.insert(cap[2].to_string(), cap[1].to_string());
         }
     }
 
@@ -482,11 +613,18 @@ fn extract_js_ts_backend_routes(source: &str, file_path: &str, out: &mut Vec<Htt
 
         for cap in re_express.captures_iter(line) {
             let method = parse_method(&cap[1]);
-            let raw = cap[2].to_string();
+            let raw_sub = cap[2].to_string();
             // Skip Express config getters like `app.get('port')` or `app.get('env')`
-            if !looks_like_route(&raw) {
+            if !looks_like_route(&raw_sub) {
                 continue;
             }
+            let full_match = cap.get(0).map(|m| m.as_str()).unwrap_or("");
+            let receiver = full_match.split('.').next().unwrap_or("");
+            let raw = if let Some(prefix) = router_prefixes.get(receiver) {
+                join_route_prefix(prefix, &raw_sub)
+            } else {
+                raw_sub
+            };
             let handler = cap
                 .get(3)
                 .map(|m| m.as_str().to_string())
@@ -782,5 +920,27 @@ router.post('/api/v1/orders', orderController.create);
         let edges = match_route_edges(&c_info.client_calls, &routes);
         assert_eq!(edges.len(), 3);
         assert!(edges.iter().all(|e| e.kind == EdgeKind::RouteCall));
+    }
+
+    #[test]
+    fn strips_nextjs_route_groups_and_supports_multiline_and_clients() {
+        let next_file = dummy_file("apps/web/app/(auth)/@modal/api/login/route.ts", Language::TypeScript);
+        let next_info = extract_source_routes("export async function POST() {}\n", &next_file);
+        assert_eq!(next_info.backend_routes.len(), 1);
+        assert_eq!(next_info.backend_routes[0].normalized_path, "/api/login");
+
+        let client_file = dummy_file("apps/web/src/login.ts", Language::TypeScript);
+        let client_src = "fetch(\n  '/api/login',\n  {\n    method: 'POST',\n  }\n);\n";
+        let client_info = extract_source_routes(client_src, &client_file);
+        assert_eq!(client_info.client_calls.len(), 1);
+        assert_eq!(client_info.client_calls[0].method, RouteMethod::Post);
+
+        let edges = match_route_edges(&client_info.client_calls, &next_info.backend_routes);
+        assert_eq!(edges.len(), 1);
+
+        let py_file = dummy_file("apps/api/client.py", Language::Python);
+        let py_info = extract_source_routes("requests.post('http://localhost:3000/api/login')\n", &py_file);
+        assert_eq!(py_info.client_calls.len(), 1);
+        assert_eq!(py_info.client_calls[0].normalized_path, "/api/login");
     }
 }

@@ -2,18 +2,18 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use bb_graph::{
-    build_repository_graph, explode_file_symbols, trace_blast_radius_from_graph,
-    trace_request_from_graph,
+    build_repository_graph, explode_file_symbols, remove_file_from_graph,
+    trace_blast_radius_from_graph, trace_request_from_graph, update_file_in_graph,
 };
 use bb_protocol::{
-    ExplodeParams, GraphResult, JsonRpcRequest, JsonRpcResponse, PingResult, ScanParams,
-    TraceParams,
+    ExplodeParams, FileMutationParams, GraphResult, JsonRpcRequest, JsonRpcResponse, PingResult,
+    ScanParams, TraceParams,
 };
-use bb_scanner::scan_repository;
+use bb_scanner::{normalize_canonical_path, scan_repository};
 use serde::Deserialize;
 
 const PARSE_ERROR: i32 = -32700;
@@ -23,10 +23,28 @@ const INVALID_PARAMS: i32 = -32602;
 const INTERNAL_ERROR: i32 = -32603;
 
 const MAX_CACHE_ENTRIES: usize = 4;
+const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HEAVY_WORKERS: usize = 2;
+
+fn normalize_root_key(root_path: &str) -> String {
+    let canon = fs::canonicalize(root_path)
+        .map(normalize_canonical_path)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| root_path.to_string());
+    canon.replace('\\', "/").trim_end_matches('/').to_string()
+}
+
+fn ok_json<T: serde::Serialize>(id: serde_json::Value, value: &T) -> JsonRpcResponse {
+    match serde_json::to_value(value) {
+        Ok(v) => JsonRpcResponse::ok(id, v),
+        Err(err) => JsonRpcResponse::err(id, INTERNAL_ERROR, format!("Serialize error: {err}")),
+    }
+}
 
 struct GraphCache {
     entries: HashMap<(String, bool), GraphResult>,
     order: VecDeque<(String, bool)>,
+    generations: HashMap<String, u64>,
 }
 
 impl GraphCache {
@@ -34,14 +52,24 @@ impl GraphCache {
         Self {
             entries: HashMap::new(),
             order: VecDeque::new(),
+            generations: HashMap::new(),
         }
     }
 
     fn canonical_key(root_path: &str, include_hidden: bool) -> (String, bool) {
-        let canon = fs::canonicalize(root_path)
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| root_path.trim_end_matches('/').to_string());
-        (canon, include_hidden)
+        (normalize_root_key(root_path), include_hidden)
+    }
+
+    fn bump_generation(&mut self, root_path: &str) -> u64 {
+        let root_key = normalize_root_key(root_path);
+        let gen = self.generations.entry(root_key).or_insert(0);
+        *gen += 1;
+        *gen
+    }
+
+    fn is_latest_generation(&self, root_path: &str, gen: u64) -> bool {
+        let root_key = normalize_root_key(root_path);
+        self.generations.get(&root_key).copied().unwrap_or(0) == gen
     }
 
     fn get(&mut self, key: &(String, bool)) -> Option<GraphResult> {
@@ -66,12 +94,107 @@ impl GraphCache {
     }
 
     fn invalidate_root(&mut self, root_path: &str) {
-        let canon = fs::canonicalize(root_path)
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| root_path.trim_end_matches('/').to_string());
+        let canon = normalize_root_key(root_path);
         self.entries.retain(|(r, _), _| r != &canon);
         self.order.retain(|(r, _)| r != &canon);
     }
+}
+
+struct HeavyPool {
+    queue: Arc<(Mutex<(VecDeque<Box<dyn FnOnce() + Send>>, bool)>, Condvar)>,
+    handles: Vec<thread::JoinHandle<()>>,
+}
+
+impl HeavyPool {
+    fn new(size: usize) -> Self {
+        let queue = Arc::new((Mutex::new((VecDeque::<Box<dyn FnOnce() + Send>>::new(), false)), Condvar::new()));
+        let mut handles = Vec::with_capacity(size);
+        for _ in 0..size {
+            let q = Arc::clone(&queue);
+            handles.push(thread::spawn(move || loop {
+                let job = {
+                    let (lock, cv) = &*q;
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    while guard.0.is_empty() && !guard.1 {
+                        guard = match cv.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    if guard.0.is_empty() && guard.1 {
+                        break;
+                    }
+                    guard.0.pop_front()
+                };
+                if let Some(task) = job {
+                    task();
+                }
+            }));
+        }
+        Self { queue, handles }
+    }
+
+    fn submit(&self, job: Box<dyn FnOnce() + Send>) {
+        let (lock, cv) = &*self.queue;
+        if let Ok(mut guard) = lock.lock() {
+            guard.0.push_back(job);
+            cv.notify_one();
+        }
+    }
+
+    fn shutdown(self) {
+        {
+            let (lock, cv) = &*self.queue;
+            if let Ok(mut guard) = lock.lock() {
+                guard.1 = true;
+                cv.notify_all();
+            }
+        }
+        for h in self.handles {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Reads a single newline-delimited line up to `max_bytes` so malicious/corrupt stdin can't OOM.
+fn read_line_capped<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<Result<String, ()>>> {
+    let mut buf = Vec::new();
+    let mut overflow = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() && !overflow {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = &available[..pos];
+            if !overflow && buf.len() + take.len() <= max_bytes {
+                buf.extend_from_slice(take);
+            } else {
+                overflow = true;
+            }
+            reader.consume(pos + 1);
+            break;
+        } else {
+            let len = available.len();
+            if !overflow && buf.len() + len <= max_bytes {
+                buf.extend_from_slice(available);
+            } else {
+                overflow = true;
+            }
+            reader.consume(len);
+        }
+    }
+    if overflow {
+        return Ok(Some(Err(())));
+    }
+    let s = String::from_utf8_lossy(&buf).into_owned();
+    Ok(Some(Ok(s)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -103,16 +226,33 @@ fn write_response(writer: &Arc<Mutex<io::BufWriter<io::Stdout>>>, response: &Jso
 
 fn main() -> anyhow::Result<()> {
     let stdin = io::stdin();
+    let mut reader = io::BufReader::new(stdin.lock());
     let stdout = Arc::new(Mutex::new(io::BufWriter::new(io::stdout())));
     let cache = Arc::new(Mutex::new(GraphCache::new()));
-    let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
+    let pool = HeavyPool::new(MAX_HEAVY_WORKERS);
 
-    for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(l) => l,
+    loop {
+        let line_res = match read_line_capped(&mut reader, MAX_LINE_BYTES) {
+            Ok(Some(res)) => res,
+            Ok(None) => break,
             Err(err) => {
                 eprintln!("[blackbox-engine] stdin read error: {err}");
                 break;
+            }
+        };
+
+        let line = match line_res {
+            Ok(l) => l,
+            Err(()) => {
+                let resp = JsonRpcResponse::err(
+                    serde_json::Value::Null,
+                    INVALID_REQUEST,
+                    format!("Request exceeds {MAX_LINE_BYTES} byte limit"),
+                );
+                if !write_response(&stdout, &resp) {
+                    break;
+                }
+                continue;
             }
         };
 
@@ -126,12 +266,11 @@ fn main() -> anyhow::Result<()> {
             .ok()
             .and_then(|v| v.get("method").and_then(|m| m.as_str()).map(|s| s.to_string()));
 
-        // Run heavy graph/scan requests on a worker thread so fast pings/explodes stay responsive
+        // Run heavy graph/scan requests on a bounded worker pool so pings/explodes stay responsive
         if matches!(req_meta.as_deref(), Some("repo/graph") | Some("repo/scan")) {
             let stdout_ref = Arc::clone(&stdout);
             let cache_ref = Arc::clone(&cache);
-            workers.retain(|h| !h.is_finished());
-            workers.push(thread::spawn(move || {
+            pool.submit(Box::new(move || {
                 if let Some(resp) = handle_line_with_cache(&raw, &cache_ref) {
                     let _ = write_response(&stdout_ref, &resp);
                 }
@@ -143,10 +282,7 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    for handle in workers {
-        let _ = handle.join();
-    }
-
+    pool.shutdown();
     Ok(())
 }
 
@@ -196,7 +332,7 @@ fn handle_line_with_cache(raw: &str, cache: &Arc<Mutex<GraphCache>>) -> Option<J
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 status: "ready".to_string(),
             };
-            JsonRpcResponse::ok(id, serde_json::to_value(result).unwrap())
+            ok_json(id, &result)
         }
         "repo/invalidate" => {
             let params: InvalidateParams = match serde_json::from_value(req.params) {
@@ -235,7 +371,7 @@ fn handle_line_with_cache(raw: &str, cache: &Arc<Mutex<GraphCache>>) -> Option<J
                     if let Ok(mut c) = cache.lock() {
                         c.invalidate_root(&params.root_path);
                     }
-                    JsonRpcResponse::ok(id, serde_json::to_value(result).unwrap())
+                    ok_json(id, &result)
                 }
                 Err(err) => JsonRpcResponse::err(id, INTERNAL_ERROR, err.to_string()),
             }
@@ -254,18 +390,90 @@ fn handle_line_with_cache(raw: &str, cache: &Arc<Mutex<GraphCache>>) -> Option<J
                 }
             };
 
+            let req_gen = cache
+                .lock()
+                .map(|mut c| c.bump_generation(&params.root_path))
+                .unwrap_or(0);
+
             match build_repository_graph(Path::new(&params.root_path), params.include_hidden) {
                 Ok(result) => {
                     let key = GraphCache::canonical_key(&params.root_path, params.include_hidden);
-                    let payload = serde_json::to_value(&result).unwrap();
+                    let resp = ok_json(id, &result);
                     if let Ok(mut c) = cache.lock() {
-                        c.invalidate_root(&params.root_path);
-                        c.insert(key, result);
+                        if c.is_latest_generation(&params.root_path, req_gen) {
+                            c.invalidate_root(&params.root_path);
+                            c.insert(key, result);
+                        }
                     }
-                    JsonRpcResponse::ok(id, payload)
+                    resp
                 }
                 Err(err) => JsonRpcResponse::err(id, INTERNAL_ERROR, err.to_string()),
             }
+        }
+        "repo/updateFile" => {
+            let params: FileMutationParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    return (!is_notification).then(|| {
+                        JsonRpcResponse::err(
+                            id,
+                            INVALID_PARAMS,
+                            format!("Invalid repo/updateFile params: {err}"),
+                        )
+                    });
+                }
+            };
+
+            let key = GraphCache::canonical_key(&params.root_path, params.include_hidden);
+            let mut graph = match get_or_build_graph(cache, &key, &params.root_path, params.include_hidden) {
+                Ok(g) => g,
+                Err(err) => {
+                    return (!is_notification)
+                        .then(|| JsonRpcResponse::err(id, INTERNAL_ERROR, err));
+                }
+            };
+            match update_file_in_graph(
+                &mut graph,
+                Path::new(&params.root_path),
+                &params.file_path,
+                params.include_hidden,
+            ) {
+                Ok(()) => {
+                    let resp = ok_json(id, &graph);
+                    if let Ok(mut c) = cache.lock() {
+                        c.insert(key, graph);
+                    }
+                    resp
+                }
+                Err(err) => JsonRpcResponse::err(id, INTERNAL_ERROR, err.to_string()),
+            }
+        }
+        "repo/removeFile" => {
+            let params: FileMutationParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    return (!is_notification).then(|| {
+                        JsonRpcResponse::err(
+                            id,
+                            INVALID_PARAMS,
+                            format!("Invalid repo/removeFile params: {err}"),
+                        )
+                    });
+                }
+            };
+
+            let key = GraphCache::canonical_key(&params.root_path, params.include_hidden);
+            let existing = cache.lock().ok().and_then(|mut c| c.get(&key));
+            let Some(mut graph) = existing else {
+                return (!is_notification)
+                    .then(|| JsonRpcResponse::ok(id, serde_json::json!({ "ok": true })));
+            };
+            remove_file_from_graph(&mut graph, &params.file_path);
+            let resp = ok_json(id, &graph);
+            if let Ok(mut c) = cache.lock() {
+                c.insert(key, graph);
+            }
+            resp
         }
         "trace/fromFile" => {
             let params: TraceParams = match serde_json::from_value(req.params) {
@@ -290,7 +498,7 @@ fn handle_line_with_cache(raw: &str, cache: &Arc<Mutex<GraphCache>>) -> Option<J
                 }
             };
             let result = trace_request_from_graph(&graph, &params.from_path);
-            JsonRpcResponse::ok(id, serde_json::to_value(result).unwrap())
+            ok_json(id, &result)
         }
         "trace/blastRadius" => {
             let params: TraceParams = match serde_json::from_value(req.params) {
@@ -315,7 +523,7 @@ fn handle_line_with_cache(raw: &str, cache: &Arc<Mutex<GraphCache>>) -> Option<J
                 }
             };
             let result = trace_blast_radius_from_graph(&graph, &params.from_path);
-            JsonRpcResponse::ok(id, serde_json::to_value(result).unwrap())
+            ok_json(id, &result)
         }
         "symbol/explode" => {
             let params: ExplodeParams = match serde_json::from_value(req.params) {
@@ -332,7 +540,7 @@ fn handle_line_with_cache(raw: &str, cache: &Arc<Mutex<GraphCache>>) -> Option<J
             };
 
             match explode_file_symbols(Path::new(&params.root_path), &params.file_path) {
-                Ok(result) => JsonRpcResponse::ok(id, serde_json::to_value(result).unwrap()),
+                Ok(result) => ok_json(id, &result),
                 Err(err) => JsonRpcResponse::err(id, INTERNAL_ERROR, err.to_string()),
             }
         }
