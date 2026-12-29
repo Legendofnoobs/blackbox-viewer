@@ -251,6 +251,8 @@ export type HostMessage =
   | { type: 'workspace:metadata'; payload: WorkspaceMetadata }
   | { type: 'runtime:status'; payload: RuntimeStatusPayload }
   | { type: 'runtime:request'; payload: RuntimeRequestEvent }
+  | { type: 'mcp:status'; payload: RuntimeStatusPayload }
+  | { type: 'canvas:focusFile'; payload: { relativePath: string } }
   | { type: 'config:sync'; payload: { includeHidden: boolean } }
   | { type: 'file:saved'; payload: { relativePath: string } }
   | { type: 'graph:stale'; payload: { reason: 'create' | 'delete'; relativePath: string } }

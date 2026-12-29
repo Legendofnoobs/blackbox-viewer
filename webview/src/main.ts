@@ -84,6 +84,9 @@ const livePopover = document.getElementById('live-popover')!;
 const btnLiveTrace = document.getElementById('btn-live-trace')!;
 const liveStatusDesc = document.getElementById('live-status-desc')!;
 const btnCopyCurl = document.getElementById('btn-copy-curl')!;
+const btnMcpToggle = document.getElementById('btn-mcp-toggle')!;
+const mcpStatusDesc = document.getElementById('mcp-status-desc')!;
+const btnCopyMcp = document.getElementById('btn-copy-mcp')!;
 const btnRescan = document.getElementById('btn-rescan')!;
 
 const toast = document.getElementById('toast')!;
@@ -118,6 +121,8 @@ let savedFlows: SavedFlow[] = [];
 let notesMap: Record<string, string> = {};
 let runtimeRunning = false;
 let runtimePort = 4319;
+let mcpRunning = false;
+let mcpPort = 4320;
 let currentNodes: GraphNode[] = [];
 let currentRoutes: HttpEndpoint[] = [];
 let currentEdges: GraphEdge[] = [];
@@ -1231,6 +1236,20 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       handleRuntimeRequest(msg.payload);
       break;
     }
+    case 'mcp:status': {
+      mcpRunning = msg.payload.running;
+      mcpPort = msg.payload.port;
+      btnMcpToggle.textContent = mcpRunning ? 'Stop' : 'Start';
+      mcpStatusDesc.innerHTML = mcpRunning
+        ? `MCP listening on <code>http://127.0.0.1:${mcpPort}/mcp</code>.`
+        : `Expose graph, trace, blast radius, and notes to AI agents on <code>127.0.0.1:${mcpPort}/mcp</code>.`;
+      break;
+    }
+    case 'canvas:focusFile': {
+      canvas.setSelectedPath(msg.payload.relativePath);
+      canvas.focusNode(msg.payload.relativePath);
+      break;
+    }
     case 'config:sync': {
       toggleHidden.checked = msg.payload.includeHidden;
       break;
@@ -1499,6 +1518,23 @@ btnCopyCurl.addEventListener('click', () => {
     () => showToast('Copied curl command', 'info', 2200),
     () => showToast(cmd, 'info', 6000)
   );
+});
+
+btnMcpToggle.addEventListener('click', () => {
+  vscode.postMessage({ type: 'mcp:toggle', enabled: !mcpRunning });
+});
+
+btnCopyMcp.addEventListener('click', () => {
+  const cfg = JSON.stringify(
+    {
+      mcpServers: {
+        blackbox: { url: `http://127.0.0.1:${mcpPort}/mcp` },
+      },
+    },
+    null,
+    2
+  );
+  copyTextWithToast(cfg, 'MCP config');
 });
 
 btnZoomOut.addEventListener('click', () => canvas.zoomBy(0.84));
