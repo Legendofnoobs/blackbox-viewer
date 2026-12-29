@@ -21,6 +21,7 @@ declare function acquireVsCodeApi(): {
 const vscode = acquireVsCodeApi();
 
 const canvasRoot = document.getElementById('canvas-root')!;
+const nodeMenuTrigger = document.getElementById('node-menu-trigger')!;
 const nodeActions = document.getElementById('node-actions')!;
 const naTrace = document.getElementById('na-trace')!;
 const naImpact = document.getElementById('na-impact')!;
@@ -83,14 +84,23 @@ const editors = new EditorPortal(editorPortalRoot, {
 
 let transitionTimer: number | null = null;
 let hoveredActionPath: string | null = null;
+let menuOpen = false;
 let hideActionsTimer: number | null = null;
 const preloadedPaths = new Set<string>();
+
+function closeNodeMenu(hideTrigger = false): void {
+  menuOpen = false;
+  nodeActions.classList.add('hidden');
+  if (hideTrigger) {
+    nodeMenuTrigger.classList.add('hidden');
+  }
+}
 
 function openNodeInNativeEditor(relativePath: string, line?: number): void {
   if (transitionTimer !== null) {
     window.clearTimeout(transitionTimer);
   }
-  nodeActions.classList.add('hidden');
+  closeNodeMenu(true);
   canvas.expandToNode(relativePath);
   document.body.classList.add('transitioning-to-editor');
   transitionTimer = window.setTimeout(() => {
@@ -112,10 +122,14 @@ const canvas = new BlackboxCanvas(canvasRoot, {
       window.clearTimeout(hideActionsTimer);
       hideActionsTimer = null;
     }
-    hoveredActionPath = relativePath;
-    nodeActions.style.left = `${Math.max(12, Math.min(window.innerWidth - 190, rect.left + rect.width - 178))}px`;
-    nodeActions.style.top = `${Math.max(58, rect.top - 32)}px`;
-    nodeActions.classList.remove('hidden');
+    if (!menuOpen || hoveredActionPath === relativePath) {
+      hoveredActionPath = relativePath;
+      const btnLeft = Math.max(12, Math.min(window.innerWidth - 36, rect.left + rect.width - 30));
+      const btnTop = Math.max(58, rect.top - 26);
+      nodeMenuTrigger.style.left = `${btnLeft}px`;
+      nodeMenuTrigger.style.top = `${btnTop}px`;
+      nodeMenuTrigger.classList.remove('hidden');
+    }
 
     if (!preloadedPaths.has(relativePath)) {
       preloadedPaths.add(relativePath);
@@ -124,7 +138,9 @@ const canvas = new BlackboxCanvas(canvasRoot, {
   },
   onHoverLeave: () => {
     hideActionsTimer = window.setTimeout(() => {
-      nodeActions.classList.add('hidden');
+      if (!menuOpen) {
+        nodeMenuTrigger.classList.add('hidden');
+      }
     }, 180);
   },
   onEdgePill: (pill) => {
@@ -147,6 +163,37 @@ const canvas = new BlackboxCanvas(canvasRoot, {
   },
 });
 
+nodeMenuTrigger.addEventListener('mouseenter', () => {
+  if (hideActionsTimer !== null) {
+    window.clearTimeout(hideActionsTimer);
+    hideActionsTimer = null;
+  }
+});
+
+nodeMenuTrigger.addEventListener('mouseleave', () => {
+  hideActionsTimer = window.setTimeout(() => {
+    if (!menuOpen) {
+      nodeMenuTrigger.classList.add('hidden');
+    }
+  }, 180);
+});
+
+nodeMenuTrigger.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (menuOpen) {
+    closeNodeMenu(false);
+    return;
+  }
+  const rect = nodeMenuTrigger.getBoundingClientRect();
+  const menuW = 184;
+  const menuLeft = Math.max(12, Math.min(window.innerWidth - menuW - 12, rect.right - menuW));
+  const menuTop = Math.min(window.innerHeight - 260, rect.bottom + 6);
+  nodeActions.style.left = `${menuLeft}px`;
+  nodeActions.style.top = `${menuTop}px`;
+  nodeActions.classList.remove('hidden');
+  menuOpen = true;
+});
+
 nodeActions.addEventListener('mouseenter', () => {
   if (hideActionsTimer !== null) {
     window.clearTimeout(hideActionsTimer);
@@ -154,8 +201,17 @@ nodeActions.addEventListener('mouseenter', () => {
   }
 });
 
-nodeActions.addEventListener('mouseleave', () => {
-  nodeActions.classList.add('hidden');
+window.addEventListener('pointerdown', (e) => {
+  const target = e.target as Node;
+  if (menuOpen && !nodeActions.contains(target) && !nodeMenuTrigger.contains(target)) {
+    closeNodeMenu(true);
+  }
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && menuOpen) {
+    closeNodeMenu(true);
+  }
 });
 
 naTrace.addEventListener('click', (e) => {
@@ -168,6 +224,7 @@ naTrace.addEventListener('click', (e) => {
     fromPath: hoveredActionPath,
     includeHidden: toggleHidden.checked,
   });
+  closeNodeMenu(true);
 });
 
 naImpact.addEventListener('click', (e) => {
@@ -180,6 +237,7 @@ naImpact.addEventListener('click', (e) => {
     fromPath: hoveredActionPath,
     includeHidden: toggleHidden.checked,
   });
+  closeNodeMenu(true);
 });
 
 naExplode.addEventListener('click', (e) => {
@@ -188,6 +246,7 @@ naExplode.addEventListener('click', (e) => {
     return;
   }
   vscode.postMessage({ type: 'symbol:explode', filePath: hoveredActionPath });
+  closeNodeMenu(true);
 });
 
 naNote.addEventListener('click', (e) => {
@@ -196,9 +255,11 @@ naNote.addEventListener('click', (e) => {
     return;
   }
   const existing = notesMap[hoveredActionPath] ?? '';
-  const next = window.prompt(`Note for ${hoveredActionPath}:`, existing);
+  const targetPath = hoveredActionPath;
+  closeNodeMenu(true);
+  const next = window.prompt(`Note for ${targetPath}:`, existing);
   if (next !== null) {
-    vscode.postMessage({ type: 'note:set', relativePath: hoveredActionPath, note: next });
+    vscode.postMessage({ type: 'note:set', relativePath: targetPath, note: next });
   }
 });
 
@@ -208,6 +269,7 @@ naFold.addEventListener('click', (e) => {
     return;
   }
   canvas.toggleFoldNode(hoveredActionPath);
+  closeNodeMenu(false);
 });
 
 naFocus.addEventListener('click', (e) => {
@@ -217,6 +279,7 @@ naFocus.addEventListener('click', (e) => {
   }
   const active = canvas.toggleFocusNeighbors(hoveredActionPath);
   naFocus.classList.toggle('active', active);
+  closeNodeMenu(false);
 });
 
 naSplit.addEventListener('click', (e) => {
@@ -225,6 +288,7 @@ naSplit.addEventListener('click', (e) => {
     return;
   }
   vscode.postMessage({ type: 'file:open', relativePath: hoveredActionPath });
+  closeNodeMenu(true);
 });
 
 function showError(message: string): void {
