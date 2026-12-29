@@ -104,7 +104,25 @@ export interface PingResult {
   status: string;
 }
 
+export interface FileContentPayload {
+  relativePath: string;
+  content: string;
+  version: number;
+  languageId: string;
+}
+
+export interface LiveEditPayload {
+  relativePath: string;
+  addedLines: number;
+  removedLines: number;
+  source: 'editor' | 'disk';
+  content: string;
+  timestamp: number;
+}
+
 export type HostMessage =
   | { type: 'engine:status'; payload: PingResult }
   | { type: 'repo:graphResult'; payload: GraphResult }
+  | { type: 'file:content'; payload: FileContentPayload }
+  | { type: 'live:edit'; payload: LiveEditPayload }
   | { type: 'engine:error'; payload: { message: string } };

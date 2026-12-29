@@ -25,20 +25,31 @@ interface NodeView {
   microGroup: Container;
 }
 
+interface ActivePulse {
+  addedLines: number;
+  removedLines: number;
+  startedAt: number;
+  durationMs: number;
+}
+
 const MIN_ZOOM = 0.08;
 const MAX_ZOOM = 4.0;
 const MACRO_THRESHOLD = 0.42;
 const MICRO_THRESHOLD = 0.9;
 const MAX_VISIBLE_SYMBOLS = 6;
+const PULSE_DURATION_MS = 4500;
 
 export class BlackboxCanvas {
   private app = new Application();
   private world = new Container();
   private clusterLayer = new Container();
   private edgeLayer = new Graphics();
+  private pulseLayer = new Graphics();
   private nodeLayer = new Container();
   private layout: CanvasLayout | null = null;
   private nodeViews: NodeView[] = [];
+  private activePulses = new Map<string, ActivePulse>();
+  private diffBadges = new Map<string, Text>();
 
   private zoom = 1;
   private currentTier: ZoomTier = 'MESO';
@@ -117,11 +128,101 @@ export class BlackboxCanvas {
     });
 
     this.host.appendChild(this.app.canvas);
-    this.world.addChild(this.clusterLayer, this.edgeLayer, this.nodeLayer);
+    this.world.addChild(this.clusterLayer, this.edgeLayer, this.pulseLayer, this.nodeLayer);
     this.app.stage.addChild(this.world);
 
+    this.app.ticker.add(() => this.tickPulses());
     this.bindInteractions();
     this.mounted = true;
+  }
+
+  public markLiveEdit(relativePath: string, addedLines: number, removedLines: number): void {
+    this.activePulses.set(relativePath, {
+      addedLines,
+      removedLines,
+      startedAt: performance.now(),
+      durationMs: PULSE_DURATION_MS,
+    });
+  }
+
+  public focusNode(relativePath: string): void {
+    if (!this.layout) {
+      return;
+    }
+    const node = this.layout.nodeByPath.get(relativePath);
+    if (!node) {
+      return;
+    }
+    const viewW = this.host.clientWidth || 800;
+    const viewH = this.host.clientHeight || 600;
+    this.zoom = Math.max(1.0, this.zoom);
+    this.world.scale.set(this.zoom);
+    this.world.position.set(
+      viewW / 2 - (node.x + node.width / 2) * this.zoom,
+      viewH / 2 - (node.y + node.height / 2) * this.zoom
+    );
+    this.updateLodTier();
+  }
+
+  private tickPulses(): void {
+    this.pulseLayer.clear();
+    if (!this.layout || this.activePulses.size === 0) {
+      return;
+    }
+    const now = performance.now();
+    for (const [path, pulse] of this.activePulses.entries()) {
+      const elapsed = now - pulse.startedAt;
+      if (elapsed >= pulse.durationMs) {
+        this.activePulses.delete(path);
+        const badge = this.diffBadges.get(path);
+        if (badge) {
+          badge.destroy();
+          this.diffBadges.delete(path);
+        }
+        continue;
+      }
+      const node = this.layout.nodeByPath.get(path);
+      if (!node) {
+        continue;
+      }
+      const t = elapsed / pulse.durationMs;
+      const wave = 0.5 + 0.5 * Math.sin(elapsed * 0.012);
+      const fade = 1 - t;
+      const expand = 4 + wave * 12;
+
+      this.pulseLayer.roundRect(
+        node.x - expand,
+        node.y - expand,
+        node.width + expand * 2,
+        node.height + expand * 2,
+        12 + expand * 0.4
+      );
+      this.pulseLayer.stroke({
+        color: 0x10b981,
+        width: 3 + wave * 2,
+        alpha: fade * (0.45 + wave * 0.4),
+      });
+
+      let badge = this.diffBadges.get(path);
+      const labelText = `+${pulse.addedLines} -${pulse.removedLines}`;
+      if (!badge) {
+        badge = new Text({
+          text: labelText,
+          style: new TextStyle({
+            fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+            fontSize: 11,
+            fontWeight: '700',
+            fill: 0x34d399,
+          }),
+        });
+        this.nodeLayer.addChild(badge);
+        this.diffBadges.set(path, badge);
+      } else {
+        badge.text = labelText;
+      }
+      badge.position.set(node.x + node.width - badge.width - 8, node.y - 18);
+      badge.alpha = fade;
+    }
   }
 
   public setGraph(nodes: GraphNode[], edges: GraphEdge[]): void {
