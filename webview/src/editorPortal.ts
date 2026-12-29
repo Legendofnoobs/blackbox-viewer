@@ -11,6 +11,7 @@ export interface EditorPortalCallbacks {
   onEdit: (relativePath: string, content: string) => void;
   onSave: (relativePath: string) => void;
   onOpenInTab: (relativePath: string) => void;
+  onTrace: (relativePath: string) => void;
 }
 
 interface FloatingEditor {
@@ -79,6 +80,12 @@ export class EditorPortal {
     const actions = document.createElement('div');
     actions.className = 'fe-actions';
 
+    const traceBtn = document.createElement('button');
+    traceBtn.className = 'fe-trace-btn';
+    traceBtn.textContent = 'Trace ↗';
+    traceBtn.title = 'Trace full-stack request flow from this file';
+    traceBtn.addEventListener('click', () => this.callbacks.onTrace(payload.relativePath));
+
     const saveBtn = document.createElement('button');
     saveBtn.textContent = 'Save';
     saveBtn.title = 'Save file (Cmd/Ctrl+S)';
@@ -94,7 +101,7 @@ export class EditorPortal {
     closeBtn.title = 'Close inline editor';
     closeBtn.addEventListener('click', () => this.close(payload.relativePath));
 
-    actions.append(saveBtn, tabBtn, closeBtn);
+    actions.append(traceBtn, saveBtn, tabBtn, closeBtn);
     header.append(titleWrap, actions);
 
     const body = document.createElement('div');

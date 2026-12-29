@@ -193,7 +193,68 @@ pub struct GraphResult {
     pub root_path: String,
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
+    pub routes: Vec<HttpEndpoint>,
     pub stats: GraphStats,
+}
+
+/// HTTP verb normalized for cross-stack route matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "UPPERCASE")]
+#[ts(export)]
+pub enum RouteMethod {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Any,
+}
+
+/// A discovered backend HTTP route endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HttpEndpoint {
+    pub method: RouteMethod,
+    pub raw_path: String,
+    pub normalized_path: String,
+    pub file_path: String,
+    pub line: u32,
+    pub handler_name: String,
+    pub framework: String,
+}
+
+/// One step along an end-to-end request trace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TraceStep {
+    pub file_path: String,
+    pub role: FileCategory,
+    pub detail: String,
+    pub line: u32,
+    pub edge_kind: Option<EdgeKind>,
+}
+
+/// Parameters for `trace/fromFile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TraceParams {
+    pub root_path: String,
+    pub from_path: String,
+    #[serde(default)]
+    pub include_hidden: bool,
+}
+
+/// Result payload for `trace/fromFile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TraceResult {
+    pub origin_path: String,
+    pub steps: Vec<TraceStep>,
+    pub matched_route: Option<HttpEndpoint>,
 }
 
 /// Result payload for `engine/ping`.

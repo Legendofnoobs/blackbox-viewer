@@ -120,7 +120,40 @@ export interface GraphResult {
   rootPath: string;
   nodes: GraphNode[];
   edges: GraphEdge[];
+  routes: HttpEndpoint[];
   stats: GraphStats;
+}
+
+export type RouteMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'ANY';
+
+export interface HttpEndpoint {
+  method: RouteMethod;
+  rawPath: string;
+  normalizedPath: string;
+  filePath: string;
+  line: number;
+  handlerName: string;
+  framework: string;
+}
+
+export interface TraceStep {
+  filePath: string;
+  role: FileCategory;
+  detail: string;
+  line: number;
+  edgeKind: EdgeKind | null;
+}
+
+export interface TraceParams {
+  rootPath: string;
+  fromPath: string;
+  includeHidden: boolean;
+}
+
+export interface TraceResult {
+  originPath: string;
+  steps: TraceStep[];
+  matchedRoute: HttpEndpoint | null;
 }
 
 export interface JsonRpcResponse<T = unknown> {

@@ -23,6 +23,7 @@ version = "0.1.0"
 dependencies = [
  "bb-parser",
  "bb-protocol",
+ "bb-routes",
  "bb-scanner",
  "petgraph",
  "rayon",
@@ -50,6 +51,14 @@ dependencies = [
  "serde",
  "serde_json",
  "ts-rs",
+]
+
+[[package]]
+name = "bb-routes"
+version = "0.1.0"
+dependencies = [
+ "bb-protocol",
+ "regex",
 ]
 
 [[package]]

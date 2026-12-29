@@ -1,7 +1,7 @@
 import './styles.css';
 import { BlackboxCanvas, type ZoomTier } from './canvas';
 import { EditorPortal } from './editorPortal';
-import type { HostMessage } from './types';
+import type { HostMessage, TraceResult } from './types';
 
 declare function acquireVsCodeApi(): {
   postMessage: (msg: unknown) => void;
@@ -14,6 +14,7 @@ const editorPortalRoot = document.getElementById('editor-portal')!;
 const engineBadge = document.getElementById('engine-badge')!;
 const statsLabel = document.getElementById('stats-label')!;
 const livePill = document.getElementById('live-pill')!;
+const traceBar = document.getElementById('trace-bar')!;
 const zoomLabel = document.getElementById('zoom-label')!;
 const lodBadge = document.getElementById('lod-badge')!;
 const searchInput = document.getElementById('search-input') as HTMLInputElement;
@@ -34,6 +35,13 @@ const editors = new EditorPortal(editorPortalRoot, {
   },
   onOpenInTab: (relativePath) => {
     vscode.postMessage({ type: 'file:open', relativePath });
+  },
+  onTrace: (relativePath) => {
+    vscode.postMessage({
+      type: 'trace:request',
+      fromPath: relativePath,
+      includeHidden: toggleHidden.checked,
+    });
   },
 });
 
@@ -58,6 +66,48 @@ function clearError(): void {
   toast.classList.add('hidden');
 }
 
+function renderTraceBar(trace: TraceResult): void {
+  traceBar.innerHTML = '';
+  if (trace.steps.length === 0) {
+    traceBar.classList.add('hidden');
+    canvas.clearTrace();
+    return;
+  }
+
+  canvas.setTracedPaths(trace.steps.map((s) => s.filePath));
+
+  trace.steps.forEach((step, idx) => {
+    if (idx > 0) {
+      const arrow = document.createElement('span');
+      arrow.className = 'trace-arrow';
+      arrow.textContent = step.edgeKind === 'routeCall' ? `── ${step.detail} ──▸` : '▸';
+      traceBar.appendChild(arrow);
+    }
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = step.edgeKind === 'routeCall' ? 'trace-step route-step' : 'trace-step';
+    btn.textContent = step.filePath.split('/').pop() ?? step.filePath;
+    btn.title = `${step.filePath} (${step.role})`;
+    btn.addEventListener('click', () => {
+      canvas.focusNode(step.filePath);
+      vscode.postMessage({ type: 'file:read', relativePath: step.filePath });
+    });
+    traceBar.appendChild(btn);
+  });
+
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'trace-close';
+  closeBtn.textContent = '×';
+  closeBtn.title = 'Clear trace spotlight';
+  closeBtn.addEventListener('click', () => {
+    traceBar.classList.add('hidden');
+    canvas.clearTrace();
+  });
+  traceBar.appendChild(closeBtn);
+  traceBar.classList.remove('hidden');
+}
+
 window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
   const msg = event.data;
   if (!msg) {
@@ -73,9 +123,10 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
     }
     case 'repo:graphResult': {
       clearError();
-      const { nodes, edges, stats } = msg.payload;
+      const { nodes, edges, routes, stats } = msg.payload;
       const totalMs = stats.scanDurationMs + stats.parseDurationMs;
-      statsLabel.textContent = `${stats.totalNodes} files • ${stats.totalEdges} edges • ${stats.totalSymbols} sym • ${totalMs}ms`;
+      const routeInfo = routes.length > 0 ? ` • ${routes.length} routes` : '';
+      statsLabel.textContent = `${stats.totalNodes} files • ${stats.totalEdges} edges • ${stats.totalSymbols} sym${routeInfo} • ${totalMs}ms`;
       canvas.setGraph(nodes, edges);
       break;
     }
@@ -92,6 +143,10 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       const tag = source === 'disk' ? 'AI' : 'LIVE';
       livePill.textContent = `${tag}: ${name} (+${addedLines} -${removedLines})`;
       livePill.classList.remove('hidden');
+      break;
+    }
+    case 'trace:result': {
+      renderTraceBar(msg.payload);
       break;
     }
     case 'engine:error': {

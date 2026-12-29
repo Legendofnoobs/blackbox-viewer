@@ -8,6 +8,7 @@ license.workspace = true
 bb-protocol.workspace = true
 bb-scanner.workspace = true
 bb-parser.workspace = true
+bb-routes.workspace = true
 petgraph.workspace = true
 rayon.workspace = true
 thiserror.workspace = true

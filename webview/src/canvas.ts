@@ -55,7 +55,9 @@ export class BlackboxCanvas {
   private currentTier: ZoomTier = 'MESO';
   private showEdges = true;
   private hoveredPath: string | null = null;
+  private tracedPaths = new Set<string>();
   private searchQuery = '';
+  private flowPhase = 0;
   private isDragging = false;
   private dragStartX = 0;
   private dragStartY = 0;
@@ -166,7 +168,39 @@ export class BlackboxCanvas {
 
   private tickPulses(): void {
     this.pulseLayer.clear();
-    if (!this.layout || this.activePulses.size === 0) {
+    if (!this.layout) {
+      return;
+    }
+
+    // Animate directional flow particles along traced edges
+    if (this.tracedPaths.size > 0 && this.showEdges) {
+      this.flowPhase = (this.flowPhase + 0.012) % 1;
+      for (const edge of this.layout.edges) {
+        if (!this.tracedPaths.has(edge.source) || !this.tracedPaths.has(edge.target)) {
+          continue;
+        }
+        const src = this.layout.nodeByPath.get(edge.source);
+        const dst = this.layout.nodeByPath.get(edge.target);
+        if (!src || !dst) {
+          continue;
+        }
+        const x1 = src.x + src.width;
+        const y1 = src.y + 36;
+        const x2 = dst.x;
+        const y2 = dst.y + 36;
+        const dx = Math.max(48, Math.abs(x2 - x1) * 0.45);
+        const color = edge.kind === 'routeCall' ? 0xf59e0b : 0x38bdf8;
+
+        for (let k = 0; k < 2; k++) {
+          const t = (this.flowPhase + k * 0.5) % 1;
+          const pt = evalCubicBezier(t, x1, y1, x1 + dx, y1, x2 - dx, y2, x2, y2);
+          this.pulseLayer.circle(pt.x, pt.y, 4.5);
+          this.pulseLayer.fill({ color, alpha: 0.95 });
+        }
+      }
+    }
+
+    if (this.activePulses.size === 0) {
       return;
     }
     const now = performance.now();
@@ -239,6 +273,18 @@ export class BlackboxCanvas {
 
   public setSearchQuery(query: string): void {
     this.searchQuery = query.trim().toLowerCase();
+    this.applyHighlightState();
+    this.redrawEdges();
+  }
+
+  public setTracedPaths(paths: string[]): void {
+    this.tracedPaths = new Set(paths);
+    this.applyHighlightState();
+    this.redrawEdges();
+  }
+
+  public clearTrace(): void {
+    this.tracedPaths.clear();
     this.applyHighlightState();
     this.redrawEdges();
   }
@@ -513,12 +559,16 @@ export class BlackboxCanvas {
   }
 
   private applyHighlightState(): void {
+    const hasTrace = this.tracedPaths.size > 0;
     const hasSearch = this.searchQuery.length > 0;
     const hasHover = this.hoveredPath !== null;
 
     for (const view of this.nodeViews) {
       const path = view.node.data.file.relativePath;
-      if (hasHover) {
+      if (hasTrace) {
+        const inTrace = this.tracedPaths.has(path);
+        this.drawCard(view, inTrace, !inTrace);
+      } else if (hasHover) {
         const connected = this.isConnectedToHovered(path);
         this.drawCard(view, connected, !connected);
       } else if (hasSearch) {
@@ -536,6 +586,7 @@ export class BlackboxCanvas {
       return;
     }
 
+    const hasTrace = this.tracedPaths.size > 0;
     const hasHover = this.hoveredPath !== null;
 
     for (const edge of this.layout.edges) {
@@ -545,8 +596,11 @@ export class BlackboxCanvas {
         continue;
       }
 
+      const isRoute = edge.kind === 'routeCall';
+      const inTrace = hasTrace && this.tracedPaths.has(edge.source) && this.tracedPaths.has(edge.target);
       const isActive =
-        hasHover && (edge.source === this.hoveredPath || edge.target === this.hoveredPath);
+        inTrace ||
+        (!hasTrace && hasHover && (edge.source === this.hoveredPath || edge.target === this.hoveredPath));
       const isOutgoing = hasHover && edge.source === this.hoveredPath;
 
       const x1 = src.x + src.width;
@@ -555,9 +609,27 @@ export class BlackboxCanvas {
       const y2 = dst.y + 36;
       const dx = Math.max(48, Math.abs(x2 - x1) * 0.45);
 
-      const color = isActive ? (isOutgoing ? 0x38bdf8 : 0xf59e0b) : 0x475569;
-      const alpha = hasHover ? (isActive ? 0.95 : 0.08) : 0.4;
-      const width = isActive ? 2.4 : 1.25;
+      let color = isRoute ? 0xf59e0b : 0x475569;
+      let alpha = isRoute ? 0.72 : 0.4;
+      let width = isRoute ? 2.0 : 1.25;
+
+      if (hasTrace) {
+        if (inTrace) {
+          color = isRoute ? 0xf59e0b : 0x38bdf8;
+          alpha = 0.98;
+          width = isRoute ? 3.2 : 2.6;
+        } else {
+          alpha = 0.06;
+        }
+      } else if (hasHover) {
+        if (isActive) {
+          color = isRoute ? 0xf59e0b : isOutgoing ? 0x38bdf8 : 0xf59e0b;
+          alpha = 0.95;
+          width = 2.4;
+        } else {
+          alpha = 0.08;
+        }
+      }
 
       this.edgeLayer.moveTo(x1, y1);
       this.edgeLayer.bezierCurveTo(x1 + dx, y1, x2 - dx, y2, x2, y2);
@@ -632,4 +704,26 @@ export class BlackboxCanvas {
       }
     });
   }
+}
+
+function evalCubicBezier(
+  t: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  x3: number,
+  y3: number
+): { x: number; y: number } {
+  const mt = 1 - t;
+  const mt2 = mt * mt;
+  const mt3 = mt2 * mt;
+  const t2 = t * t;
+  const t3 = t2 * t;
+  return {
+    x: mt3 * x0 + 3 * mt2 * t * x1 + 3 * mt * t2 * x2 + t3 * x3,
+    y: mt3 * y0 + 3 * mt2 * t * y1 + 3 * mt * t2 * y2 + t3 * y3,
+  };
 }
