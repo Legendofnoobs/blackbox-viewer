@@ -13,8 +13,15 @@ import type { GraphEdge, GraphNode } from './types';
 
 export type ZoomTier = 'MACRO' | 'MESO' | 'MICRO';
 
+export interface ScreenRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
 export interface CanvasCallbacks {
-  onOpenFile: (relativePath: string) => void;
+  onOpenFile: (relativePath: string, originRect: ScreenRect) => void;
   onZoomChange: (zoom: number, tier: ZoomTier) => void;
 }
 
@@ -65,6 +72,8 @@ export class BlackboxCanvas {
   private worldStartY = 0;
   private mounted = false;
   private cullScheduled = false;
+  private cameraAnimId: number | null = null;
+  private savedCamera: { x: number; y: number; zoom: number } | null = null;
 
   constructor(
     private readonly host: HTMLElement,
@@ -132,6 +141,105 @@ export class BlackboxCanvas {
     });
   }
 
+  public getNodeScreenRect(relativePath: string): ScreenRect | null {
+    const node = this.layout?.nodeByPath.get(relativePath);
+    if (!node) {
+      return null;
+    }
+    return {
+      left: node.x * this.zoom + this.world.position.x,
+      top: node.y * this.zoom + this.world.position.y,
+      width: node.width * this.zoom,
+      height: node.height * this.zoom,
+    };
+  }
+
+  public expandToNode(relativePath: string): ScreenRect | null {
+    if (!this.layout) {
+      return null;
+    }
+    const node = this.layout.nodeByPath.get(relativePath);
+    if (!node) {
+      return null;
+    }
+
+    // Save camera so closing the expanded editor returns cleanly where the user was
+    if (!this.savedCamera) {
+      this.savedCamera = {
+        x: this.world.position.x,
+        y: this.world.position.y,
+        zoom: this.zoom,
+      };
+    }
+
+    const viewW = this.host.clientWidth || 800;
+    const viewH = this.host.clientHeight || 600;
+    const padTop = 68;
+    const padX = 28;
+    const padBottom = 24;
+    const availW = Math.max(200, viewW - padX * 2);
+    const availH = Math.max(200, viewH - padTop - padBottom);
+
+    const targetZoom = Math.max(
+      MIN_ZOOM,
+      Math.min(2.2, Math.min(availW / node.width, availH / node.height))
+    );
+    const targetX = viewW / 2 - (node.x + node.width / 2) * targetZoom;
+    const targetY = padTop + (availH - node.height * targetZoom) / 2 - node.y * targetZoom;
+
+    this.animateCameraTo(targetX, targetY, targetZoom, 260);
+    return {
+      left: node.x * targetZoom + targetX,
+      top: node.y * targetZoom + targetY,
+      width: node.width * targetZoom,
+      height: node.height * targetZoom,
+    };
+  }
+
+  public restoreCamera(): void {
+    if (!this.savedCamera) {
+      return;
+    }
+    const { x, y, zoom } = this.savedCamera;
+    this.savedCamera = null;
+    this.animateCameraTo(x, y, zoom, 260);
+  }
+
+  private animateCameraTo(targetX: number, targetY: number, targetZoom: number, durationMs: number): void {
+    if (this.cameraAnimId !== null) {
+      cancelAnimationFrame(this.cameraAnimId);
+      this.cameraAnimId = null;
+    }
+
+    const startX = this.world.position.x;
+    const startY = this.world.position.y;
+    const startZoom = this.zoom;
+    const startTime = performance.now();
+
+    const step = (now: number) => {
+      const elapsed = now - startTime;
+      const rawT = Math.min(1, elapsed / durationMs);
+      // Cubic ease-out
+      const t = 1 - Math.pow(1 - rawT, 3);
+
+      this.zoom = startZoom + (targetZoom - startZoom) * t;
+      this.world.scale.set(this.zoom);
+      this.world.position.set(
+        startX + (targetX - startX) * t,
+        startY + (targetY - startY) * t
+      );
+      this.updateLodTier();
+
+      if (rawT < 1) {
+        this.cameraAnimId = requestAnimationFrame(step);
+      } else {
+        this.cameraAnimId = null;
+      }
+    };
+
+    this.cameraAnimId = requestAnimationFrame(step);
+  }
+
   public focusNode(relativePath: string): void {
     if (!this.layout) {
       return;
@@ -142,13 +250,10 @@ export class BlackboxCanvas {
     }
     const viewW = this.host.clientWidth || 800;
     const viewH = this.host.clientHeight || 600;
-    this.zoom = Math.max(0.95, this.zoom);
-    this.world.scale.set(this.zoom);
-    this.world.position.set(
-      viewW / 2 - (node.x + node.width / 2) * this.zoom,
-      viewH / 2 - (node.y + Math.min(node.height / 2, 220)) * this.zoom
-    );
-    this.updateLodTier();
+    const targetZoom = Math.max(0.95, this.zoom);
+    const targetX = viewW / 2 - (node.x + node.width / 2) * targetZoom;
+    const targetY = viewH / 2 - (node.y + Math.min(node.height / 2, 220)) * targetZoom;
+    this.animateCameraTo(targetX, targetY, targetZoom, 280);
   }
 
   public focusFirstMatch(): void {
@@ -399,7 +504,10 @@ export class BlackboxCanvas {
     });
     container.on('pointertap', () => {
       if (!this.isDragging) {
-        this.callbacks.onOpenFile(data.file.relativePath);
+        const rect = this.getNodeScreenRect(data.file.relativePath);
+        if (rect) {
+          this.callbacks.onOpenFile(data.file.relativePath, rect);
+        }
       }
     });
 
