@@ -50,6 +50,7 @@
         <button id="insp-trace" type="button">Trace flow</button>
         <button id="insp-blast" type="button">Blast radius</button>
         <button id="insp-explode" type="button">Exports</button>
+        <button id="insp-history" type="button" title="View file git history and diffs">History</button>
       </div>
       <div id="insp-body" class="insp-body"></div>
     </aside>
@@ -86,6 +87,7 @@
           <button type="button" data-layout="flow" class="active" title="Left-to-right architectural layers">Flow</button>
           <button type="button" data-layout="groups" title="Grouped by app / folder">Groups</button>
           <button type="button" data-layout="auto" title="Connected dependency islands">Auto</button>
+          <button type="button" data-layout="treemap" title="Area-weighted by file size">Map</button>
         </div>
 
         <div class="popover-anchor">
@@ -188,6 +190,7 @@
     </div>
 
     <div id="explode-modal" class="explode-modal hidden" role="dialog" aria-modal="true"></div>
+    <div id="diff-modal" class="explode-modal hidden" role="dialog" aria-modal="true" aria-label="Git diff viewer"></div>
 
     <div id="prompt-backdrop" class="prompt-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="prompt-title">
       <div class="prompt-dialog">

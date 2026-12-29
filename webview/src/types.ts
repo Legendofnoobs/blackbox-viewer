@@ -239,6 +239,20 @@ export interface LspLinksResult {
   links: LspSymbolLink[];
 }
 
+export interface GitCommitSummary {
+  hash: string;
+  shortHash: string;
+  author: string;
+  relativeDate: string;
+  subject: string;
+}
+
+export interface GitDiffResult {
+  label: string;
+  diffText: string;
+  files: string[];
+}
+
 export type HostMessage =
   | { type: 'engine:status'; payload: PingResult }
   | { type: 'repo:graphResult'; payload: GraphResult }
@@ -253,6 +267,8 @@ export type HostMessage =
   | { type: 'runtime:request'; payload: RuntimeRequestEvent }
   | { type: 'mcp:status'; payload: RuntimeStatusPayload }
   | { type: 'canvas:focusFile'; payload: { relativePath: string } }
+  | { type: 'git:commitsResult'; payload: { relativePath: string | null; commits: GitCommitSummary[] } }
+  | { type: 'git:diffResult'; payload: GitDiffResult }
   | { type: 'config:sync'; payload: { includeHidden: boolean } }
   | { type: 'file:saved'; payload: { relativePath: string } }
   | { type: 'graph:stale'; payload: { reason: 'create' | 'delete'; relativePath: string } }

@@ -6,6 +6,8 @@ import type { LayoutMode } from './layout';
 import type {
   BlastRadiusResult,
   ExplodeResult,
+  GitCommitSummary,
+  GitDiffResult,
   GraphEdge,
   GraphNode,
   HostMessage,
@@ -51,6 +53,7 @@ const inspCopy = document.getElementById('insp-copy')!;
 const inspTrace = document.getElementById('insp-trace')!;
 const inspBlast = document.getElementById('insp-blast')!;
 const inspExplode = document.getElementById('insp-explode')!;
+const inspHistory = document.getElementById('insp-history')!;
 const inspBody = document.getElementById('insp-body')!;
 
 const engineDot = document.getElementById('engine-dot')!;
@@ -98,6 +101,7 @@ const toastText = document.getElementById('toast-text')!;
 const toastClose = document.getElementById('toast-close')!;
 
 const explodeModal = document.getElementById('explode-modal')!;
+const diffModal = document.getElementById('diff-modal')!;
 const promptBackdrop = document.getElementById('prompt-backdrop')!;
 const promptTitle = document.getElementById('prompt-title')!;
 const promptInput = document.getElementById('prompt-input') as HTMLInputElement;
@@ -379,6 +383,11 @@ inspBlast.addEventListener('click', () => {
 inspExplode.addEventListener('click', () => {
   if (selectedInspectPath) {
     vscode.postMessage({ type: 'symbol:explode', filePath: selectedInspectPath });
+  }
+});
+inspHistory.addEventListener('click', () => {
+  if (selectedInspectPath) {
+    vscode.postMessage({ type: 'git:commits', relativePath: selectedInspectPath });
   }
 });
 
@@ -1151,6 +1160,91 @@ function renderSavedFlows(flows: SavedFlow[]): void {
   }
 }
 
+function renderCommitsModal(relativePath: string | null, commits: GitCommitSummary[]): void {
+  diffModal.innerHTML = '';
+  const header = document.createElement('div');
+  header.className = 'ex-header';
+  const title = document.createElement('span');
+  title.className = 'ex-title';
+  title.textContent = relativePath ? `History · ${relativePath}` : 'Recent commits';
+  const closeBtn = document.createElement('button');
+  closeBtn.textContent = 'Close';
+  closeBtn.addEventListener('click', () => diffModal.classList.add('hidden'));
+  header.append(title, closeBtn);
+
+  const list = document.createElement('div');
+  list.className = 'commit-list';
+  if (commits.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'palette-meta';
+    empty.textContent = 'No git commits found';
+    list.appendChild(empty);
+  } else {
+    for (const c of commits) {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'commit-row';
+      const subj = document.createElement('span');
+      subj.className = 'commit-subject';
+      subj.textContent = c.subject;
+      const meta = document.createElement('span');
+      meta.className = 'commit-meta';
+      meta.textContent = `${c.shortHash} · ${c.author} · ${c.relativeDate}`;
+      row.append(subj, meta);
+      row.addEventListener('click', () => {
+        vscode.postMessage({
+          type: 'git:diff',
+          ref: c.hash,
+          relativePath: relativePath ?? undefined,
+        });
+      });
+      list.appendChild(row);
+    }
+  }
+  diffModal.append(header, list);
+  diffModal.classList.remove('hidden');
+}
+
+function renderDiffModal(res: GitDiffResult): void {
+  diffModal.innerHTML = '';
+  const header = document.createElement('div');
+  header.className = 'ex-header';
+  const title = document.createElement('span');
+  title.className = 'ex-title';
+  title.textContent = `${res.label} · ${res.files.length} files`;
+  const closeBtn = document.createElement('button');
+  closeBtn.textContent = 'Close';
+  closeBtn.addEventListener('click', () => diffModal.classList.add('hidden'));
+  header.append(title, closeBtn);
+
+  const body = document.createElement('div');
+  body.className = 'diff-body';
+  if (!res.diffText.trim()) {
+    const empty = document.createElement('div');
+    empty.className = 'diff-meta';
+    empty.textContent = 'No diff changes to display';
+    body.appendChild(empty);
+  } else {
+    for (const line of res.diffText.split('\n').slice(0, 1200)) {
+      const div = document.createElement('div');
+      div.className = 'diff-line';
+      if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff --git') || line.startsWith('index ')) {
+        div.classList.add('diff-meta');
+      } else if (line.startsWith('@@')) {
+        div.classList.add('diff-hunk');
+      } else if (line.startsWith('+')) {
+        div.classList.add('diff-add');
+      } else if (line.startsWith('-')) {
+        div.classList.add('diff-del');
+      }
+      div.textContent = line || ' ';
+      body.appendChild(div);
+    }
+  }
+  diffModal.append(header, body);
+  diffModal.classList.remove('hidden');
+}
+
 window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
   const msg = event.data;
   if (!msg) {
@@ -1254,6 +1348,14 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       canvas.focusNode(msg.payload.relativePath);
       break;
     }
+    case 'git:commitsResult': {
+      renderCommitsModal(msg.payload.relativePath, msg.payload.commits);
+      break;
+    }
+    case 'git:diffResult': {
+      renderDiffModal(msg.payload);
+      break;
+    }
     case 'config:sync': {
       toggleHidden.checked = msg.payload.includeHidden;
       break;
@@ -1341,6 +1443,10 @@ function buildPaletteItems(query: string): PaletteItem[] {
     { label: 'Layout: Flow layers', meta: 'Layout', run: () => switchLayout('flow') },
     { label: 'Layout: Groups by folder', meta: 'Layout', run: () => switchLayout('groups') },
     { label: 'Layout: Auto islands', meta: 'Layout', run: () => switchLayout('auto') },
+    { label: 'Layout: Tree map (by size)', meta: 'Layout', run: () => switchLayout('treemap') },
+    { label: 'View working tree diff', meta: 'Git', run: () => vscode.postMessage({ type: 'git:diff' }) },
+    { label: 'View branch diff vs main', meta: 'Git', run: () => vscode.postMessage({ type: 'git:diff', ref: 'branch' }) },
+    { label: 'Browse recent commits', meta: 'Git', run: () => vscode.postMessage({ type: 'git:commits' }) },
     { label: 'Toggle dependency edges', meta: 'Overlay', run: () => toggleCheckbox(toggleEdges) },
     { label: 'Toggle churn heatmap', meta: 'Overlay', run: () => toggleCheckbox(toggleHeatmap) },
     { label: 'Toggle fold all cards', meta: 'Overlay', run: () => toggleCheckbox(toggleFold) },
@@ -1515,6 +1621,8 @@ window.addEventListener('keydown', (e) => {
       closeNodeMenu(true);
     } else if (popoverPairs.some(({ panel }) => !panel.classList.contains('hidden'))) {
       closeAllPopovers();
+    } else if (!diffModal.classList.contains('hidden')) {
+      diffModal.classList.add('hidden');
     } else if (!explodeModal.classList.contains('hidden')) {
       explodeModal.classList.add('hidden');
     } else if (editors.isOpen()) {
