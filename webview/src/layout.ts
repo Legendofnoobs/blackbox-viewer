@@ -19,6 +19,7 @@ export interface LayoutSection {
   width: number;
   height: number;
   style: 'column' | 'zone';
+  depth?: number;
 }
 
 export interface CanvasLayout {
@@ -180,82 +181,191 @@ function layoutByFlowLayers(nodes: GraphNode[], edges: GraphEdge[]): CanvasLayou
 }
 
 /**
- * 2. GROUPS: Minimal hairline app/folder zones (ideal for monorepos & microservices).
+ * 2. GROUPS: Recursive nested folder zones with single-child path collapsing
+ *    (e.g. `backend-ts` contains nested `routes`, `controllers`, `services`, `models`).
  */
+interface FolderTreeNode {
+  name: string;
+  path: string;
+  files: GraphNode[];
+  children: Map<string, FolderTreeNode>;
+}
+
 function layoutByGroups(nodes: GraphNode[], edges: GraphEdge[]): CanvasLayout {
-  const byGroup = new Map<string, GraphNode[]>();
-  for (const n of nodes) {
-    const seg = n.file.directory ? n.file.directory.split('/')[0] : 'root';
-    const list = byGroup.get(seg);
-    if (list) {
-      list.push(n);
-    } else {
-      byGroup.set(seg, [n]);
+  const root: FolderTreeNode = {
+    name: 'root',
+    path: '',
+    files: [],
+    children: new Map(),
+  };
+
+  for (const node of nodes) {
+    const parts = node.file.directory ? node.file.directory.split('/').filter(Boolean) : [];
+    let curr = root;
+    let accPath = '';
+    for (const part of parts) {
+      accPath = accPath ? `${accPath}/${part}` : part;
+      let child = curr.children.get(part);
+      if (!child) {
+        child = { name: part, path: accPath, files: [], children: new Map() };
+        curr.children.set(part, child);
+      }
+      curr = child;
     }
+    curr.files.push(node);
   }
 
-  const keys = Array.from(byGroup.keys()).sort();
+  // Collapse empty intermediate single-child folders (e.g. `backend-py` + `routes` -> `backend-py/routes`)
+  const compress = (node: FolderTreeNode): FolderTreeNode => {
+    const nextChildren = new Map<string, FolderTreeNode>();
+    for (const [, child] of node.children) {
+      const c = compress(child);
+      nextChildren.set(c.name, c);
+    }
+    node.children = nextChildren;
+    if (node.path !== '' && node.files.length === 0 && node.children.size === 1) {
+      const only = Array.from(node.children.values())[0];
+      return {
+        name: `${node.name} / ${only.name}`,
+        path: only.path,
+        files: only.files,
+        children: only.children,
+      };
+    }
+    return node;
+  };
+
+  const tree = compress(root);
   const placed: LayoutNode[] = [];
   const sections: LayoutSection[] = [];
 
-  let cursorX = 0;
-  let cursorY = 0;
-  let rowH = 0;
-  const maxRowW = 2400;
+  const countTotalFiles = (t: FolderTreeNode): number => {
+    let sum = t.files.length;
+    for (const c of t.children.values()) {
+      sum += countTotalFiles(c);
+    }
+    return sum;
+  };
 
-  for (const key of keys) {
-    const group = byGroup.get(key)!.sort((a, b) => a.file.relativePath.localeCompare(b.file.relativePath));
-    const cols = Math.min(3, Math.max(1, Math.ceil(Math.sqrt(group.length))));
-    const colHeights = Array(cols).fill(0);
+  interface BoxResult {
+    width: number;
+    height: number;
+    nodes: LayoutNode[];
+    sections: LayoutSection[];
+  }
+
+  const SUB_PAD_X = 22;
+  const SUB_PAD_TOP = 44;
+  const SUB_PAD_BOTTOM = 22;
+  const SUB_GAP = 36;
+  const CARD_GAP_X = 40;
+
+  const packFolder = (folder: FolderTreeNode, depth: number): BoxResult => {
     const localNodes: LayoutNode[] = [];
+    const localSections: LayoutSection[] = [];
 
-    for (let i = 0; i < group.length; i++) {
-      const data = group[i];
-      const h = measureCardHeight(data);
-      let col = 0;
-      for (let c = 1; c < cols; c++) {
-        if (colHeights[c] < colHeights[col]) {
-          col = c;
+    const sortedFiles = [...folder.files].sort((a, b) =>
+      a.file.name.localeCompare(b.file.name)
+    );
+    const sortedChildren = Array.from(folder.children.values()).sort((a, b) =>
+      a.name.localeCompare(b.name)
+    );
+
+    const isRoot = folder.path === '';
+    let contentW = 0;
+    let cursorY = isRoot ? 0 : SUB_PAD_TOP;
+
+    // 1. Place direct files inside this folder
+    if (sortedFiles.length > 0) {
+      const cols = Math.min(3, Math.max(1, Math.ceil(Math.sqrt(sortedFiles.length))));
+      const colHeights = Array(cols).fill(0);
+      const startX = isRoot ? 0 : SUB_PAD_X;
+      for (let i = 0; i < sortedFiles.length; i++) {
+        const data = sortedFiles[i];
+        const h = measureCardHeight(data);
+        let col = 0;
+        for (let c = 1; c < cols; c++) {
+          if (colHeights[c] < colHeights[col]) {
+            col = c;
+          }
         }
+        localNodes.push({
+          data,
+          x: startX + col * (CARD_WIDTH + CARD_GAP_X),
+          y: cursorY + colHeights[col],
+          width: CARD_WIDTH,
+          height: h,
+        });
+        colHeights[col] += h + ROW_GAP_Y;
       }
-      localNodes.push({
-        data,
-        x: SECTION_PAD_X + col * (CARD_WIDTH + 48),
-        y: SECTION_PAD_TOP + colHeights[col],
-        width: CARD_WIDTH,
-        height: h,
-      });
-      colHeights[col] += h + ROW_GAP_Y;
+      const usedCols = Math.min(cols, sortedFiles.length);
+      const filesW = usedCols * CARD_WIDTH + Math.max(0, usedCols - 1) * CARD_GAP_X;
+      const filesH = Math.max(...colHeights) - ROW_GAP_Y;
+      contentW = Math.max(contentW, filesW);
+      cursorY += filesH + (sortedChildren.length > 0 ? SUB_GAP : 0);
     }
 
-    const usedCols = Math.min(cols, group.length);
-    const zoneW = SECTION_PAD_X * 2 + usedCols * CARD_WIDTH + Math.max(0, usedCols - 1) * 48;
-    const zoneH = SECTION_PAD_TOP + Math.max(...colHeights) - ROW_GAP_Y + SECTION_PAD_BOTTOM;
+    // 2. Pack nested child folders in rows
+    if (sortedChildren.length > 0) {
+      const childBoxes = sortedChildren.map((c) => ({ node: c, box: packFolder(c, depth + 1) }));
+      const maxRowW = isRoot ? 2600 : 1900;
+      const startX = isRoot ? 0 : SUB_PAD_X;
+      let rx = 0;
+      let rowH = 0;
 
-    if (cursorX > 0 && cursorX + zoneW > maxRowW) {
-      cursorX = 0;
-      cursorY += rowH + SECTION_GAP_Y;
-      rowH = 0;
+      for (const { box } of childBoxes) {
+        if (rx > 0 && rx + box.width > maxRowW) {
+          rx = 0;
+          cursorY += rowH + SUB_GAP;
+          rowH = 0;
+        }
+        for (const n of box.nodes) {
+          localNodes.push({ ...n, x: n.x + startX + rx, y: n.y + cursorY });
+        }
+        for (const s of box.sections) {
+          localSections.push({ ...s, x: s.x + startX + rx, y: s.y + cursorY });
+        }
+        rx += box.width + SUB_GAP;
+        contentW = Math.max(contentW, rx - SUB_GAP);
+        rowH = Math.max(rowH, box.height);
+      }
+      cursorY += rowH;
     }
 
-    for (const ln of localNodes) {
-      placed.push({ ...ln, x: ln.x + cursorX, y: ln.y + cursorY });
+    if (isRoot) {
+      return {
+        width: contentW,
+        height: cursorY,
+        nodes: localNodes,
+        sections: localSections,
+      };
     }
 
-    sections.push({
-      id: `group:${key}`,
-      label: key.toUpperCase(),
-      count: group.length,
-      x: cursorX,
-      y: cursorY,
-      width: zoneW,
-      height: zoneH,
+    const totalW = contentW + SUB_PAD_X * 2;
+    const totalH = cursorY + SUB_PAD_BOTTOM;
+    localSections.unshift({
+      id: `group:${folder.path}`,
+      label: folder.name.toUpperCase(),
+      count: countTotalFiles(folder),
+      x: 0,
+      y: 0,
+      width: totalW,
+      height: totalH,
       style: 'zone',
+      depth,
     });
 
-    cursorX += zoneW + SECTION_GAP_X;
-    rowH = Math.max(rowH, zoneH);
-  }
+    return {
+      width: totalW,
+      height: totalH,
+      nodes: localNodes,
+      sections: localSections,
+    };
+  };
+
+  const packed = packFolder(tree, 0);
+  placed.push(...packed.nodes);
+  sections.push(...packed.sections);
 
   return finalizeLayout('groups', placed, sections, edges);
 }
