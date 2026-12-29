@@ -27,9 +27,32 @@
       <button id="na-fold" type="button" role="menuitem"><span>Toggle Fold</span><span class="menu-hint">{ }</span></button>
       <button id="na-focus" type="button" role="menuitem"><span>Focus Neighbors</span><span class="menu-hint">◎</span></button>
       <div class="menu-sep"></div>
+      <button id="na-peek" type="button" role="menuitem"><span>Quick Peek</span><span class="menu-hint">Space</span></button>
       <button id="na-note" type="button" role="menuitem"><span>Edit Note</span><span class="menu-hint">✎</span></button>
+      <button id="na-copy-path" type="button" role="menuitem"><span>Copy Path</span><span class="menu-hint">⎘</span></button>
       <button id="na-split" type="button" role="menuitem"><span>Open in Split</span><span class="menu-hint">◫</span></button>
     </div>
+    <aside id="inspector" class="inspector hidden" aria-label="File Inspector">
+      <div class="insp-header">
+        <div class="insp-title-wrap">
+          <div id="insp-filename" class="insp-filename"></div>
+          <div id="insp-path" class="insp-path"></div>
+        </div>
+        <button id="insp-close" type="button" class="insp-close" title="Close Inspector (Esc)" aria-label="Close Inspector">×</button>
+      </div>
+      <div class="insp-actions">
+        <button id="insp-open" type="button" class="insp-primary">Open</button>
+        <button id="insp-peek" type="button" title="Quick Peek in canvas (Space)">Peek</button>
+        <button id="insp-split" type="button" title="Open in VS Code split">Split</button>
+        <button id="insp-copy" type="button" title="Copy relative path">Copy</button>
+      </div>
+      <div class="insp-actions">
+        <button id="insp-trace" type="button">Trace ↗</button>
+        <button id="insp-blast" type="button">Blast ◂</button>
+        <button id="insp-explode" type="button">Symbols</button>
+      </div>
+      <div id="insp-body" class="insp-body"></div>
+    </aside>
     <div id="editor-portal"></div>
 
     <header id="hud-top">
