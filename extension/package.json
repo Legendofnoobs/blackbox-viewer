@@ -21,7 +21,17 @@
         "command": "blackbox.openCanvas",
         "title": "Blackbox: Open Canvas"
       }
-    ]
+    ],
+    "configuration": {
+      "title": "Blackbox Viewer",
+      "properties": {
+        "blackbox.includeHiddenByDefault": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show config, test, docs, and generated files on the canvas by default."
+        }
+      }
+    }
   },
   "scripts": {
     "build": "esbuild src/extension.ts --bundle --platform=node --external:vscode --format=cjs --outfile=dist/extension.js --sourcemap",
