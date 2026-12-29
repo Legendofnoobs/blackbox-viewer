@@ -1,6 +1,7 @@
 # Rust
 /target
 **/target/
+extension/bin/
 
 # Node / pnpm
 node_modules/
