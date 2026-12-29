@@ -27,6 +27,32 @@ export interface FileContentPayload {
 }
 
 const MAX_CONCURRENT_GIT_SHOW = 4;
+const MAX_SNAPSHOTS = 200;
+const STORM_WINDOW_MS = 400;
+const STORM_THRESHOLD = 20;
+const BINARY_EXTENSIONS = new Set([
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.bmp', '.tiff',
+  '.pdf', '.zip', '.gz', '.tar', '.7z', '.rar',
+  '.woff', '.woff2', '.ttf', '.otf', '.eot',
+  '.wasm', '.so', '.dylib', '.dll', '.exe', '.o', '.a',
+  '.sqlite', '.db', '.bin', '.lockb', '.mp3', '.mp4', '.mov', '.wav',
+]);
+
+function isLikelyBinary(filePath: string, sample?: Buffer): boolean {
+  const ext = path.extname(filePath).toLowerCase();
+  if (BINARY_EXTENSIONS.has(ext)) {
+    return true;
+  }
+  if (sample) {
+    const checkLen = Math.min(sample.length, 4096);
+    for (let i = 0; i < checkLen; i++) {
+      if (sample[i] === 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 export class DocumentSyncManager implements vscode.Disposable {
   private readonly disposables: vscode.Disposable[] = [];
@@ -38,6 +64,23 @@ export class DocumentSyncManager implements vscode.Disposable {
   private watcher: vscode.FileSystemWatcher | undefined;
   private activeGitShows = 0;
   private readonly gitQueue: (() => void)[] = [];
+  private diskEventWindowStart = 0;
+  private diskEventCount = 0;
+  private stormStaleTimer: ReturnType<typeof setTimeout> | undefined;
+
+  private setSnapshot(rel: string, content: string): void {
+    if (this.lastSnapshots.has(rel)) {
+      this.lastSnapshots.delete(rel);
+    }
+    this.lastSnapshots.set(rel, content);
+    while (this.lastSnapshots.size > MAX_SNAPSHOTS) {
+      const oldest = this.lastSnapshots.keys().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      this.lastSnapshots.delete(oldest);
+    }
+  }
 
   constructor(
     private rootPath: string,
@@ -75,7 +118,7 @@ export class DocumentSyncManager implements vscode.Disposable {
       }
       const rel = toRelativePosix(this.rootPath, doc.uri.fsPath);
       if (rel && !isNoisePath(rel)) {
-        this.lastSnapshots.set(rel, normalizeLf(doc.getText()));
+        this.setSnapshot(rel, normalizeLf(doc.getText()));
       }
     }
   }
@@ -87,7 +130,17 @@ export class DocumentSyncManager implements vscode.Disposable {
       }
       const rel = toRelativePosix(this.rootPath, doc.uri.fsPath);
       if (rel && !isNoisePath(rel) && !this.lastSnapshots.has(rel)) {
-        this.lastSnapshots.set(rel, normalizeLf(doc.getText()));
+        this.setSnapshot(rel, normalizeLf(doc.getText()));
+      }
+    });
+
+    const docClose = vscode.workspace.onDidCloseTextDocument((doc) => {
+      if (!this.rootPath || doc.uri.scheme !== 'file') {
+        return;
+      }
+      const rel = toRelativePosix(this.rootPath, doc.uri.fsPath);
+      if (rel && !doc.isDirty) {
+        this.lastSnapshots.delete(rel);
       }
     });
 
@@ -109,7 +162,7 @@ export class DocumentSyncManager implements vscode.Disposable {
 
       const nextContent = normalizeLf(event.document.getText());
       const prevContent = this.lastSnapshots.get(rel);
-      this.lastSnapshots.set(rel, nextContent);
+      this.setSnapshot(rel, nextContent);
 
       if (prevContent === undefined) {
         this.emitLiveEdit(rel, 0, 0, [], 'editor', nextContent);
@@ -122,7 +175,7 @@ export class DocumentSyncManager implements vscode.Disposable {
       }
     });
 
-    this.disposables.push(docOpen, docChange);
+    this.disposables.push(docOpen, docClose, docChange);
     this.setupFileWatcher();
   }
 
@@ -143,7 +196,28 @@ export class DocumentSyncManager implements vscode.Disposable {
 
     const scheduleDiskChange = (uri: vscode.Uri) => {
       const rel = toRelativePosix(this.rootPath, uri.fsPath);
-      if (!rel || isNoisePath(rel)) {
+      if (!rel || isNoisePath(rel) || isLikelyBinary(rel)) {
+        return;
+      }
+      const now = Date.now();
+      if (now - this.diskEventWindowStart > STORM_WINDOW_MS) {
+        this.diskEventWindowStart = now;
+        this.diskEventCount = 0;
+      }
+      this.diskEventCount++;
+      if (this.diskEventCount > STORM_THRESHOLD) {
+        // Bulk disk storm (e.g. git checkout / package install): coalesce to one stale signal
+        for (const t of this.diskDebounceTimers.values()) {
+          clearTimeout(t);
+        }
+        this.diskDebounceTimers.clear();
+        if (this.stormStaleTimer) {
+          clearTimeout(this.stormStaleTimer);
+        }
+        this.stormStaleTimer = setTimeout(() => {
+          this.stormStaleTimer = undefined;
+          this.emitStale('*', 'edit');
+        }, 350);
         return;
       }
       const prev = this.diskDebounceTimers.get(rel);
@@ -187,11 +261,14 @@ export class DocumentSyncManager implements vscode.Disposable {
     }
     try {
       const stat = await fs.promises.stat(uri.fsPath);
-      if (!stat.isFile() || stat.size > 512 * 1024) {
+      if (!stat.isFile() || stat.size > 512 * 1024 || isLikelyBinary(uri.fsPath)) {
         return;
       }
-      const rawNext = await fs.promises.readFile(uri.fsPath, 'utf8');
-      const nextContent = normalizeLf(rawNext);
+      const rawBuf = await fs.promises.readFile(uri.fsPath);
+      if (isLikelyBinary(uri.fsPath, rawBuf)) {
+        return;
+      }
+      const nextContent = normalizeLf(rawBuf.toString('utf8'));
       let prevContent = this.lastSnapshots.get(rel);
       if (prevContent === nextContent) {
         return;
@@ -199,7 +276,7 @@ export class DocumentSyncManager implements vscode.Disposable {
       if (prevContent === undefined) {
         prevContent = await this.readGitHead(rel);
       }
-      this.lastSnapshots.set(rel, nextContent);
+      this.setSnapshot(rel, nextContent);
       if (prevContent === undefined) {
         this.emitLiveEdit(rel, 0, 0, [], 'disk', nextContent);
         return;
@@ -373,6 +450,10 @@ export class DocumentSyncManager implements vscode.Disposable {
 
   public dispose(): void {
     this.watcher?.dispose();
+    if (this.stormStaleTimer) {
+      clearTimeout(this.stormStaleTimer);
+      this.stormStaleTimer = undefined;
+    }
     for (const t of this.diskDebounceTimers.values()) {
       clearTimeout(t);
     }
