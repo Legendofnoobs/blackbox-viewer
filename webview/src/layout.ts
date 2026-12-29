@@ -8,6 +8,12 @@ export interface LayoutNode {
   y: number;
   width: number;
   height: number;
+  isFolder?: boolean;
+  folderPath?: string;
+  folderFileCount?: number;
+  folderTotalLines?: number;
+  folderModifiedCount?: number;
+  folderCycleCount?: number;
 }
 
 export interface LayoutSection {
@@ -20,6 +26,7 @@ export interface LayoutSection {
   height: number;
   style: 'column' | 'zone';
   depth?: number;
+  folderPath?: string;
 }
 
 export interface CanvasLayout {
@@ -112,7 +119,8 @@ function measureCardHeight(node: GraphNode): number {
 export function computeGraphLayout(
   nodes: GraphNode[],
   edges: GraphEdge[],
-  mode: LayoutMode = 'flow'
+  mode: LayoutMode = 'flow',
+  collapsedFolders: Set<string> = new Set()
 ): CanvasLayout {
   if (nodes.length === 0) {
     return {
@@ -127,7 +135,7 @@ export function computeGraphLayout(
 
   switch (mode) {
     case 'groups':
-      return layoutByGroups(nodes, edges);
+      return layoutByGroups(nodes, edges, collapsedFolders);
     case 'auto':
       return layoutByTopology(nodes, edges);
     case 'flow':
@@ -244,7 +252,11 @@ interface FolderTreeNode {
   children: Map<string, FolderTreeNode>;
 }
 
-function layoutByGroups(nodes: GraphNode[], edges: GraphEdge[]): CanvasLayout {
+function layoutByGroups(
+  nodes: GraphNode[],
+  edges: GraphEdge[],
+  collapsedFolders: Set<string>
+): CanvasLayout {
   const root: FolderTreeNode = {
     name: 'root',
     path: '',
@@ -292,6 +304,14 @@ function layoutByGroups(nodes: GraphNode[], edges: GraphEdge[]): CanvasLayout {
   const placed: LayoutNode[] = [];
   const sections: LayoutSection[] = [];
 
+  const collectAllFiles = (t: FolderTreeNode): GraphNode[] => {
+    const out: GraphNode[] = [...t.files];
+    for (const c of t.children.values()) {
+      out.push(...collectAllFiles(c));
+    }
+    return out;
+  };
+
   const countTotalFiles = (t: FolderTreeNode): number => {
     let sum = t.files.length;
     for (const c of t.children.values()) {
@@ -299,6 +319,8 @@ function layoutByGroups(nodes: GraphNode[], edges: GraphEdge[]): CanvasLayout {
     }
     return sum;
   };
+
+  const collapsedRedirect = new Map<string, string>();
 
   interface BoxResult {
     width: number;
@@ -314,6 +336,63 @@ function layoutByGroups(nodes: GraphNode[], edges: GraphEdge[]): CanvasLayout {
   const CARD_GAP_X = 40;
 
   const packFolder = (folder: FolderTreeNode, depth: number): BoxResult => {
+    const isRoot = folder.path === '';
+    if (!isRoot && collapsedFolders.has(folder.path)) {
+      const folderId = `__folder__:${folder.path}`;
+      const descendants = collectAllFiles(folder);
+      for (const f of descendants) {
+        collapsedRedirect.set(f.file.relativePath, folderId);
+      }
+      const totalLines = descendants.reduce((sum, f) => sum + f.file.lineCount, 0);
+      const modifiedCount = descendants.filter((f) => f.gitStatus !== null).length;
+      const cycleCount = descendants.filter((f) => f.inCycle).length;
+      const syntheticData: GraphNode = {
+        file: {
+          relativePath: folderId,
+          name: folder.name,
+          directory: folder.path,
+          sizeBytes: 0,
+          lineCount: totalLines,
+          language: descendants[0]?.file.language ?? 'other',
+          category: descendants[0]?.file.category ?? 'source',
+          visibility: 'shown',
+        },
+        symbols: [],
+        imports: [],
+        previewLines: [],
+        outgoingCount: 0,
+        incomingCount: 0,
+        inCycle: cycleCount > 0,
+        backwardsCount: 0,
+        isHub: false,
+        isUnreferenced: false,
+        churnCount: descendants.reduce((sum, f) => sum + f.churnCount, 0),
+        gitStatus: modifiedCount > 0 ? 'M' : null,
+        summary: null,
+      };
+      const fh = 124;
+      return {
+        width: CARD_WIDTH,
+        height: fh,
+        nodes: [
+          {
+            data: syntheticData,
+            x: 0,
+            y: 0,
+            width: CARD_WIDTH,
+            height: fh,
+            isFolder: true,
+            folderPath: folder.path,
+            folderFileCount: descendants.length,
+            folderTotalLines: totalLines,
+            folderModifiedCount: modifiedCount,
+            folderCycleCount: cycleCount,
+          },
+        ],
+        sections: [],
+      };
+    }
+
     const localNodes: LayoutNode[] = [];
     const localSections: LayoutSection[] = [];
 
@@ -363,7 +442,8 @@ function layoutByGroups(nodes: GraphNode[], edges: GraphEdge[]): CanvasLayout {
       a.name.localeCompare(b.name)
     );
 
-    const isRoot = folder.path === '';
+    const isRootCheck = isRoot;
+    void isRootCheck;
     let contentW = 0;
     let cursorY = isRoot ? 0 : SUB_PAD_TOP;
 
@@ -437,7 +517,7 @@ function layoutByGroups(nodes: GraphNode[], edges: GraphEdge[]): CanvasLayout {
     const totalH = cursorY + SUB_PAD_BOTTOM;
     localSections.unshift({
       id: `group:${folder.path}`,
-      label: folder.name.toUpperCase(),
+      label: folder.name,
       count: countTotalFiles(folder),
       x: 0,
       y: 0,
@@ -445,6 +525,7 @@ function layoutByGroups(nodes: GraphNode[], edges: GraphEdge[]): CanvasLayout {
       height: totalH,
       style: 'zone',
       depth,
+      folderPath: folder.path,
     });
 
     return {
@@ -459,7 +540,69 @@ function layoutByGroups(nodes: GraphNode[], edges: GraphEdge[]): CanvasLayout {
   placed.push(...packed.nodes);
   sections.push(...packed.sections);
 
-  return finalizeLayout('groups', placed, sections, edges);
+  // Reroute & aggregate edges touching collapsed folders
+  const reroutedEdges: GraphEdge[] = [];
+  const aggMap = new Map<
+    string,
+    { source: string; target: string; count: number; routeCount: number; cycle: boolean; backwards: boolean; line: number; sampleLabel: string }
+  >();
+
+  for (const e of edges) {
+    const src = collapsedRedirect.get(e.source) ?? e.source;
+    const dst = collapsedRedirect.get(e.target) ?? e.target;
+    if (src === dst) {
+      continue;
+    }
+    if (src === e.source && dst === e.target) {
+      reroutedEdges.push(e);
+      continue;
+    }
+    const key = `${src}=>${dst}`;
+    const existing = aggMap.get(key);
+    if (existing) {
+      existing.count++;
+      if (e.kind === 'routeCall') {
+        existing.routeCount++;
+      }
+      if (e.isCycleEdge) {
+        existing.cycle = true;
+      }
+      if (e.isBackwardsEdge) {
+        existing.backwards = true;
+      }
+    } else {
+      aggMap.set(key, {
+        source: src,
+        target: dst,
+        count: 1,
+        routeCount: e.kind === 'routeCall' ? 1 : 0,
+        cycle: e.isCycleEdge,
+        backwards: e.isBackwardsEdge ?? false,
+        line: 1,
+        sampleLabel: e.label,
+      });
+    }
+  }
+
+  for (const agg of aggMap.values()) {
+    const label =
+      agg.count === 1
+        ? agg.sampleLabel
+        : agg.routeCount > 0
+          ? `${agg.count} links (${agg.routeCount} route)`
+          : `${agg.count} imports`;
+    reroutedEdges.push({
+      source: agg.source,
+      target: agg.target,
+      kind: agg.routeCount > 0 ? 'routeCall' : 'import',
+      label,
+      line: agg.line,
+      isCycleEdge: agg.cycle,
+      isBackwardsEdge: agg.backwards,
+    });
+  }
+
+  return finalizeLayout('groups', placed, sections, reroutedEdges);
 }
 
 /**
