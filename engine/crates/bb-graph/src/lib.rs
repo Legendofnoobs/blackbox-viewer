@@ -25,14 +25,15 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
     let root_path = PathBuf::from(&scan.root_path);
 
     let parse_start = Instant::now();
-    let parsed_files: Vec<(ScannedFile, ParsedFile, Vec<ClientHttpCall>, Vec<HttpEndpoint>)> = scan
+    let parsed_files: Vec<(ScannedFile, ParsedFile, Vec<ClientHttpCall>, Vec<HttpEndpoint>, Vec<String>)> = scan
         .files
         .into_par_iter()
         .map(|file| {
             let full_path = root_path.join(&file.relative_path);
             let parsed = parse_file(&full_path, file.language).unwrap_or_default();
             let route_info = extract_file_routes(&root_path, &file);
-            (file, parsed, route_info.client_calls, route_info.backend_routes)
+            let preview_lines = read_preview_lines(&full_path, 80, 120);
+            (file, parsed, route_info.client_calls, route_info.backend_routes, preview_lines)
         })
         .collect();
     let parse_duration_ms = parse_start.elapsed().as_millis() as u32;
@@ -40,7 +41,7 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
     // Lookup set of all known repository relative paths
     let path_set: HashSet<String> = parsed_files
         .iter()
-        .map(|(f, _, _, _)| f.relative_path.clone())
+        .map(|(f, _, _, _, _)| f.relative_path.clone())
         .collect();
 
     let mut graph: DiGraph<GraphNode, GraphEdge> = DiGraph::new();
@@ -49,7 +50,7 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
     let mut all_client_calls: Vec<ClientHttpCall> = Vec::new();
     let mut all_backend_routes: Vec<HttpEndpoint> = Vec::new();
 
-    for (file, parsed, client_calls, backend_routes) in &parsed_files {
+    for (file, parsed, client_calls, backend_routes, preview_lines) in &parsed_files {
         total_symbols += parsed.symbols.len() as u32;
         all_client_calls.extend(client_calls.iter().cloned());
         all_backend_routes.extend(backend_routes.iter().cloned());
@@ -57,6 +58,7 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
             file: file.clone(),
             symbols: parsed.symbols.clone(),
             imports: parsed.imports.iter().map(|i| i.specifier.clone()).collect(),
+            preview_lines: preview_lines.clone(),
             outgoing_count: 0,
             incoming_count: 0,
         });
@@ -66,7 +68,7 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
     let mut seen_edges: HashSet<(String, String, EdgeKind)> = HashSet::new();
     let mut edges: Vec<GraphEdge> = Vec::new();
 
-    for (file, parsed, _, _) in &parsed_files {
+    for (file, parsed, _, _, _) in &parsed_files {
         let Some(&src_idx) = node_indices.get(&file.relative_path) else {
             continue;
         };
@@ -336,6 +338,24 @@ fn resolve_rust_import(file: &ScannedFile, spec: &str, known: &HashSet<String>) 
     }
 
     None
+}
+
+fn read_preview_lines(path: &Path, max_lines: usize, max_chars: usize) -> Vec<String> {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    content
+        .lines()
+        .take(max_lines)
+        .map(|line| {
+            let expanded = line.replace('\t', "  ");
+            if expanded.chars().count() > max_chars {
+                expanded.chars().take(max_chars).collect()
+            } else {
+                expanded
+            }
+        })
+        .collect()
 }
 
 fn normalize_posix_path(path: &Path) -> String {
