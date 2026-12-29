@@ -154,4 +154,5 @@ export type HostMessage =
   | { type: 'file:content'; payload: FileContentPayload }
   | { type: 'live:edit'; payload: LiveEditPayload }
   | { type: 'trace:result'; payload: TraceResult }
+  | { type: 'canvas:restoreCamera' }
   | { type: 'engine:error'; payload: { message: string } };
