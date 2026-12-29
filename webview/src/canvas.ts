@@ -135,6 +135,7 @@ export class BlackboxCanvas {
   private changedLinesByFile = new Map<string, ChangedLine[]>();
   private changedLineTimers = new Map<string, number>();
   private foldedPaths = new Set<string>();
+  private collapsedFolders = new Set<string>();
   private globalFold = false;
   private scrollOffsets = new Map<string, number>();
   private draggingNode: {
@@ -248,21 +249,50 @@ export class BlackboxCanvas {
     if (this.rawNodes.length === 0) {
       return;
     }
-    this.layout = computeGraphLayout(this.rawNodes, this.rawEdges, mode);
-    this.renderSections();
-    // Reposition existing textured node cards instantaneously without re-baking textures!
-    for (const nv of this.nodeViews) {
-      const updated = this.layout.nodeByPath.get(nv.node.data.file.relativePath);
-      if (updated) {
-        nv.node = updated;
-        nv.container.position.set(updated.x, updated.y);
-      }
-    }
+    this.layout = computeGraphLayout(
+      this.rawNodes,
+      this.rawEdges,
+      mode,
+      this.collapsedFolders
+    );
     this.hoverLineLayer.clear();
     this.hoveredLine = null;
-    this.applyHighlightState();
-    this.cullViewport();
+    if (this.collapsedFolders.size > 0) {
+      this.renderScene();
+    } else {
+      this.renderSections();
+      for (const nv of this.nodeViews) {
+        const updated = this.layout.nodeByPath.get(nv.node.data.file.relativePath);
+        if (updated) {
+          nv.node = updated;
+          nv.container.position.set(updated.x, updated.y);
+        }
+      }
+      this.applyHighlightState();
+      this.cullViewport();
+    }
     this.fitToView();
+  }
+
+  public toggleFolderCollapse(folderPath: string): void {
+    if (this.collapsedFolders.has(folderPath)) {
+      this.collapsedFolders.delete(folderPath);
+    } else {
+      this.collapsedFolders.add(folderPath);
+    }
+    if (this.rawNodes.length === 0) {
+      return;
+    }
+    this.layout = computeGraphLayout(
+      this.rawNodes,
+      this.rawEdges,
+      this.layoutMode,
+      this.collapsedFolders
+    );
+    this.hoverLineLayer.clear();
+    this.hoveredLine = null;
+    this.hoveredPath = null;
+    this.renderScene();
   }
 
   private renderSections(): void {
@@ -302,6 +332,29 @@ export class BlackboxCanvas {
       });
       label.position.set(s.style === 'zone' ? s.x + 18 : s.x + 28, s.y + 11);
       this.sectionLayer.addChild(label);
+
+      // Interactive collapse toggle button on Groups folder headers
+      if (s.style === 'zone' && s.folderPath) {
+        const btnSize = 22;
+        const bx = s.x + s.width - btnSize - 14;
+        const by = s.y + 10;
+        const btn = new Graphics();
+        btn.roundRect(0, 0, btnSize, btnSize, 5);
+        btn.fill({ color: 0x232325, alpha: 0.9 });
+        btn.stroke({ color: 0x3a3a42, width: 1 });
+        btn.moveTo(6, btnSize / 2);
+        btn.lineTo(btnSize - 6, btnSize / 2);
+        btn.stroke({ color: 0xa1a1a6, width: 1.5 });
+        btn.position.set(bx, by);
+        btn.eventMode = 'static';
+        btn.cursor = 'pointer';
+        const fp = s.folderPath;
+        btn.on('pointertap', (e) => {
+          e.stopPropagation();
+          this.toggleFolderCollapse(fp);
+        });
+        this.sectionLayer.addChild(btn);
+      }
     }
   }
 
@@ -1057,7 +1110,9 @@ export class BlackboxCanvas {
   private renderScene(): void {
     for (const nv of this.nodeViews) {
       nv.texture.destroy(true);
-      nv.macroTexture.destroy(true);
+      if (nv.macroTexture !== nv.texture) {
+        nv.macroTexture.destroy(true);
+      }
     }
     this.diffBadges.clear();
     this.nodeLayer.removeChildren().forEach((c) => c.destroy({ children: true }));
@@ -1082,10 +1137,13 @@ export class BlackboxCanvas {
 
   private createCodeCardView(node: LayoutNode): NodeView {
     const { data, width, height } = node;
-    const rasterScale = this.desiredRasterScale(width, height);
-    const texture = this.renderCardTexture(node, rasterScale);
-    const macroTexture = this.renderMacroTileTexture(node);
-    const showingMacro = this.currentTier === 'MACRO';
+    const isFolder = node.isFolder === true;
+    const rasterScale = isFolder ? 2 : this.desiredRasterScale(width, height);
+    const texture = isFolder
+      ? this.renderCollapsedFolderTexture(node, rasterScale)
+      : this.renderCardTexture(node, rasterScale);
+    const macroTexture = isFolder ? texture : this.renderMacroTileTexture(node);
+    const showingMacro = !isFolder && this.currentTier === 'MACRO';
     const sprite = new Sprite(showingMacro ? macroTexture : texture);
     sprite.width = width;
     sprite.height = height;
@@ -1203,8 +1261,12 @@ export class BlackboxCanvas {
       this.lastTapPath = data.file.relativePath;
 
       if (isDoubleTap) {
-        this.callbacks.onOpenFile(data.file.relativePath, rect, line);
-      } else {
+        if (node.isFolder && node.folderPath) {
+          this.toggleFolderCollapse(node.folderPath);
+        } else {
+          this.callbacks.onOpenFile(data.file.relativePath, rect, line);
+        }
+      } else if (!node.isFolder) {
         this.setSelectedPath(data.file.relativePath);
       }
     });
@@ -1216,6 +1278,86 @@ export class BlackboxCanvas {
     });
 
     return view;
+  }
+
+  private renderCollapsedFolderTexture(node: LayoutNode, dpr: number): Texture {
+    const { width, height } = node;
+    const offscreen = document.createElement('canvas');
+    offscreen.width = Math.round(width * dpr);
+    offscreen.height = Math.round(height * dpr);
+    const ctx = offscreen.getContext('2d')!;
+    ctx.scale(dpr, dpr);
+
+    ctx.save();
+    roundRectPath(ctx, 0, 0, width, height, CARD_RADIUS);
+    ctx.clip();
+
+    ctx.fillStyle = '#19191b';
+    ctx.fillRect(0, 0, width, height);
+
+    ctx.fillStyle = '#232325';
+    ctx.fillRect(0, 0, width, 44);
+    ctx.strokeStyle = 'rgba(237, 237, 237, 0.08)';
+    ctx.beginPath();
+    ctx.moveTo(0, 44.5);
+    ctx.lineTo(width, 44.5);
+    ctx.stroke();
+
+    // Clean flat folder glyph
+    ctx.fillStyle = '#a1a1a6';
+    ctx.beginPath();
+    ctx.moveTo(16, 15);
+    ctx.lineTo(24, 15);
+    ctx.lineTo(27, 19);
+    ctx.lineTo(36, 19);
+    ctx.lineTo(36, 30);
+    ctx.lineTo(16, 30);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#ededed';
+    ctx.font = '600 14px ui-sans-serif, system-ui, -apple-system, sans-serif';
+    ctx.fillText(node.data.file.name, 46, 23);
+
+    // Expand `+` hint badge on right
+    const bx = width - 36;
+    ctx.fillStyle = '#141415';
+    roundRectPath(ctx, bx, 11, 22, 22, 5);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(237, 237, 237, 0.14)';
+    ctx.stroke();
+    ctx.strokeStyle = '#ededed';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(bx + 6, 22);
+    ctx.lineTo(bx + 16, 22);
+    ctx.moveTo(bx + 11, 17);
+    ctx.lineTo(bx + 11, 27);
+    ctx.stroke();
+
+    const files = node.folderFileCount ?? 0;
+    const lines = node.folderTotalLines ?? 0;
+    const mod = node.folderModifiedCount ?? 0;
+    const cyc = node.folderCycleCount ?? 0;
+    const parts = [`${files} files`, `${lines} lines`];
+    if (mod > 0) {
+      parts.push(`${mod} modified`);
+    }
+    if (cyc > 0) {
+      parts.push(`${cyc} cycle`);
+    }
+    ctx.fillStyle = '#a1a1a6';
+    ctx.font = `400 12px ${CODE_FONT}`;
+    ctx.fillText(parts.join('  ·  '), 16, 72);
+
+    ctx.fillStyle = '#85858b';
+    ctx.font = '400 11px ui-sans-serif, system-ui, -apple-system, sans-serif';
+    ctx.fillText('Double-click to expand folder', 16, 98);
+
+    ctx.restore();
+    return Texture.from(offscreen);
   }
 
   /**
