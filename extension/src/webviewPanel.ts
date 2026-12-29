@@ -63,6 +63,20 @@ export class BlackboxWebviewPanel {
   private lspGeneration = 0;
   private gitGeneration = 0;
 
+  public static revive(
+    panel: vscode.WebviewPanel,
+    context: vscode.ExtensionContext,
+    engine: EngineClient,
+    output: vscode.OutputChannel
+  ): void {
+    const webviewDist = resolveWebviewDist(context.extensionUri);
+    panel.webview.options = {
+      enableScripts: true,
+      localResourceRoots: [webviewDist],
+    };
+    BlackboxWebviewPanel.current = new BlackboxWebviewPanel(panel, webviewDist, engine, output);
+  }
+
   public static createOrShow(
     context: vscode.ExtensionContext,
     engine: EngineClient,
@@ -448,7 +462,10 @@ export class BlackboxWebviewPanel {
             });
             return;
           }
-          const port = await this.runtimeServer.start(4319);
+          const preferred = vscode.workspace
+            .getConfiguration('blackbox')
+            .get<number>('runtimePort', 4319);
+          const port = await this.runtimeServer.start(preferred);
           this.postMessage({
             type: 'runtime:status',
             payload: { running: true, port },
@@ -472,7 +489,10 @@ export class BlackboxWebviewPanel {
             });
             return;
           }
-          const port = await this.mcpServer.start(4320);
+          const preferred = vscode.workspace
+            .getConfiguration('blackbox')
+            .get<number>('mcpPort', 4320);
+          const port = await this.mcpServer.start(preferred);
           this.postMessage({
             type: 'mcp:status',
             payload: { running: true, port, token: this.mcpServer.getToken() },
@@ -607,6 +627,11 @@ export class BlackboxWebviewPanel {
     });
     if (gen !== this.scanGeneration || this.disposed) {
       return;
+    }
+    if (result.warnings && result.warnings.length > 0) {
+      for (const w of result.warnings) {
+        this.output.appendLine(`[Blackbox] Warning: ${w}`);
+      }
     }
     this.postMessage({ type: 'repo:graphResult', payload: result });
   }

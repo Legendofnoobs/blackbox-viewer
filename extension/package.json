@@ -37,6 +37,27 @@
         "command": "blackbox.traceActiveFile",
         "title": "Blackbox: Trace Request Flow",
         "icon": "$(type-hierarchy-sub)"
+      },
+      {
+        "command": "blackbox.showLogs",
+        "title": "Blackbox: Show Engine Logs",
+        "icon": "$(output)"
+      },
+      {
+        "command": "blackbox.restartEngine",
+        "title": "Blackbox: Restart Engine",
+        "icon": "$(debug-restart)"
+      },
+      {
+        "command": "blackbox.copyDiagnostics",
+        "title": "Blackbox: Copy Diagnostic Info",
+        "icon": "$(info)"
+      }
+    ],
+    "jsonValidation": [
+      {
+        "fileMatch": ".blackboxrc.json",
+        "url": "./schemas/blackboxrc.schema.json"
       }
     ],
     "keybindings": [
@@ -74,6 +95,27 @@
           "type": "boolean",
           "default": false,
           "description": "Show config, test, docs, and generated files on the canvas by default."
+        },
+        "blackbox.engineTimeoutMs": {
+          "type": "number",
+          "default": 30000,
+          "minimum": 5000,
+          "maximum": 300000,
+          "description": "Timeout in milliseconds for Rust engine JSON-RPC requests."
+        },
+        "blackbox.runtimePort": {
+          "type": "number",
+          "default": 4319,
+          "minimum": 1024,
+          "maximum": 65535,
+          "description": "Preferred localhost port for the opt-in Runtime / OTLP listener."
+        },
+        "blackbox.mcpPort": {
+          "type": "number",
+          "default": 4320,
+          "minimum": 1024,
+          "maximum": 65535,
+          "description": "Preferred localhost port for the opt-in MCP server."
         }
       }
     }

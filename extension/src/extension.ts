@@ -1,3 +1,4 @@
+import * as os from 'node:os';
 import * as vscode from 'vscode';
 import { EngineClient } from './engineClient';
 import { BlackboxWebviewPanel } from './webviewPanel';
@@ -6,7 +7,14 @@ let engineClient: EngineClient | undefined;
 
 export function activate(context: vscode.ExtensionContext): void {
   const output = vscode.window.createOutputChannel('Blackbox Viewer');
-  const engine = new EngineClient(context.extensionPath, (msg) => output.appendLine(msg));
+  const timeoutMs = vscode.workspace
+    .getConfiguration('blackbox')
+    .get<number>('engineTimeoutMs', 30_000);
+  const engine = new EngineClient(
+    context.extensionPath,
+    (msg) => output.appendLine(msg),
+    timeoutMs
+  );
   engineClient = engine;
 
   const statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 10);
@@ -14,6 +22,12 @@ export function activate(context: vscode.ExtensionContext): void {
   statusItem.text = '$(graph) Blackbox Canvas';
   statusItem.tooltip = 'Return to Blackbox Canvas (Cmd/Ctrl+Alt+B)';
   statusItem.show();
+
+  const serializer = vscode.window.registerWebviewPanelSerializer('blackboxCanvas', {
+    async deserializeWebviewPanel(panel: vscode.WebviewPanel) {
+      BlackboxWebviewPanel.revive(panel, context, engine, output);
+    },
+  });
 
   const openCanvas = vscode.commands.registerCommand('blackbox.openCanvas', () => {
     BlackboxWebviewPanel.createOrShow(context, engine, output);
@@ -40,7 +54,48 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   );
 
-  context.subscriptions.push(output, statusItem, openCanvas, backToCanvas, traceActiveFile);
+  const showLogs = vscode.commands.registerCommand('blackbox.showLogs', () => {
+    output.show(true);
+  });
+
+  const restartEngine = vscode.commands.registerCommand('blackbox.restartEngine', () => {
+    engine.restart();
+    vscode.window.showInformationMessage('Blackbox engine restarted.');
+  });
+
+  const copyDiagnostics = vscode.commands.registerCommand('blackbox.copyDiagnostics', async () => {
+    let engineVersion = 'unknown';
+    try {
+      const ping = await engine.ping();
+      engineVersion = ping.version;
+    } catch (err) {
+      engineVersion = `error (${err instanceof Error ? err.message : String(err)})`;
+    }
+    const info = [
+      `Blackbox Viewer Diagnostics`,
+      `Extension Version: 0.1.0`,
+      `Engine Version: ${engineVersion}`,
+      `VS Code Version: ${vscode.version}`,
+      `OS: ${os.platform()} ${os.release()} (${os.arch()})`,
+      `Node: ${process.version}`,
+      `Workspace Trusted: ${vscode.workspace.isTrusted}`,
+      `Workspace Folders: ${vscode.workspace.workspaceFolders?.length ?? 0}`,
+    ].join('\n');
+    await vscode.env.clipboard.writeText(info);
+    vscode.window.showInformationMessage('Copied Blackbox diagnostics to clipboard.');
+  });
+
+  context.subscriptions.push(
+    output,
+    statusItem,
+    serializer,
+    openCanvas,
+    backToCanvas,
+    traceActiveFile,
+    showLogs,
+    restartEngine,
+    copyDiagnostics
+  );
 }
 
 export function deactivate(): void {

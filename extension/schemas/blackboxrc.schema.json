@@ -1,0 +1,33 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Blackbox Viewer Configuration",
+  "description": "Optional repository-level configuration for Blackbox Viewer (.blackboxrc.json).",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "excludeDirs": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": [],
+      "description": "Additional directory names to completely exclude from scanning."
+    },
+    "excludeFiles": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": [],
+      "description": "Additional file names to completely exclude from scanning."
+    },
+    "hidePatterns": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": [],
+      "description": "Case-insensitive relative path substrings to hide by default (still toggleable in Filters)."
+    },
+    "apiClientNames": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": [],
+      "description": "Custom HTTP client identifier names (e.g., \"httpClient\", \"api\") to detect outgoing route calls."
+    }
+  }
+}

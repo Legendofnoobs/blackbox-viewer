@@ -26,6 +26,7 @@ export interface FileContentPayload {
   languageId: string;
 }
 
+const MAX_QUICK_PEEK_BYTES = 2 * 1024 * 1024;
 const MAX_CONCURRENT_GIT_SHOW = 4;
 const MAX_SNAPSHOTS = 200;
 const STORM_WINDOW_MS = 400;
@@ -175,7 +176,21 @@ export class DocumentSyncManager implements vscode.Disposable {
       }
     });
 
-    this.disposables.push(docOpen, docClose, docChange);
+    const docSave = vscode.workspace.onDidSaveTextDocument((doc) => {
+      if (!this.rootPath || doc.uri.scheme !== 'file') {
+        return;
+      }
+      const rel = toRelativePosix(this.rootPath, doc.uri.fsPath);
+      if (rel && !isNoisePath(rel)) {
+        this.setSnapshot(rel, normalizeLf(doc.getText()));
+        this.postToWebview({
+          type: 'file:saved',
+          payload: { relativePath: rel },
+        });
+      }
+    });
+
+    this.disposables.push(docOpen, docClose, docSave, docChange);
     this.setupFileWatcher();
   }
 
@@ -331,9 +346,15 @@ export class DocumentSyncManager implements vscode.Disposable {
     if (!fullPath) {
       throw new Error(`Invalid workspace path: ${relativePath}`);
     }
+    const stat = await fs.promises.stat(fullPath);
+    if (stat.size > MAX_QUICK_PEEK_BYTES) {
+      throw new Error(
+        `File is too large for Quick Peek (${Math.round(stat.size / 1024)} KB > 2048 KB). Open it in a VS Code tab instead.`
+      );
+    }
     const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(fullPath));
     const content = doc.getText();
-    this.lastSnapshots.set(relativePath, normalizeLf(content));
+    this.setSnapshot(relativePath, normalizeLf(content));
     return {
       relativePath,
       content,
