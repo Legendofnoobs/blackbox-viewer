@@ -1920,10 +1920,12 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
     }
     case 'engine:error': {
       loadingOverlay.classList.add('hidden');
-      btnRescan.classList.remove('spinning');
-      btnRescan.classList.remove('stale');
-      btnRescan.textContent = 'Rescan';
-      btnRescan.title = 'Rescan workspace';
+      if (isPendingRescan) {
+        isPendingRescan = false;
+        btnRescan.classList.remove('spinning');
+        btnRescan.textContent = 'Rescan';
+        btnRescan.title = 'Rescan workspace';
+      }
       showToast(msg.payload.message, 'error');
       break;
     }
@@ -2218,7 +2220,8 @@ window.addEventListener('keydown', (e) => {
     target?.tagName === 'SELECT' ||
     target?.isContentEditable;
 
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+  // Use Cmd/Ctrl+Shift+K so we don't swallow VS Code's global Cmd/Ctrl+K chord prefix
+  if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'k') {
     e.preventDefault();
     if (paletteBackdrop.classList.contains('hidden')) {
       openPalette();
@@ -2315,7 +2318,15 @@ window.addEventListener('keydown', (e) => {
     menuOpen ||
     popoverPairs.some(({ panel }) => !panel.classList.contains('hidden'));
 
-  if (e.key === 'Tab' && !modalOrPopoverOpen) {
+  const focusInChrome =
+    target !== null &&
+    (target.closest('#hud-top') !== null ||
+      target.closest('#inspector') !== null ||
+      target.closest('#dock-bottom-left') !== null ||
+      target.closest('#trace-bar') !== null ||
+      target.closest('#minimap-wrap') !== null);
+
+  if (e.key === 'Tab' && !modalOrPopoverOpen && !focusInChrome) {
     e.preventDefault();
     canvas.selectNextNode(e.shiftKey ? -1 : 1);
     return;

@@ -1900,3 +1900,50 @@ body.minimap-collapsed .inspector {
   outline: 2px solid var(--accent) !important;
   outline-offset: 2px;
 }
+
+/* Narrow split-pane responsiveness (400–640px side splits) */
+@media (max-width: 640px) {
+  #hud-top {
+    padding: 6px 8px;
+    gap: 6px;
+  }
+
+  .brand {
+    display: none;
+  }
+
+  .search-wrap input {
+    width: 110px;
+  }
+
+  .inspector {
+    width: calc(100vw - 24px);
+    max-width: 340px;
+    right: 12px;
+  }
+
+  .minimap-wrap {
+    display: none;
+  }
+
+  .spatial-breadcrumb {
+    display: none !important;
+  }
+}
+
+/* VS Code High Contrast theme overrides */
+body.vscode-high-contrast {
+  --hairline: #6fc3df;
+  --hairline-strong: #f38518;
+  --text-primary: #ffffff;
+  --text-secondary: #ffffff;
+  --text-muted: #d4d4d4;
+}
+
+body.vscode-high-contrast-light {
+  --hairline: #0f4a85;
+  --hairline-strong: #000000;
+  --text-primary: #000000;
+  --text-secondary: #000000;
+  --text-muted: #333333;
+}
