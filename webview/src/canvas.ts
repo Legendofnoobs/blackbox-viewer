@@ -11,6 +11,7 @@ import {
   type LayoutNode,
 } from './layout';
 import { tokenizeLine } from './syntax';
+import type { MinimapState } from './minimap';
 import type {
   ChangedLine,
   FileCategory,
@@ -42,6 +43,7 @@ export interface CanvasCallbacks {
   onHoverFile?: (relativePath: string, rect: ScreenRect) => void;
   onHoverLeave?: () => void;
   onEdgePill?: (pill: EdgePillInfo | null) => void;
+  onMinimapUpdate?: (state: MinimapState) => void;
   onZoomChange: (zoom: number, tier: ZoomTier) => void;
 }
 
@@ -132,6 +134,17 @@ export class BlackboxCanvas {
   private diagnosticsByFile = new Map<string, FileDiagnosticsPayload>();
   private changedLinesByFile = new Map<string, ChangedLine[]>();
   private changedLineTimers = new Map<string, number>();
+  private foldedPaths = new Set<string>();
+  private globalFold = false;
+  private scrollOffsets = new Map<string, number>();
+  private draggingNode: {
+    view: NodeView;
+    startClientX: number;
+    startClientY: number;
+    origX: number;
+    origY: number;
+    moved: boolean;
+  } | null = null;
   private nodeViews: NodeView[] = [];
   private activePulses = new Map<string, ActivePulse>();
   private diffBadges = new Map<string, Text>();
@@ -285,12 +298,70 @@ export class BlackboxCanvas {
     this.focusedNeighborPath = null;
     this.applyHighlightState();
     this.redrawEdges();
+    this.emitMinimap();
   }
 
   public clearTrace(): void {
     this.tracedPaths.clear();
     this.applyHighlightState();
     this.redrawEdges();
+    this.emitMinimap();
+  }
+
+  public toggleFoldNode(relativePath: string): boolean {
+    if (this.foldedPaths.has(relativePath)) {
+      this.foldedPaths.delete(relativePath);
+    } else {
+      this.foldedPaths.add(relativePath);
+    }
+    this.rebakeSingleNode(relativePath);
+    return this.foldedPaths.has(relativePath);
+  }
+
+  public setGlobalFold(folded: boolean): void {
+    this.globalFold = folded;
+    if (!folded) {
+      this.foldedPaths.clear();
+    }
+    for (const nv of this.nodeViews) {
+      this.rebakeSingleNode(nv.node.data.file.relativePath);
+    }
+  }
+
+  public navigateToWorld(worldX: number, worldY: number): void {
+    const viewW = this.host.clientWidth || 800;
+    const viewH = this.host.clientHeight || 600;
+    this.world.position.set(viewW / 2 - worldX * this.zoom, viewH / 2 - worldY * this.zoom);
+    this.scheduleCull();
+    this.emitMinimap();
+  }
+
+  private emitMinimap(): void {
+    if (!this.callbacks.onMinimapUpdate) {
+      return;
+    }
+    const errorPaths = new Set<string>();
+    for (const [p, d] of this.diagnosticsByFile.entries()) {
+      if (d.errorCount > 0) {
+        errorPaths.add(p);
+      }
+    }
+    const livePaths = new Set<string>(this.activePulses.keys());
+    this.callbacks.onMinimapUpdate({
+      layout: this.layout,
+      zoom: this.zoom,
+      worldX: this.world.position.x,
+      worldY: this.world.position.y,
+      viewW: this.host.clientWidth || 800,
+      viewH: this.host.clientHeight || 600,
+      errorPaths,
+      livePaths,
+      tracedPaths: this.tracedPaths,
+    });
+  }
+
+  private isNodeFolded(relativePath: string): boolean {
+    return this.globalFold || this.foldedPaths.has(relativePath);
   }
 
   public toggleFocusNeighbors(relativePath: string): boolean {
@@ -340,13 +411,14 @@ export class BlackboxCanvas {
       if (nv) {
         const lines = content.split('\n');
         nv.node.data.file.lineCount = lines.length;
-        nv.node.data.previewLines = lines.slice(0, 80).map((l) => {
+        nv.node.data.previewLines = lines.slice(0, 400).map((l) => {
           const expanded = l.replace(/\t/g, '  ');
-          return expanded.length > 120 ? expanded.slice(0, 120) : expanded;
+          return expanded.length > 140 ? expanded.slice(0, 140) : expanded;
         });
         this.rebakeSingleNode(relativePath);
       }
     }
+    this.emitMinimap();
   }
 
   public setDiagnostics(entries: FileDiagnosticsPayload[]): void {
@@ -360,6 +432,7 @@ export class BlackboxCanvas {
       this.rebakeSingleNode(path);
     }
     this.applyHighlightState();
+    this.emitMinimap();
   }
 
   private rebakeSingleNode(relativePath: string): void {
@@ -628,6 +701,7 @@ export class BlackboxCanvas {
     }
 
     this.redrawEdges();
+    this.emitMinimap();
   }
 
   private matchesSearch(node: GraphNode): boolean {
@@ -735,21 +809,43 @@ export class BlackboxCanvas {
         this.redrawEdges();
       }
     });
+    container.on('pointerdown', (e) => {
+      const local = e.getLocalPosition(container);
+      if (local.y <= CARD_HEADER_HEIGHT) {
+        e.stopPropagation();
+        this.draggingNode = {
+          view,
+          startClientX: e.global.x,
+          startClientY: e.global.y,
+          origX: node.x,
+          origY: node.y,
+          moved: false,
+        };
+      }
+    });
+
     container.on('pointertap', (e) => {
-      if (this.isDragging) {
+      if (this.isDragging || this.draggingNode?.moved) {
         return;
       }
       const rect = this.getNodeScreenRect(data.file.relativePath);
       if (!rect) {
         return;
       }
-      // Compute clicked line number inside the card body
       const local = e.getLocalPosition(container);
       let line: number | undefined;
       if (local.y > CARD_HEADER_HEIGHT + CARD_PAD_Y && local.y < height - CARD_FOOTER_HEIGHT) {
         const idx = Math.floor((local.y - CARD_HEADER_HEIGHT - CARD_PAD_Y) / CARD_LINE_HEIGHT);
-        if (idx >= 0 && idx < MAX_PREVIEW_LINES) {
-          line = idx + 1;
+        if (this.isNodeFolded(data.file.relativePath)) {
+          const sym = data.symbols[Math.max(0, idx - 1)];
+          if (sym) {
+            line = sym.startLine;
+          }
+        } else {
+          const offset = this.scrollOffsets.get(data.file.relativePath) ?? 0;
+          if (idx >= 0 && idx < MAX_PREVIEW_LINES) {
+            line = offset + idx + 1;
+          }
         }
       }
       this.callbacks.onOpenFile(data.file.relativePath, rect, line);
@@ -887,77 +983,129 @@ export class BlackboxCanvas {
       changedByLine.set(cl.line, cl.kind);
     }
 
-    // Code lines
+    // Code lines (or Outline Fold view)
     ctx.textBaseline = 'top';
     ctx.font = `400 10.3px ${CODE_FONT}`;
     const isPython = data.file.language === 'python';
-    const lines = data.previewLines.slice(0, MAX_PREVIEW_LINES);
+    const folded = this.isNodeFolded(data.file.relativePath);
     const codeStartX = GUTTER_X + 10;
 
-    for (let i = 0; i < lines.length; i++) {
-      const lineNo = i + 1;
-      const y = CARD_HEADER_HEIGHT + CARD_PAD_Y + i * CARD_LINE_HEIGHT;
-      const diagSev = diagByLine.get(lineNo);
-      const changedKind = changedByLine.get(lineNo);
-
-      if (diagSev === 'error') {
-        ctx.fillStyle = 'rgba(239, 68, 68, 0.14)';
-        ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
-        ctx.fillStyle = '#ef4444';
-        ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
-      } else if (changedKind) {
-        ctx.fillStyle =
-          changedKind === 'added' ? 'rgba(16, 185, 129, 0.13)' : 'rgba(56, 189, 248, 0.12)';
-        ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
-        ctx.fillStyle = changedKind === 'added' ? '#10b981' : '#38bdf8';
-        ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
-      } else if (diagSev === 'warning') {
-        ctx.fillStyle = 'rgba(245, 158, 11, 0.1)';
-        ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
-        ctx.fillStyle = '#f59e0b';
-        ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
-      } else if (routeLineSet.has(lineNo)) {
-        ctx.fillStyle = 'rgba(217, 119, 6, 0.12)';
-        ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
-        ctx.fillStyle = '#d97706';
-        ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
-      } else if (exportLineSet.has(lineNo)) {
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.025)';
-        ctx.fillRect(GUTTER_X + 1, y - 1.5, width - GUTTER_X - 1, CARD_LINE_HEIGHT);
+    if (folded) {
+      let row = 0;
+      const maxRows = Math.floor((codeBottom - CARD_HEADER_HEIGHT - CARD_PAD_Y) / CARD_LINE_HEIGHT);
+      if (data.imports.length > 0 && row < maxRows) {
+        const y = CARD_HEADER_HEIGHT + CARD_PAD_Y + row * CARD_LINE_HEIGHT;
+        ctx.fillStyle = '#52525b';
+        ctx.textAlign = 'right';
+        ctx.fillText('···', GUTTER_X - 8, y);
+        ctx.textAlign = 'left';
+        const preview = data.imports.slice(0, 3).join(', ');
+        ctx.fillStyle = '#71717a';
+        ctx.fillText(`${data.imports.length} imports (${preview}${data.imports.length > 3 ? ', …' : ''})`, codeStartX, y);
+        row++;
       }
 
-      // Line number
-      ctx.fillStyle =
-        diagSev === 'error'
-          ? '#f87171'
-          : changedKind === 'added'
-            ? '#34d399'
-            : routeLineSet.has(lineNo)
-              ? '#d97706'
-              : '#3f3f46';
-      ctx.textAlign = 'right';
-      ctx.fillText(String(lineNo), GUTTER_X - 8, y);
-
-      // Tokenized code line
-      ctx.textAlign = 'left';
-      let x = codeStartX;
-      for (const tok of tokenizeLine(lines[i], isPython)) {
-        if (x > width - 10) {
+      for (const sym of data.symbols) {
+        if (row >= maxRows) {
           break;
         }
-        ctx.fillStyle = tok.color;
-        ctx.fillText(tok.text, x, y);
-        x += ctx.measureText(tok.text).width;
+        const y = CARD_HEADER_HEIGHT + CARD_PAD_Y + row * CARD_LINE_HEIGHT;
+        const isRouteLine = routeLineSet.has(sym.startLine);
+        if (isRouteLine) {
+          ctx.fillStyle = 'rgba(217, 119, 6, 0.12)';
+          ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
+          ctx.fillStyle = '#d97706';
+          ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
+        }
+        ctx.fillStyle = isRouteLine ? '#d97706' : '#52525b';
+        ctx.textAlign = 'right';
+        ctx.fillText(String(sym.startLine), GUTTER_X - 8, y);
+        ctx.textAlign = 'left';
+        const rawSig = (data.previewLines[sym.startLine - 1] ?? `${sym.kind} ${sym.name}`).trim();
+        let x = codeStartX;
+        for (const tok of tokenizeLine(rawSig, isPython)) {
+          if (x > width - 14) {
+            break;
+          }
+          ctx.fillStyle = tok.color;
+          ctx.fillText(tok.text, x, y);
+          x += ctx.measureText(tok.text).width;
+        }
+        row++;
       }
-    }
+    } else {
+      const totalPreview = data.previewLines.length;
+      const offset = Math.max(0, Math.min(this.scrollOffsets.get(data.file.relativePath) ?? 0, Math.max(0, totalPreview - MAX_PREVIEW_LINES)));
+      const lines = data.previewLines.slice(offset, offset + MAX_PREVIEW_LINES);
 
-    if (data.file.lineCount > MAX_PREVIEW_LINES) {
-      const y = codeBottom - 16;
-      ctx.fillStyle = 'rgba(13, 13, 17, 0.9)';
-      ctx.fillRect(0, y - 4, width, 20);
-      ctx.fillStyle = '#52525b';
-      ctx.textAlign = 'center';
-      ctx.fillText(`… ${data.file.lineCount - MAX_PREVIEW_LINES} more lines`, width / 2, y);
+      for (let i = 0; i < lines.length; i++) {
+        const lineNo = offset + i + 1;
+        const y = CARD_HEADER_HEIGHT + CARD_PAD_Y + i * CARD_LINE_HEIGHT;
+        const diagSev = diagByLine.get(lineNo);
+        const changedKind = changedByLine.get(lineNo);
+
+        if (diagSev === 'error') {
+          ctx.fillStyle = 'rgba(239, 68, 68, 0.14)';
+          ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
+          ctx.fillStyle = '#ef4444';
+          ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
+        } else if (changedKind) {
+          ctx.fillStyle =
+            changedKind === 'added' ? 'rgba(16, 185, 129, 0.13)' : 'rgba(56, 189, 248, 0.12)';
+          ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
+          ctx.fillStyle = changedKind === 'added' ? '#10b981' : '#38bdf8';
+          ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
+        } else if (diagSev === 'warning') {
+          ctx.fillStyle = 'rgba(245, 158, 11, 0.1)';
+          ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
+          ctx.fillStyle = '#f59e0b';
+          ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
+        } else if (routeLineSet.has(lineNo)) {
+          ctx.fillStyle = 'rgba(217, 119, 6, 0.12)';
+          ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
+          ctx.fillStyle = '#d97706';
+          ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
+        } else if (exportLineSet.has(lineNo)) {
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.025)';
+          ctx.fillRect(GUTTER_X + 1, y - 1.5, width - GUTTER_X - 1, CARD_LINE_HEIGHT);
+        }
+
+        // Line number
+        ctx.fillStyle =
+          diagSev === 'error'
+            ? '#f87171'
+            : changedKind === 'added'
+              ? '#34d399'
+              : routeLineSet.has(lineNo)
+                ? '#d97706'
+                : '#3f3f46';
+        ctx.textAlign = 'right';
+        ctx.fillText(String(lineNo), GUTTER_X - 8, y);
+
+        // Tokenized code line
+        ctx.textAlign = 'left';
+        let x = codeStartX;
+        for (const tok of tokenizeLine(lines[i], isPython)) {
+          if (x > width - 14) {
+            break;
+          }
+          ctx.fillStyle = tok.color;
+          ctx.fillText(tok.text, x, y);
+          x += ctx.measureText(tok.text).width;
+        }
+      }
+
+      // Subtle 3px right-edge scrollbar thumb when file is scrollable
+      if (totalPreview > MAX_PREVIEW_LINES) {
+        const trackTop = codeTop + 6;
+        const trackH = codeBottom - codeTop - 12;
+        const thumbH = Math.max(20, (MAX_PREVIEW_LINES / totalPreview) * trackH);
+        const maxOffset = Math.max(1, totalPreview - MAX_PREVIEW_LINES);
+        const thumbY = trackTop + (offset / maxOffset) * (trackH - thumbH);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
+        roundRectPath(ctx, width - 6, thumbY, 3, thumbH, 1.5);
+        ctx.fill();
+      }
     }
 
     // Footer bar
@@ -1299,6 +1447,25 @@ export class BlackboxCanvas {
       'wheel',
       (e: WheelEvent) => {
         e.preventDefault();
+
+        // Shift+Wheel scrolls inside the hovered code card if longer than visible rows
+        if (e.shiftKey && this.hoveredPath && !this.isNodeFolded(this.hoveredPath)) {
+          const nv = this.nodeViews.find(
+            (v) => v.node.data.file.relativePath === this.hoveredPath
+          );
+          if (nv && nv.node.data.previewLines.length > MAX_PREVIEW_LINES) {
+            const maxOffset = nv.node.data.previewLines.length - MAX_PREVIEW_LINES;
+            const prev = this.scrollOffsets.get(this.hoveredPath) ?? 0;
+            const deltaRows = Math.sign(e.deltaY) * 3;
+            const next = Math.max(0, Math.min(maxOffset, prev + deltaRows));
+            if (next !== prev) {
+              this.scrollOffsets.set(this.hoveredPath, next);
+              this.rebakeSingleNode(this.hoveredPath);
+            }
+            return;
+          }
+        }
+
         const rect = canvas.getBoundingClientRect();
         const cursorX = e.clientX - rect.left;
         const cursorY = e.clientY - rect.top;
@@ -1334,6 +1501,19 @@ export class BlackboxCanvas {
     });
 
     window.addEventListener('pointermove', (e: PointerEvent) => {
+      if (this.draggingNode) {
+        const dx = (e.clientX - this.draggingNode.startClientX) / this.zoom;
+        const dy = (e.clientY - this.draggingNode.startClientY) / this.zoom;
+        if (Math.hypot(dx, dy) > 2) {
+          this.draggingNode.moved = true;
+        }
+        const n = this.draggingNode.view.node;
+        n.x = this.draggingNode.origX + dx;
+        n.y = this.draggingNode.origY + dy;
+        this.draggingNode.view.container.position.set(n.x, n.y);
+        this.cullViewport();
+        return;
+      }
       if (!pointerDown) {
         return;
       }
@@ -1349,6 +1529,17 @@ export class BlackboxCanvas {
 
     window.addEventListener('pointerup', () => {
       pointerDown = false;
+      if (this.draggingNode) {
+        const moved = this.draggingNode.moved;
+        if (moved) {
+          requestAnimationFrame(() => {
+            this.draggingNode = null;
+          });
+        } else {
+          this.draggingNode = null;
+        }
+        this.emitMinimap();
+      }
       if (movedDistance > 4) {
         requestAnimationFrame(() => {
           this.isDragging = false;

@@ -1,6 +1,7 @@
 import './styles.css';
 import { BlackboxCanvas, type ZoomTier } from './canvas';
 import { EditorPortal } from './editorPortal';
+import { CanvasMinimap } from './minimap';
 import type { LayoutMode } from './layout';
 import type { HostMessage, TraceResult } from './types';
 
@@ -13,8 +14,11 @@ const vscode = acquireVsCodeApi();
 const canvasRoot = document.getElementById('canvas-root')!;
 const nodeActions = document.getElementById('node-actions')!;
 const naTrace = document.getElementById('na-trace')!;
+const naFold = document.getElementById('na-fold')!;
 const naFocus = document.getElementById('na-focus')!;
 const naSplit = document.getElementById('na-split')!;
+const minimapCanvas = document.getElementById('minimap') as HTMLCanvasElement;
+const toggleFold = document.getElementById('toggle-fold') as HTMLInputElement;
 const editorPortalRoot = document.getElementById('editor-portal')!;
 const engineBadge = document.getElementById('engine-badge')!;
 const statsLabel = document.getElementById('stats-label')!;
@@ -73,6 +77,10 @@ function openNodeInNativeEditor(relativePath: string, line?: number): void {
   }, 60);
 }
 
+const minimap = new CanvasMinimap(minimapCanvas, (worldX, worldY) => {
+  canvas.navigateToWorld(worldX, worldY);
+});
+
 const canvas = new BlackboxCanvas(canvasRoot, {
   onOpenFile: (relativePath, _rect, line) => {
     openNodeInNativeEditor(relativePath, line);
@@ -112,6 +120,9 @@ const canvas = new BlackboxCanvas(canvasRoot, {
     zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
     lodBadge.textContent = tier;
   },
+  onMinimapUpdate: (state) => {
+    minimap.render(state);
+  },
 });
 
 nodeActions.addEventListener('mouseenter', () => {
@@ -135,6 +146,14 @@ naTrace.addEventListener('click', (e) => {
     fromPath: hoveredActionPath,
     includeHidden: toggleHidden.checked,
   });
+});
+
+naFold.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (!hoveredActionPath) {
+    return;
+  }
+  canvas.toggleFoldNode(hoveredActionPath);
 });
 
 naFocus.addEventListener('click', (e) => {
@@ -299,6 +318,10 @@ searchInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
     canvas.focusFirstMatch();
   }
+});
+
+toggleFold.addEventListener('change', () => {
+  canvas.setGlobalFold(toggleFold.checked);
 });
 
 toggleEdges.addEventListener('change', () => {
