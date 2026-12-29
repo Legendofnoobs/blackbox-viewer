@@ -1,0 +1,6 @@
+packages:
+  - "extension"
+  - "webview"
+
+allowBuilds:
+  esbuild: true

@@ -1,0 +1,16 @@
+[package]
+name = "bb-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "blackbox-engine"
+path = "src/main.rs"
+
+[dependencies]
+bb-protocol.workspace = true
+bb-scanner.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
