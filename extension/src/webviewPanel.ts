@@ -2,17 +2,22 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { EngineClient } from './engineClient';
+import { DocumentSyncManager } from './documentSync';
 
 type WebviewMessage =
   | { type: 'webview:ready' }
   | { type: 'repo:rescan'; includeHidden: boolean }
-  | { type: 'file:open'; relativePath: string };
+  | { type: 'file:open'; relativePath: string }
+  | { type: 'file:read'; relativePath: string }
+  | { type: 'file:edit'; relativePath: string; content: string }
+  | { type: 'file:save'; relativePath: string };
 
 export class BlackboxWebviewPanel {
   public static current: BlackboxWebviewPanel | undefined;
 
   private readonly panel: vscode.WebviewPanel;
   private readonly disposables: vscode.Disposable[] = [];
+  private readonly documentSync: DocumentSyncManager;
   private currentRoot: string;
 
   public static createOrShow(
@@ -50,6 +55,10 @@ export class BlackboxWebviewPanel {
   ) {
     this.panel = panel;
     this.currentRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '';
+    this.documentSync = new DocumentSyncManager(this.currentRoot, (msg) => {
+      this.panel.webview.postMessage(msg);
+    });
+    this.disposables.push(this.documentSync);
 
     this.panel.webview.html = this.getHtml();
 
@@ -80,6 +89,33 @@ export class BlackboxWebviewPanel {
         await vscode.window.showTextDocument(doc, vscode.ViewColumn.Beside);
         break;
       }
+      case 'file:read': {
+        if (!this.currentRoot) {
+          return;
+        }
+        try {
+          const payload = await this.documentSync.readFile(msg.relativePath);
+          this.panel.webview.postMessage({ type: 'file:content', payload });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          this.panel.webview.postMessage({ type: 'engine:error', payload: { message } });
+        }
+        break;
+      }
+      case 'file:edit': {
+        if (!this.currentRoot) {
+          return;
+        }
+        await this.documentSync.applyCanvasEdit(msg.relativePath, msg.content);
+        break;
+      }
+      case 'file:save': {
+        if (!this.currentRoot) {
+          return;
+        }
+        await this.documentSync.saveFile(msg.relativePath);
+        break;
+      }
     }
   }
 
@@ -97,6 +133,7 @@ export class BlackboxWebviewPanel {
 
   private async scan(includeHidden: boolean): Promise<void> {
     this.currentRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '';
+    this.documentSync.setRootPath(this.currentRoot);
     if (!this.currentRoot) {
       this.panel.webview.postMessage({
         type: 'engine:error',
