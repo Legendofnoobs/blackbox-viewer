@@ -1,5 +1,5 @@
 import './styles.css';
-import { BlackboxCanvas } from './canvas';
+import { BlackboxCanvas, type ZoomTier } from './canvas';
 import type { HostMessage } from './types';
 
 declare function acquireVsCodeApi(): {
@@ -12,6 +12,9 @@ const canvasRoot = document.getElementById('canvas-root')!;
 const engineBadge = document.getElementById('engine-badge')!;
 const statsLabel = document.getElementById('stats-label')!;
 const zoomLabel = document.getElementById('zoom-label')!;
+const lodBadge = document.getElementById('lod-badge')!;
+const searchInput = document.getElementById('search-input') as HTMLInputElement;
+const toggleEdges = document.getElementById('toggle-edges') as HTMLInputElement;
 const toggleHidden = document.getElementById('toggle-hidden') as HTMLInputElement;
 const btnFit = document.getElementById('btn-fit')!;
 const btnRescan = document.getElementById('btn-rescan')!;
@@ -21,8 +24,9 @@ const canvas = new BlackboxCanvas(canvasRoot, {
   onOpenFile: (relativePath) => {
     vscode.postMessage({ type: 'file:open', relativePath });
   },
-  onZoomChange: (zoom) => {
+  onZoomChange: (zoom, tier: ZoomTier) => {
     zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
+    lodBadge.textContent = tier;
   },
 });
 
@@ -50,11 +54,12 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       engineBadge.className = 'badge badge-ready';
       break;
     }
-    case 'repo:scanResult': {
+    case 'repo:graphResult': {
       clearError();
-      const { files, stats } = msg.payload;
-      statsLabel.textContent = `${stats.shownFiles} shown • ${stats.hiddenFiles} hidden • ${stats.scanDurationMs}ms`;
-      canvas.setFiles(files);
+      const { nodes, edges, stats } = msg.payload;
+      const totalMs = stats.scanDurationMs + stats.parseDurationMs;
+      statsLabel.textContent = `${stats.totalNodes} files • ${stats.totalEdges} edges • ${stats.totalSymbols} sym • ${totalMs}ms`;
+      canvas.setGraph(nodes, edges);
       break;
     }
     case 'engine:error': {
@@ -62,6 +67,20 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       break;
     }
   }
+});
+
+searchInput.addEventListener('input', () => {
+  canvas.setSearchQuery(searchInput.value);
+});
+
+searchInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    canvas.focusFirstMatch();
+  }
+});
+
+toggleEdges.addEventListener('change', () => {
+  canvas.setShowEdges(toggleEdges.checked);
 });
 
 toggleHidden.addEventListener('change', () => {
