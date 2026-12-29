@@ -6,7 +6,6 @@ import {
   CARD_PAD_Y,
   CARD_SUMMARY_HEIGHT,
   CARD_WRAP_CHARS,
-  MAX_PREVIEW_LINES,
   computeGraphLayout,
   measureCardHeight,
   wrapCodeLine,
@@ -17,6 +16,7 @@ import {
 } from './layout';
 import { tokenizeLine } from './syntax';
 import { drawLanguageIcon, preloadSymbolIcons } from './fileIcons';
+import { getCanvasPalette, getRoleAccent, hexNumToCss, type ThemeMode } from './canvasTheme';
 import type { MinimapState } from './minimap';
 import type {
   ChangedLine,
@@ -43,7 +43,7 @@ export interface EdgePillInfo {
   label: string;
   x: number;
   y: number;
-  isRoute: boolean;
+  variant: 'default' | 'route' | 'warning' | 'error';
 }
 
 export interface CanvasCallbacks {
@@ -60,11 +60,14 @@ export interface CanvasCallbacks {
 interface NodeView {
   node: LayoutNode;
   container: Container;
-  sprite: Sprite;
+  macroSprite: Sprite;
+  detailContainer: Container;
+  detailSprites: Sprite[];
+  detailTextures: Texture[];
   border: Graphics;
-  texture: Texture;
   macroTexture: Texture;
   rasterScale: number;
+  detailDirty: boolean;
   showingMacro: boolean;
   codeTop: number;
   visualRowLines: number[];
@@ -82,7 +85,10 @@ interface ActivePulse {
 }
 
 const MIN_ZOOM = 0.08;
+const ABS_MIN_ZOOM = 0.005;
 const MAX_ZOOM = 3.5;
+const MAX_TILE_PIXELS = 2048;
+const MAX_CACHED_DETAIL_CARDS = 48;
 const MACRO_THRESHOLD = 0.42;
 const MICRO_THRESHOLD = 0.9;
 const PULSE_DURATION_MS = 4500;
@@ -107,23 +113,6 @@ const ROLE_LABELS: Record<FileCategory, string> = {
   docs: 'DOCS',
 };
 
-const ROLE_ACCENTS: Record<FileCategory, number> = {
-  uiComponent: 0x3b82f6,
-  pageOrEntry: 0x6366f1,
-  apiClient: 0x06b6d4,
-  routeOrRouter: 0xf59e0b,
-  controllerOrHandler: 0xf97316,
-  serviceOrDomain: 0x10b981,
-  dataOrSchema: 0xa855f7,
-  utility: 0x64748b,
-  source: 0x52525b,
-  config: 0x52525b,
-  test: 0x22c55e,
-  generated: 0x3f3f46,
-  asset: 0x71717a,
-  docs: 0x8b5cf6,
-};
-
 export class BlackboxCanvas {
   private app = new Application();
   private world = new Container();
@@ -138,7 +127,7 @@ export class BlackboxCanvas {
   private layout: CanvasLayout | null = null;
   private rawNodes: GraphNode[] = [];
   private rawEdges: GraphEdge[] = [];
-  private layoutMode: LayoutMode = 'flow';
+  private layoutMode: LayoutMode = 'auto';
   private routesByFile = new Map<string, HttpEndpoint[]>();
   private notesByFile = new Map<string, string>();
   private diagnosticsByFile = new Map<string, FileDiagnosticsPayload>();
@@ -147,6 +136,7 @@ export class BlackboxCanvas {
   private foldedPaths = new Set<string>();
   private collapsedFolders = new Set<string>();
   private globalFold = false;
+  private maxCardLines: number | null = null;
   private scrollOffsets = new Map<string, number>();
   private draggingNode: {
     view: NodeView;
@@ -166,7 +156,7 @@ export class BlackboxCanvas {
   private showEdges = true;
   private edgeMode: EdgeMode = 'always';
   private navMode: NavMode = 'auto';
-  private theme: 'dark' | 'light' = 'dark';
+  private theme: ThemeMode = 'dark';
   private pulseLayerDirty = false;
   private movedCards = false;
   private hoveredPath: string | null = null;
@@ -251,8 +241,42 @@ export class BlackboxCanvas {
     this.mounted = true;
   }
 
+  private getMinZoom(): number {
+    if (!this.layout) {
+      return MIN_ZOOM;
+    }
+    const { minX, minY, maxX, maxY } = this.layout.bounds;
+    const contentW = Math.max(1, maxX - minX);
+    const contentH = Math.max(1, maxY - minY);
+    const viewW = this.host.clientWidth || 800;
+    const viewH = this.host.clientHeight || 600;
+    const availW = Math.max(100, viewW - 84);
+    const availH = Math.max(100, viewH - 114);
+    const fitZoom = Math.min(availW / contentW, availH / contentH);
+    return Math.max(ABS_MIN_ZOOM, Math.min(MIN_ZOOM, fitZoom * 0.85));
+  }
+
   private currentFoldState(): FoldState {
-    return { globalFold: this.globalFold, foldedPaths: this.foldedPaths };
+    return {
+      globalFold: this.globalFold,
+      foldedPaths: this.foldedPaths,
+      maxPreviewLines: this.maxCardLines,
+    };
+  }
+
+  private destroyDetailTextures(nv: NodeView): void {
+    for (const tex of nv.detailTextures) {
+      tex.destroy(true);
+    }
+    nv.detailContainer.removeChildren().forEach((c) => c.destroy());
+    nv.detailTextures = [];
+    nv.detailSprites = [];
+    nv.detailDirty = true;
+  }
+
+  private destroyNodeViewTextures(nv: NodeView): void {
+    this.destroyDetailTextures(nv);
+    nv.macroTexture.destroy(true);
   }
 
   public hasSavedCamera(): boolean {
@@ -277,20 +301,17 @@ export class BlackboxCanvas {
     this.emitMinimap();
   }
 
-  public setTheme(mode: 'dark' | 'light'): void {
+  public setTheme(mode: ThemeMode): void {
     if (this.theme === mode) {
       return;
     }
     this.theme = mode;
     this.renderSections();
     for (const nv of this.nodeViews) {
-      if (!nv.node.isFolder) {
-        this.rebakeSingleNode(nv.node.data.file.relativePath);
-      }
+      this.rebakeSingleNode(nv.node.data.file.relativePath);
     }
     this.applyHighlightState();
-    this.redrawEdges();
-    this.emitMinimap();
+    this.cullViewport();
   }
 
   public resetWorkspaceState(): void {
@@ -345,10 +366,7 @@ export class BlackboxCanvas {
       window.removeEventListener('blur', this.onWindowBlur);
     }
     for (const nv of this.nodeViews) {
-      nv.texture.destroy(true);
-      if (nv.macroTexture !== nv.texture) {
-        nv.macroTexture.destroy(true);
-      }
+      this.destroyNodeViewTextures(nv);
     }
     if (this.mounted) {
       this.app.destroy(true, { children: true });
@@ -434,8 +452,8 @@ export class BlackboxCanvas {
         if (updated) {
           nv.node = updated;
           nv.container.position.set(updated.x, updated.y);
-          nv.sprite.width = updated.width;
-          nv.sprite.height = updated.height;
+          nv.macroSprite.width = updated.width;
+          nv.macroSprite.height = updated.height;
         }
       }
       this.applyHighlightState();
@@ -472,12 +490,13 @@ export class BlackboxCanvas {
       return;
     }
 
+    const palette = getCanvasPalette(this.theme);
     const labelStyle = new TextStyle({
       fontFamily: CODE_FONT,
       fontSize: 12.5,
       fontWeight: '500',
       letterSpacing: 0,
-      fill: 0x85858b,
+      fill: palette.sectionLabelNum,
     });
 
     for (const s of this.layout.sections) {
@@ -485,15 +504,15 @@ export class BlackboxCanvas {
       if (s.style === 'zone') {
         const depth = s.depth ?? 0;
         const fillAlpha = Math.min(0.045, 0.014 + depth * 0.012);
-        const strokeColor = depth === 0 ? 0x2c2c38 : depth === 1 ? 0x252530 : 0x202028;
+        const strokeColor = palette.sectionZoneStroke[Math.min(depth, palette.sectionZoneStroke.length - 1)];
         g.roundRect(s.x, s.y, s.width, s.height, Math.max(8, 14 - depth * 2));
-        g.fill({ color: 0xffffff, alpha: fillAlpha });
+        g.fill({ color: palette.sectionZoneFillNum, alpha: fillAlpha });
         g.stroke({ color: strokeColor, width: depth === 0 ? 1.25 : 1 });
       } else {
         // Subtle column underline header for Flow mode (zero noisy boxes!)
         g.moveTo(s.x + 28, s.y + 30);
         g.lineTo(s.x + s.width - 28, s.y + 30);
-        g.stroke({ color: 0x22222b, width: 1 });
+        g.stroke({ color: palette.sectionHeaderRuleNum, width: 1 });
       }
       this.sectionLayer.addChild(g);
 
@@ -511,11 +530,11 @@ export class BlackboxCanvas {
         const by = s.y + 10;
         const btn = new Graphics();
         btn.roundRect(0, 0, btnSize, btnSize, 5);
-        btn.fill({ color: 0x232325, alpha: 0.9 });
-        btn.stroke({ color: 0x3a3a42, width: 1 });
+        btn.fill({ color: palette.sectionBtnFillNum, alpha: 0.9 });
+        btn.stroke({ color: palette.sectionBtnStrokeNum, width: 1 });
         btn.moveTo(6, btnSize / 2);
         btn.lineTo(btnSize - 6, btnSize / 2);
-        btn.stroke({ color: 0xa1a1a6, width: 1.5 });
+        btn.stroke({ color: palette.sectionBtnIconNum, width: 1.5 });
         btn.position.set(bx, by);
         btn.eventMode = 'static';
         btn.cursor = 'pointer';
@@ -586,16 +605,18 @@ export class BlackboxCanvas {
     if (!this.mounted) {
       return null;
     }
+    const prevBgColor = this.app.renderer.background.color;
     try {
-      const bg = this.theme === 'light' ? 0xf4f4f5 : 0x0f0f10;
-      this.app.renderer.background.color = bg;
+      this.app.renderer.background.color = getCanvasPalette(this.theme).bgDeepNum;
       this.app.renderer.background.alpha = 1;
       this.app.renderer.render(this.app.stage);
       const dataUrl = this.app.canvas.toDataURL('image/png');
+      this.app.renderer.background.color = prevBgColor;
       this.app.renderer.background.alpha = 0;
       this.app.renderer.render(this.app.stage);
       return dataUrl;
     } catch {
+      this.app.renderer.background.color = prevBgColor;
       this.app.renderer.background.alpha = 0;
       return null;
     }
@@ -782,7 +803,7 @@ export class BlackboxCanvas {
     const availW = Math.max(160, viewW - padX * 2);
     const availH = Math.max(160, viewH - padTop - padBottom);
     const targetZoom = Math.max(
-      MIN_ZOOM,
+      this.getMinZoom(),
       Math.min(1.05, Math.min(availW / contentW, availH / contentH))
     );
     const targetX = (viewW - contentW * targetZoom) / 2 - minX * targetZoom;
@@ -797,7 +818,7 @@ export class BlackboxCanvas {
     const cy = viewH / 2;
     const worldBeforeX = (cx - this.world.position.x) / this.zoom;
     const worldBeforeY = (cy - this.world.position.y) / this.zoom;
-    const nextZoom = Math.max(MIN_ZOOM, Math.min(this.maxZoom, this.zoom * factor));
+    const nextZoom = Math.max(this.getMinZoom(), Math.min(this.maxZoom, this.zoom * factor));
     const targetX = cx - worldBeforeX * nextZoom;
     const targetY = cy - worldBeforeY * nextZoom;
     this.animateCameraTo(targetX, targetY, nextZoom, 140);
@@ -823,7 +844,43 @@ export class BlackboxCanvas {
   }
 
   public setScrollCardWithoutShift(enabled: boolean): void {
+    if (this.scrollCardWithoutShift === enabled) {
+      return;
+    }
     this.scrollCardWithoutShift = enabled;
+    if (this.maxCardLines !== null) {
+      for (const nv of this.nodeViews) {
+        if (!nv.node.isFolder && nv.detailTextures.length > 0) {
+          this.rebakeSingleNode(nv.node.data.file.relativePath);
+        }
+      }
+    }
+  }
+
+  public setMaxCardLines(limit: number | null): void {
+    const normalized =
+      limit !== null && Number.isFinite(limit) && limit > 0
+        ? Math.max(10, Math.min(5000, Math.round(limit)))
+        : null;
+    if (this.maxCardLines === normalized) {
+      return;
+    }
+    this.maxCardLines = normalized;
+    if (normalized === null) {
+      this.scrollOffsets.clear();
+    }
+    this.hoverLineLayer.clear();
+    this.hoveredLine = null;
+    if (this.rawNodes.length === 0) {
+      return;
+    }
+    this.reflowPreservingTextures();
+    for (const nv of this.nodeViews) {
+      if (!nv.node.isFolder) {
+        this.rebakeSingleNode(nv.node.data.file.relativePath);
+      }
+    }
+    this.cullViewport();
   }
 
   public setShowLenses(enabled: boolean): void {
@@ -925,6 +982,7 @@ export class BlackboxCanvas {
     if (!src) {
       return;
     }
+    const lineCap = this.maxCardLines ?? Number.MAX_SAFE_INTEGER;
     const srcView = this.nodeViewByPath.get(this.lspOverlay.sourcePath);
     const srcY = srcView && srcView.sourceLineToVisualRow.has(this.lspOverlay.sourceLine)
       ? Math.min(
@@ -933,7 +991,7 @@ export class BlackboxCanvas {
         )
       : Math.min(
           src.y + src.height - CARD_FOOTER_HEIGHT - 8,
-          src.y + CARD_HEADER_HEIGHT + CARD_PAD_Y + (Math.min(this.lspOverlay.sourceLine, MAX_PREVIEW_LINES) - 0.5) * CARD_LINE_HEIGHT
+          src.y + CARD_HEADER_HEIGHT + CARD_PAD_Y + (Math.min(this.lspOverlay.sourceLine, lineCap) - 0.5) * CARD_LINE_HEIGHT
         );
 
     for (const link of this.lspOverlay.links) {
@@ -949,7 +1007,7 @@ export class BlackboxCanvas {
           )
         : Math.min(
             dst.y + dst.height - CARD_FOOTER_HEIGHT - 8,
-            dst.y + CARD_HEADER_HEIGHT + CARD_PAD_Y + (Math.min(link.targetLine, MAX_PREVIEW_LINES) - 0.5) * CARD_LINE_HEIGHT
+            dst.y + CARD_HEADER_HEIGHT + CARD_PAD_Y + (Math.min(link.targetLine, lineCap) - 0.5) * CARD_LINE_HEIGHT
           );
       const goingRight = dst.x + dst.width / 2 >= src.x + src.width / 2;
       const x1 = goingRight ? src.x + src.width : src.x;
@@ -957,7 +1015,8 @@ export class BlackboxCanvas {
       const curve = Math.max(60, Math.abs(x2 - x1) * 0.45);
       const cx1 = goingRight ? x1 + curve : x1 - curve;
       const cx2 = goingRight ? x2 - curve : x2 + curve;
-      const color = link.kind === 'definition' ? 0x4cc38a : 0xa78bfa;
+      const palette = getCanvasPalette(this.theme);
+      const color = link.kind === 'definition' ? palette.positiveNum : palette.incomingNum;
 
       // Dashed bezier wire rendered via sampled segments
       const steps = 18;
@@ -997,8 +1056,8 @@ export class BlackboxCanvas {
       if (updated) {
         nv.node = updated;
         nv.container.position.set(updated.x, updated.y);
-        nv.sprite.width = updated.width;
-        nv.sprite.height = updated.height;
+        nv.macroSprite.width = updated.width;
+        nv.macroSprite.height = updated.height;
       }
     }
     this.applyHighlightState();
@@ -1067,6 +1126,7 @@ export class BlackboxCanvas {
       tracedPaths: this.tracedPaths,
       searchMatchPaths,
       selectedPath: this.selectedPath,
+      theme: this.theme,
     });
   }
 
@@ -1123,7 +1183,7 @@ export class BlackboxCanvas {
       if (nv) {
         const lines = content.split('\n');
         nv.node.data.file.lineCount = lines.length;
-        nv.node.data.previewLines = lines.slice(0, 400).map((l) => {
+        nv.node.data.previewLines = lines.slice(0, 10_000).map((l) => {
           const expanded = l.replace(/\t/g, '  ');
           return expanded.length > 140 ? expanded.slice(0, 140) : expanded;
         });
@@ -1155,6 +1215,13 @@ export class BlackboxCanvas {
       return;
     }
     this.selectedPath = relativePath;
+    if (relativePath) {
+      const nv = this.nodeViewByPath.get(relativePath);
+      if (nv) {
+        // Bring selected node to the front of nodeLayer
+        this.nodeLayer.addChild(nv.container);
+      }
+    }
     this.applyHighlightState();
     this.redrawEdges();
     this.emitMinimap();
@@ -1226,39 +1293,92 @@ export class BlackboxCanvas {
     this.emitMinimap();
   }
 
-  private rebakeSingleNode(relativePath: string): void {
-    const nv = this.nodeViewByPath.get(relativePath);
-    if (!nv || nv.node.isFolder) {
+  private ensureDetailTextures(nv: NodeView, dprOverride?: number): void {
+    if (nv.node.isFolder || this.layoutMode === 'treemap') {
       return;
     }
-    const target = this.desiredRasterScale(nv.node.width, nv.node.height);
-    const isTreemap = this.layoutMode === 'treemap';
-    const baked = isTreemap
-      ? {
-          texture: this.renderTreemapTileTexture(nv.node, target),
-          codeTop: nv.node.height,
-          visualRowLines: [] as number[],
-          sourceLineToVisualRow: new Map<number, number>(),
-        }
-      : this.renderCardTexture(nv.node, target);
-    const nextMacro = isTreemap ? baked.texture : this.renderMacroTileTexture(nv.node);
-    const useMacro = !isTreemap && this.currentTier === 'MACRO';
-    const oldTex = nv.texture;
-    const oldMacro = nv.macroTexture;
-    nv.sprite.texture = useMacro ? nextMacro : baked.texture;
-    nv.sprite.width = nv.node.width;
-    nv.sprite.height = nv.node.height;
-    oldTex.destroy(true);
-    if (oldMacro !== oldTex) {
-      oldMacro.destroy(true);
+    const target = dprOverride ?? this.desiredRasterScale(nv.node.width, nv.node.height);
+    const baked = this.renderCardTiles(nv.node, target);
+    this.destroyDetailTextures(nv);
+    for (const tile of baked.tiles) {
+      const sp = new Sprite(tile.texture);
+      sp.position.set(0, tile.y);
+      sp.width = nv.node.width;
+      sp.height = tile.height;
+      nv.detailContainer.addChild(sp);
+      nv.detailSprites.push(sp);
+      nv.detailTextures.push(tile.texture);
     }
-    nv.texture = baked.texture;
-    nv.macroTexture = nextMacro;
     nv.rasterScale = target;
-    nv.showingMacro = useMacro;
+    nv.detailDirty = false;
     nv.codeTop = baked.codeTop;
     nv.visualRowLines = baked.visualRowLines;
     nv.sourceLineToVisualRow = baked.sourceLineToVisualRow;
+  }
+
+  private rebakeSingleNode(relativePath: string): void {
+    const nv = this.nodeViewByPath.get(relativePath);
+    if (!nv) {
+      return;
+    }
+    if (nv.node.isFolder) {
+      const folderTex = this.renderCollapsedFolderTexture(nv.node, 2);
+      const oldMacro = nv.macroTexture;
+      nv.macroSprite.texture = folderTex;
+      nv.macroSprite.width = nv.node.width;
+      nv.macroSprite.height = nv.node.height;
+      nv.macroSprite.visible = true;
+      nv.detailContainer.visible = false;
+      oldMacro.destroy(true);
+      nv.macroTexture = folderTex;
+      nv.detailDirty = false;
+      return;
+    }
+    const isTreemap = this.layoutMode === 'treemap';
+    if (isTreemap) {
+      const target = Math.min(
+        this.desiredRasterScale(nv.node.width, nv.node.height),
+        4096 / Math.max(1, nv.node.width),
+        4096 / Math.max(1, nv.node.height)
+      );
+      const treemapTex = this.renderTreemapTileTexture(nv.node, target);
+      const oldMacro = nv.macroTexture;
+      this.destroyDetailTextures(nv);
+      nv.macroSprite.texture = treemapTex;
+      nv.macroSprite.width = nv.node.width;
+      nv.macroSprite.height = nv.node.height;
+      nv.macroSprite.visible = true;
+      nv.detailContainer.visible = false;
+      oldMacro.destroy(true);
+      nv.macroTexture = treemapTex;
+      nv.rasterScale = target;
+      nv.detailDirty = false;
+      nv.showingMacro = false;
+      nv.codeTop = nv.node.height;
+      nv.visualRowLines = [];
+      nv.sourceLineToVisualRow = new Map();
+      return;
+    }
+
+    const nextMacro = this.renderMacroTileTexture(nv.node);
+    const oldMacro = nv.macroTexture;
+    nv.macroSprite.texture = nextMacro;
+    nv.macroSprite.width = nv.node.width;
+    nv.macroSprite.height = nv.node.height;
+    oldMacro.destroy(true);
+    nv.macroTexture = nextMacro;
+
+    this.destroyDetailTextures(nv);
+    const useMacro = this.currentTier === 'MACRO';
+    nv.showingMacro = useMacro;
+    if (!useMacro && nv.container.visible) {
+      this.ensureDetailTextures(nv);
+      nv.macroSprite.visible = false;
+      nv.detailContainer.visible = true;
+    } else {
+      nv.macroSprite.visible = true;
+      nv.detailContainer.visible = false;
+    }
   }
 
   public getNodeScreenRect(relativePath: string): ScreenRect | null {
@@ -1299,12 +1419,15 @@ export class BlackboxCanvas {
     const availW = Math.max(200, viewW - padX * 2);
     const availH = Math.max(200, viewH - padTop - padBottom);
 
-    const targetZoom = Math.max(
-      MIN_ZOOM,
-      Math.min(this.maxZoom, 2.2, Math.min(availW / node.width, availH / node.height))
-    );
+    const fitZoom = Math.min(availW / Math.max(1, node.width), availH / Math.max(1, node.height));
+    const isTallCard = fitZoom < 0.7 && node.height > node.width * 1.4;
+    const targetZoom = isTallCard
+      ? Math.max(this.getMinZoom(), Math.min(this.maxZoom, 1.25, availW / (node.width * 1.15)))
+      : Math.max(this.getMinZoom(), Math.min(this.maxZoom, 2.2, fitZoom));
     const targetX = viewW / 2 - (node.x + node.width / 2) * targetZoom;
-    const targetY = padTop + (availH - node.height * targetZoom) / 2 - node.y * targetZoom;
+    const targetY = isTallCard
+      ? padTop + 12 - node.y * targetZoom
+      : padTop + (availH - node.height * targetZoom) / 2 - node.y * targetZoom;
 
     this.animateCameraTo(targetX, targetY, targetZoom, 220);
     return {
@@ -1380,11 +1503,42 @@ export class BlackboxCanvas {
     if (!node) {
       return;
     }
+    if (!this.savedCamera) {
+      this.savedCamera = {
+        x: this.world.position.x,
+        y: this.world.position.y,
+        zoom: this.zoom,
+      };
+    }
+    const nv = this.nodeViewByPath.get(relativePath);
+    if (nv) {
+      // Ensure the focused node is drawn in front of overlapping neighbors
+      this.nodeLayer.addChild(nv.container);
+    }
     const viewW = this.host.clientWidth || 800;
     const viewH = this.host.clientHeight || 600;
-    const targetZoom = Math.max(0.95, this.zoom);
-    const targetX = viewW / 2 - (node.x + node.width / 2) * targetZoom;
-    const targetY = viewH / 2 - (node.y + Math.min(node.height / 2, 220)) * targetZoom;
+    const padTop = 76;
+    const padBottom = 64;
+    const padLeft = 48;
+    let padRight = 48;
+    const inspector = document.querySelector<HTMLElement>('.inspector');
+    if (inspector && !inspector.classList.contains('hidden')) {
+      const inspRect = inspector.getBoundingClientRect();
+      if (inspRect.width > 0 && inspRect.width < viewW * 0.75) {
+        padRight = inspRect.width + 12 + 32;
+      }
+    }
+    const availW = Math.max(200, viewW - padLeft - padRight);
+    const availH = Math.max(200, viewH - padTop - padBottom);
+    const fitZoom = Math.min(availW / Math.max(1, node.width), availH / Math.max(1, node.height));
+    const isTallCard = fitZoom < 0.7 && node.height > node.width * 1.4;
+    const targetZoom = isTallCard
+      ? Math.max(this.getMinZoom(), Math.min(this.maxZoom, 1.15, availW / (node.width * 1.15)))
+      : Math.max(this.getMinZoom(), Math.min(this.maxZoom, 1.65, fitZoom));
+    const targetX = padLeft + (availW - node.width * targetZoom) / 2 - node.x * targetZoom;
+    const targetY = isTallCard
+      ? padTop + 12 - node.y * targetZoom
+      : padTop + (availH - node.height * targetZoom) / 2 - node.y * targetZoom;
     this.animateCameraTo(targetX, targetY, targetZoom, 260);
   }
 
@@ -1415,7 +1569,7 @@ export class BlackboxCanvas {
     const availW = Math.max(100, viewW - pad * 2);
     const availH = Math.max(100, viewH - padTop - pad);
     const targetZoom = Math.max(
-      MIN_ZOOM,
+      this.getMinZoom(),
       Math.min(1.0, Math.min(availW / contentW, availH / contentH))
     );
 
@@ -1444,9 +1598,21 @@ export class BlackboxCanvas {
     if (prevTier !== this.currentTier && (prevTier === 'MACRO' || this.currentTier === 'MACRO')) {
       const useMacro = this.currentTier === 'MACRO';
       for (const nv of this.nodeViews) {
+        if (nv.node.isFolder || this.layoutMode === 'treemap') {
+          continue;
+        }
         if (nv.showingMacro !== useMacro) {
-          nv.sprite.texture = useMacro ? nv.macroTexture : nv.texture;
           nv.showingMacro = useMacro;
+          if (useMacro) {
+            nv.macroSprite.visible = true;
+            nv.detailContainer.visible = false;
+          } else if (nv.container.visible) {
+            if (nv.detailDirty) {
+              this.ensureDetailTextures(nv);
+            }
+            nv.macroSprite.visible = false;
+            nv.detailContainer.visible = true;
+          }
         }
       }
     }
@@ -1471,13 +1637,13 @@ export class BlackboxCanvas {
     }, 85);
   }
 
-  private desiredRasterScale(width: number, height: number): number {
+  private desiredRasterScale(width: number, _height: number): number {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const raw = dpr * Math.max(1, this.zoom);
-    // Bucket into crisp steps (2x, 3x, 4x) and strictly cap texture size to 4096px
+    // Bucket into crisp steps (2x, 3x, 4x); vertical tiling keeps each strip <= MAX_TILE_PIXELS
     const bucketed = raw <= 2.2 ? 2 : raw <= 3.2 ? 3 : 4;
-    const maxScaleForTex = Math.min(4096 / Math.max(1, width), 4096 / Math.max(1, height));
-    return Math.min(Math.max(1.5, bucketed), maxScaleForTex);
+    const maxScaleForWidth = 4096 / Math.max(1, width);
+    return Math.min(Math.max(1.5, bucketed), maxScaleForWidth);
   }
 
   private refreshVisibleTextures(): void {
@@ -1485,19 +1651,14 @@ export class BlackboxCanvas {
       return;
     }
     for (const nv of this.nodeViews) {
-      if (!nv.container.visible || nv.showingMacro) {
+      if (!nv.container.visible || nv.showingMacro || nv.node.isFolder || this.layoutMode === 'treemap') {
         continue;
       }
       const target = this.desiredRasterScale(nv.node.width, nv.node.height);
-      if (target > nv.rasterScale + 0.25 && !nv.node.isFolder && this.layoutMode !== 'treemap') {
-        const baked = this.renderCardTexture(nv.node, target);
-        nv.sprite.texture = baked.texture;
-        nv.texture.destroy(true);
-        nv.texture = baked.texture;
-        nv.rasterScale = target;
-        nv.codeTop = baked.codeTop;
-        nv.visualRowLines = baked.visualRowLines;
-        nv.sourceLineToVisualRow = baked.sourceLineToVisualRow;
+      if (nv.detailDirty || target > nv.rasterScale + 0.25) {
+        this.ensureDetailTextures(nv, target);
+        nv.macroSprite.visible = false;
+        nv.detailContainer.visible = true;
       }
     }
   }
@@ -1519,7 +1680,7 @@ export class BlackboxCanvas {
     }
     const viewW = this.host.clientWidth || 800;
     const viewH = this.host.clientHeight || 600;
-    const margin = 200 / Math.max(0.1, this.zoom);
+    const margin = 200 / Math.max(0.02, this.zoom);
     const minX = -this.world.position.x / this.zoom - margin;
     const minY = -this.world.position.y / this.zoom - margin;
     const maxX = (viewW - this.world.position.x) / this.zoom + margin;
@@ -1529,6 +1690,10 @@ export class BlackboxCanvas {
     this.host.style.backgroundSize = `${gridStep}px ${gridStep}px`;
     this.host.style.backgroundPosition = `${this.world.position.x}px ${this.world.position.y}px`;
 
+    const shadowAlpha = getCanvasPalette(this.theme).shadowAlpha;
+    const useMacro = this.currentTier === 'MACRO';
+    const isTreemap = this.layoutMode === 'treemap';
+    let cachedDetailCards = 0;
     this.shadowLayer.clear();
     for (const nv of this.nodeViews) {
       const n = nv.node;
@@ -1537,7 +1702,42 @@ export class BlackboxCanvas {
       nv.container.visible = visible;
       if (visible) {
         this.shadowLayer.roundRect(n.x + 2, n.y + 8, n.width, n.height, CARD_RADIUS + 2);
-        this.shadowLayer.fill({ color: 0x000000, alpha: 0.42 * nv.container.alpha });
+        this.shadowLayer.fill({ color: 0x000000, alpha: shadowAlpha * nv.container.alpha });
+        if (!n.isFolder && !isTreemap) {
+          nv.showingMacro = useMacro;
+          if (useMacro) {
+            nv.macroSprite.visible = true;
+            nv.detailContainer.visible = false;
+          } else {
+            if (nv.detailDirty) {
+              this.ensureDetailTextures(nv);
+            }
+            nv.macroSprite.visible = false;
+            nv.detailContainer.visible = true;
+            for (const sp of nv.detailSprites) {
+              const ty = n.y + sp.position.y;
+              sp.visible = ty + sp.height >= minY && ty <= maxY;
+            }
+          }
+        }
+      }
+      if (nv.detailTextures.length > 0) {
+        cachedDetailCards++;
+      }
+    }
+
+    // Bound GPU VRAM on large repos by releasing detail textures of offscreen/macro cards
+    if (cachedDetailCards > MAX_CACHED_DETAIL_CARDS) {
+      for (const nv of this.nodeViews) {
+        if (cachedDetailCards <= MAX_CACHED_DETAIL_CARDS) {
+          break;
+        }
+        if (nv.detailTextures.length > 0 && (!nv.container.visible || useMacro)) {
+          this.destroyDetailTextures(nv);
+          nv.macroSprite.visible = true;
+          nv.detailContainer.visible = false;
+          cachedDetailCards--;
+        }
       }
     }
 
@@ -1572,10 +1772,7 @@ export class BlackboxCanvas {
 
   private renderScene(): void {
     for (const nv of this.nodeViews) {
-      nv.texture.destroy(true);
-      if (nv.macroTexture !== nv.texture) {
-        nv.macroTexture.destroy(true);
-      }
+      this.destroyNodeViewTextures(nv);
     }
     this.diffBadges.clear();
     this.nodeLayer.removeChildren().forEach((c) => c.destroy({ children: true }));
@@ -1604,47 +1801,50 @@ export class BlackboxCanvas {
     const { data, width, height } = node;
     const isFolder = node.isFolder === true;
     const isTreemap = !isFolder && this.layoutMode === 'treemap';
-    const rasterScale = isFolder ? 2 : this.desiredRasterScale(width, height);
-    const baked = isFolder
-      ? {
-          texture: this.renderCollapsedFolderTexture(node, rasterScale),
-          codeTop: CARD_HEADER_HEIGHT,
-          visualRowLines: [] as number[],
-          sourceLineToVisualRow: new Map<number, number>(),
-        }
+    const rasterScale = isFolder
+      ? 2
       : isTreemap
-        ? {
-            texture: this.renderTreemapTileTexture(node, rasterScale),
-            codeTop: height,
-            visualRowLines: [] as number[],
-            sourceLineToVisualRow: new Map<number, number>(),
-          }
-        : this.renderCardTexture(node, rasterScale);
-    const macroTexture = isFolder || isTreemap ? baked.texture : this.renderMacroTileTexture(node);
+        ? Math.min(
+            this.desiredRasterScale(width, height),
+            4096 / Math.max(1, width),
+            4096 / Math.max(1, height)
+          )
+        : this.desiredRasterScale(width, height);
+    const macroTexture = isFolder
+      ? this.renderCollapsedFolderTexture(node, rasterScale)
+      : isTreemap
+        ? this.renderTreemapTileTexture(node, rasterScale)
+        : this.renderMacroTileTexture(node);
     const showingMacro = !isFolder && !isTreemap && this.currentTier === 'MACRO';
-    const sprite = new Sprite(showingMacro ? macroTexture : baked.texture);
-    sprite.width = width;
-    sprite.height = height;
+    const macroSprite = new Sprite(macroTexture);
+    macroSprite.width = width;
+    macroSprite.height = height;
+
+    const detailContainer = new Container();
+    detailContainer.visible = false;
 
     const border = new Graphics();
     const container = new Container();
     container.position.set(node.x, node.y);
     container.eventMode = 'static';
     container.cursor = 'pointer';
-    container.addChild(sprite, border);
+    container.addChild(macroSprite, detailContainer, border);
 
     const view: NodeView = {
       node,
       container,
-      sprite,
+      macroSprite,
+      detailContainer,
+      detailSprites: [],
+      detailTextures: [],
       border,
-      texture: baked.texture,
       macroTexture,
       rasterScale,
+      detailDirty: !isFolder && !isTreemap,
       showingMacro,
-      codeTop: baked.codeTop,
-      visualRowLines: baked.visualRowLines,
-      sourceLineToVisualRow: baked.sourceLineToVisualRow,
+      codeTop: isTreemap ? height : CARD_HEADER_HEIGHT,
+      visualRowLines: [],
+      sourceLineToVisualRow: new Map(),
     };
     this.drawBorder(view, false, false, false);
 
@@ -1779,6 +1979,7 @@ export class BlackboxCanvas {
         }
       } else if (!node.isFolder) {
         this.setSelectedPath(data.file.relativePath);
+        this.focusNode(data.file.relativePath);
       }
     });
 
@@ -1807,23 +2008,24 @@ export class BlackboxCanvas {
     const ctx = offscreen.getContext('2d')!;
     ctx.scale(dpr, dpr);
 
+    const pal = getCanvasPalette(this.theme);
     ctx.save();
     roundRectPath(ctx, 0, 0, width, height, CARD_RADIUS);
     ctx.clip();
 
-    ctx.fillStyle = '#19191b';
+    ctx.fillStyle = pal.cardChrome;
     ctx.fillRect(0, 0, width, height);
 
-    ctx.fillStyle = '#232325';
+    ctx.fillStyle = pal.cardRaised;
     ctx.fillRect(0, 0, width, 44);
-    ctx.strokeStyle = 'rgba(237, 237, 237, 0.08)';
+    ctx.strokeStyle = pal.hairline;
     ctx.beginPath();
     ctx.moveTo(0, 44.5);
     ctx.lineTo(width, 44.5);
     ctx.stroke();
 
     // Clean flat folder glyph
-    ctx.fillStyle = '#a1a1a6';
+    ctx.fillStyle = pal.textSecondary;
     ctx.beginPath();
     ctx.moveTo(16, 15);
     ctx.lineTo(24, 15);
@@ -1836,18 +2038,18 @@ export class BlackboxCanvas {
 
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillStyle = '#ededed';
+    ctx.fillStyle = pal.textPrimary;
     ctx.font = '600 14px ui-sans-serif, system-ui, -apple-system, sans-serif';
     ctx.fillText(node.data.file.name, 46, 23);
 
     // Expand `+` hint badge on right
     const bx = width - 36;
-    ctx.fillStyle = '#141415';
+    ctx.fillStyle = pal.cardBody;
     roundRectPath(ctx, bx, 11, 22, 22, 5);
     ctx.fill();
-    ctx.strokeStyle = 'rgba(237, 237, 237, 0.14)';
+    ctx.strokeStyle = pal.hairlineStrong;
     ctx.stroke();
-    ctx.strokeStyle = '#ededed';
+    ctx.strokeStyle = pal.textPrimary;
     ctx.lineWidth = 1.5;
     ctx.beginPath();
     ctx.moveTo(bx + 6, 22);
@@ -1867,11 +2069,11 @@ export class BlackboxCanvas {
     if (cyc > 0) {
       parts.push(`${cyc} cycle`);
     }
-    ctx.fillStyle = '#a1a1a6';
+    ctx.fillStyle = pal.textSecondary;
     ctx.font = `400 12px ${CODE_FONT}`;
     ctx.fillText(parts.join('  ·  '), 16, 72);
 
-    ctx.fillStyle = '#85858b';
+    ctx.fillStyle = pal.textMuted;
     ctx.font = '400 11px ui-sans-serif, system-ui, -apple-system, sans-serif';
     ctx.fillText('Double-click to expand folder', 16, 98);
 
@@ -1890,44 +2092,57 @@ export class BlackboxCanvas {
    */
   private renderTreemapTileTexture(node: LayoutNode, dpr: number): Texture {
     const { data, width, height } = node;
+    const safeDpr = Math.min(
+      dpr,
+      4096 / Math.max(1, width),
+      4096 / Math.max(1, height)
+    );
     const offscreen = document.createElement('canvas');
-    offscreen.width = Math.round(width * dpr);
-    offscreen.height = Math.round(height * dpr);
+    offscreen.width = Math.max(1, Math.round(width * safeDpr));
+    offscreen.height = Math.max(1, Math.round(height * safeDpr));
     const ctx = offscreen.getContext('2d')!;
-    ctx.scale(dpr, dpr);
+    ctx.scale(offscreen.width / Math.max(1, width), offscreen.height / Math.max(1, height));
 
     ctx.save();
     roundRectPath(ctx, 0, 0, width, height, CARD_RADIUS);
     ctx.clip();
 
+    const pal = getCanvasPalette(this.theme);
     const diag = this.diagnosticsByFile.get(data.file.relativePath);
     const hasErr = (diag?.errorCount ?? 0) > 0;
     const routes = this.routesByFile.get(data.file.relativePath) ?? [];
     const noteText = this.notesByFile.get(data.file.relativePath);
-    const accentHex = `#${(ROLE_ACCENTS[data.file.category] ?? 0x52525b).toString(16).padStart(6, '0')}`;
+    const accentHex = hexNumToCss(getRoleAccent(data.file.category, this.theme));
     const tintHex = hasErr
-      ? '#e5484d'
+      ? pal.negative
       : data.inCycle
-        ? '#f43f5e'
+        ? pal.cycle
         : this.heatmapMode && data.churnCount > 0
           ? data.churnCount >= 6
-            ? '#ef4444'
+            ? pal.heatHigh
             : data.churnCount >= 3
-              ? '#f59e0b'
-              : '#38bdf8'
+              ? pal.heatMed
+              : pal.heatLow
           : accentHex;
 
-    // Subtle dark-mode surface with soft role/status wash
-    ctx.fillStyle = '#141416';
+    // Theme-aware surface with soft role/status wash
+    ctx.fillStyle = pal.cardBody;
     ctx.fillRect(0, 0, width, height);
     ctx.fillStyle = tintHex;
-    ctx.globalAlpha = this.heatmapMode && data.churnCount > 0 ? 0.16 : 0.08;
+    ctx.globalAlpha =
+      this.heatmapMode && data.churnCount > 0
+        ? this.theme === 'light'
+          ? 0.14
+          : 0.18
+        : this.theme === 'light'
+          ? 0.08
+          : 0.11;
     ctx.fillRect(0, 0, width, height);
     ctx.globalAlpha = 1;
 
     // Crisp 3px top accent strip
     ctx.fillStyle = tintHex;
-    ctx.globalAlpha = 0.85;
+    ctx.globalAlpha = 0.88;
     ctx.fillRect(0, 0, width, 3);
     ctx.globalAlpha = 1;
 
@@ -1938,20 +2153,20 @@ export class BlackboxCanvas {
 
     // Top row: language icon + role pill (right-aligned when space permits)
     const iconSize = isTiny ? 16 : width > 320 && height > 150 ? 28 : 22;
-    drawLanguageIcon(ctx, data.file.language, padX, padY, iconSize);
+    drawLanguageIcon(ctx, data.file.language, padX, padY, iconSize, this.theme);
 
     const roleText = ROLE_LABELS[data.file.category];
     ctx.font = `600 9.5px ${CODE_FONT}`;
     const roleW = ctx.measureText(roleText).width + 12;
     if (width >= 150) {
       const rx = width - padX - roleW;
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.05)';
+      ctx.fillStyle = pal.pillBg;
       roundRectPath(ctx, rx, padY + 1, roleW, 18, 4);
       ctx.fill();
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
+      ctx.strokeStyle = pal.pillBorder;
       ctx.lineWidth = 1;
       ctx.stroke();
-      ctx.fillStyle = '#a1a1aa';
+      ctx.fillStyle = pal.pillText;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(roleText, rx + roleW / 2, padY + 10);
@@ -1962,13 +2177,13 @@ export class BlackboxCanvas {
     const titleSize = width > 380 && height > 200 ? 18 : width > 240 && height > 130 ? 15 : 13;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
-    ctx.fillStyle = '#f4f4f5';
+    ctx.fillStyle = pal.textPrimary;
     ctx.font = `600 ${titleSize}px ui-sans-serif, system-ui, -apple-system, sans-serif`;
     ctx.fillText(truncateCanvasText(ctx, data.file.name, innerW), padX, titleY);
 
     let cursorY = titleY + titleSize + 5;
     if (height >= 115) {
-      ctx.fillStyle = '#85858b';
+      ctx.fillStyle = pal.textMuted;
       ctx.font = `400 10.5px ${CODE_FONT}`;
       ctx.fillText(truncateCanvasTextStart(ctx, data.file.directory ? `${data.file.directory}/` : '/', innerW), padX, cursorY);
       cursorY += 18;
@@ -1976,7 +2191,7 @@ export class BlackboxCanvas {
 
     // Optional wrapped summary on roomy tiles
     if (data.summary && height >= 165 && width >= 220) {
-      ctx.fillStyle = '#a1a1a6';
+      ctx.fillStyle = pal.textSecondary;
       ctx.font = '400 11.5px ui-sans-serif, system-ui, -apple-system, sans-serif';
       const maxChars = Math.max(24, Math.floor(innerW / 6.3));
       const sumLines = wrapCodeLine(data.summary, maxChars).slice(0, height >= 260 ? 3 : 2);
@@ -1987,6 +2202,82 @@ export class BlackboxCanvas {
         ctx.fillText(truncateCanvasText(ctx, sl.trim(), innerW), padX, cursorY + 4);
         cursorY += 16;
       }
+      cursorY += 6;
+    }
+
+    // Syntax-highlighted code preview (or symbol outline fallback) inside roomy Map tiles
+    const contentTop = cursorY + 6;
+    const contentBottom = height - 40;
+    const availContentH = contentBottom - contentTop;
+    if (availContentH >= 40 && width >= 220) {
+      // Subtle divider between header/summary and code area
+      ctx.strokeStyle = pal.hairline;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(padX, contentTop + 0.5);
+      ctx.lineTo(width - padX, contentTop + 0.5);
+      ctx.stroke();
+
+      const fontSize = width >= 560 && availContentH >= 240 ? 11 : 9.8;
+      const lineH = Math.round(fontSize * 1.42);
+      const maxRows = Math.max(1, Math.floor((availContentH - 10) / lineH));
+      const gutterW = width >= 360 ? 38 : 28;
+      const codeX = padX + gutterW + 10;
+      const maxCodeX = width - padX;
+
+      ctx.font = `400 ${fontSize}px ${CODE_FONT}`;
+      ctx.textBaseline = 'top';
+
+      if (data.previewLines.length > 0) {
+        const totalLines = data.previewLines.length;
+        const rowsToDraw = Math.min(maxRows, totalLines);
+        for (let r = 0; r < rowsToDraw; r++) {
+          const y = contentTop + 8 + r * lineH;
+          ctx.fillStyle = pal.textGutter;
+          ctx.textAlign = 'right';
+          ctx.fillText(String(r + 1), padX + gutterW, y);
+
+          ctx.textAlign = 'left';
+          let x = codeX;
+          for (const tok of tokenizeLine(data.previewLines[r], data.file.language, this.theme)) {
+            if (x >= maxCodeX) {
+              break;
+            }
+            ctx.fillStyle = tok.color;
+            ctx.fillText(tok.text, x, y);
+            x += ctx.measureText(tok.text).width;
+          }
+        }
+
+        if (totalLines > rowsToDraw) {
+          const remaining = totalLines - rowsToDraw;
+          const fadeH = Math.min(34, availContentH * 0.35);
+          const grad = ctx.createLinearGradient(0, contentBottom - fadeH, 0, contentBottom);
+          grad.addColorStop(0, pal.fadeStopZero);
+          grad.addColorStop(1, pal.fadeStopFull);
+          ctx.fillStyle = grad;
+          ctx.fillRect(padX, contentBottom - fadeH, innerW, fadeH);
+
+          ctx.fillStyle = pal.textGutterFade;
+          ctx.font = `500 9.5px ${CODE_FONT}`;
+          ctx.textAlign = 'right';
+          ctx.textBaseline = 'bottom';
+          ctx.fillText(`↓ ${remaining} more lines`, width - padX, contentBottom - 4);
+        }
+      } else if (data.symbols.length > 0) {
+        const rowsToDraw = Math.min(maxRows, data.symbols.length);
+        for (let r = 0; r < rowsToDraw; r++) {
+          const sym = data.symbols[r];
+          const y = contentTop + 8 + r * lineH;
+          ctx.fillStyle = pal.textGutter;
+          ctx.textAlign = 'right';
+          ctx.fillText(String(sym.startLine), padX + gutterW, y);
+
+          ctx.textAlign = 'left';
+          ctx.fillStyle = pal.textSecondary;
+          ctx.fillText(truncateCanvasText(ctx, `${sym.kind} ${sym.name}`, maxCodeX - codeX), codeX, y);
+        }
+      }
     }
 
     // Bottom row: line count + graph degree + health badges
@@ -1995,34 +2286,34 @@ export class BlackboxCanvas {
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
       ctx.font = `500 11px ${CODE_FONT}`;
-      ctx.fillStyle = '#ededed';
+      ctx.fillStyle = pal.textPrimary;
       const linesLabel = `${data.file.lineCount}L`;
       ctx.fillText(linesLabel, padX, footY);
       const lw = ctx.measureText(linesLabel).width;
 
-      ctx.fillStyle = '#71717a';
+      ctx.fillStyle = pal.textMuted;
       ctx.font = `400 10px ${CODE_FONT}`;
       ctx.fillText(`  ←${data.incomingCount} ${data.outgoingCount}→`, padX + lw, footY);
 
       // Right-aligned compact status pills
       const pills: { label: string; color: string; bg: string }[] = [];
       if (hasErr) {
-        pills.push({ label: `${diag!.errorCount} err`, color: '#f87171', bg: 'rgba(229,72,77,0.18)' });
+        pills.push({ label: `${diag!.errorCount} err`, color: pal.negativeText, bg: pal.negativeSoft });
       }
       if (data.inCycle) {
-        pills.push({ label: 'Cycle', color: '#fb7185', bg: 'rgba(244,63,94,0.18)' });
+        pills.push({ label: 'Cycle', color: pal.cycle, bg: pal.cycleSoft });
       }
       if (data.isUnreferenced) {
-        pills.push({ label: 'Unused', color: '#a1a1aa', bg: 'rgba(255,255,255,0.08)' });
+        pills.push({ label: 'Unused', color: pal.unusedText, bg: pal.unusedBg });
       }
       if (routes.length > 0) {
-        pills.push({ label: `${routes.length} route${routes.length > 1 ? 's' : ''}`, color: '#fbbf24', bg: 'rgba(217,119,6,0.18)' });
+        pills.push({ label: `${routes.length} route${routes.length > 1 ? 's' : ''}`, color: pal.routeText, bg: pal.routeSoft });
       }
       if (noteText) {
-        pills.push({ label: 'Note', color: '#38bdf8', bg: 'rgba(56,189,248,0.16)' });
+        pills.push({ label: 'Note', color: pal.accent, bg: pal.accentSoft });
       }
       if (data.gitStatus) {
-        pills.push({ label: data.gitStatus, color: '#4cc38a', bg: 'rgba(76,195,138,0.16)' });
+        pills.push({ label: data.gitStatus, color: pal.positive, bg: pal.positiveSoft });
       }
 
       let px = width - padX;
@@ -2049,41 +2340,42 @@ export class BlackboxCanvas {
 
   private renderMacroTileTexture(node: LayoutNode): Texture {
     const { data, width, height } = node;
-    // Macro tiles are only shown at zoom < 0.42, so rasterizing at 0.5x cuts GPU VRAM ~16x
+    // Macro tiles are only shown at zoom < 0.42; clamp height <= 2048px for huge full-file cards
     const dpr = 0.5;
     const offscreen = document.createElement('canvas');
     offscreen.width = Math.max(64, Math.round(width * dpr));
-    offscreen.height = Math.max(48, Math.round(height * dpr));
+    offscreen.height = Math.min(MAX_TILE_PIXELS, Math.max(48, Math.round(height * dpr)));
     const ctx = offscreen.getContext('2d')!;
     ctx.scale(offscreen.width / Math.max(1, width), offscreen.height / Math.max(1, height));
 
+    const pal = getCanvasPalette(this.theme);
     ctx.save();
     roundRectPath(ctx, 0, 0, width, height, CARD_RADIUS);
     ctx.clip();
 
-    ctx.fillStyle = '#19191b';
+    ctx.fillStyle = pal.cardChrome;
     ctx.fillRect(0, 0, width, height);
 
-    const accentHex = `#${(ROLE_ACCENTS[data.file.category] ?? 0x52525b).toString(16).padStart(6, '0')}`;
+    const accentHex = hexNumToCss(getRoleAccent(data.file.category, this.theme));
     ctx.fillStyle = accentHex;
-    ctx.globalAlpha = 0.72;
+    ctx.globalAlpha = 0.78;
     ctx.fillRect(0, 0, width, 10);
     ctx.globalAlpha = 1;
 
     const centerY = height / 2;
-    drawLanguageIcon(ctx, data.file.language, 24, Math.max(20, centerY - 46), 44);
+    drawLanguageIcon(ctx, data.file.language, 24, Math.max(20, centerY - 46), 44, this.theme);
 
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
     const fileName =
       data.file.name.length > 20 ? `${data.file.name.slice(0, 18)}…` : data.file.name;
-    ctx.fillStyle = '#ededed';
+    ctx.fillStyle = pal.textPrimary;
     ctx.font = '600 32px ui-sans-serif, system-ui, -apple-system, sans-serif';
     ctx.fillText(fileName, 82, Math.max(36, centerY - 24));
 
     const parentDir = data.file.directory ? `${data.file.directory}/` : '/';
     const dirShort = parentDir.length > 34 ? `…${parentDir.slice(-32)}` : parentDir;
-    ctx.fillStyle = '#85858b';
+    ctx.fillStyle = pal.textMuted;
     ctx.font = `400 18px ${CODE_FONT}`;
     ctx.fillText(dirShort, 82, Math.max(62, centerY + 12));
 
@@ -2100,7 +2392,7 @@ export class BlackboxCanvas {
     if (diag && diag.errorCount > 0) {
       metaParts.push(`${diag.errorCount} err`);
     }
-    ctx.fillStyle = '#a1a1a6';
+    ctx.fillStyle = pal.textSecondary;
     ctx.font = `500 17px ${CODE_FONT}`;
     ctx.fillText(metaParts.join('  ·  '), 82, Math.min(height - 22, Math.max(88, centerY + 46)));
 
@@ -2108,11 +2400,11 @@ export class BlackboxCanvas {
     return Texture.from(offscreen);
   }
 
-  private renderCardTexture(
+  private renderCardTiles(
     node: LayoutNode,
     dpr: number
   ): {
-    texture: Texture;
+    tiles: { texture: Texture; y: number; height: number }[];
     codeTop: number;
     visualRowLines: number[];
     sourceLineToVisualRow: Map<number, number>;
@@ -2120,161 +2412,66 @@ export class BlackboxCanvas {
     const { data, width, height } = node;
     const folded = this.isNodeFolded(data.file.relativePath);
     const isCompact = !folded && (width < 320 || height < 140);
-    const isLight = this.theme === 'light';
+    const pal = getCanvasPalette(this.theme);
     const visualRowLines: number[] = [];
     const sourceLineToVisualRow = new Map<number, number>();
 
-    const offscreen = document.createElement('canvas');
-    offscreen.width = Math.round(width * dpr);
-    offscreen.height = Math.round(height * dpr);
-    const ctx = offscreen.getContext('2d')!;
-    ctx.scale(dpr, dpr);
-
-    // Clip to rounded card frame
-    ctx.save();
-    roundRectPath(ctx, 0, 0, width, height, CARD_RADIUS);
-    ctx.clip();
-
-    // Body surface
-    ctx.fillStyle = isLight ? '#ffffff' : '#141415';
-    ctx.fillRect(0, 0, width, height);
-
-    // Header surface
-    ctx.fillStyle = isLight ? '#f4f4f5' : '#19191b';
-    ctx.fillRect(0, 0, width, CARD_HEADER_HEIGHT);
-
-    // Subtle top inner highlight sheen (physical elevation)
-    ctx.strokeStyle = isLight ? 'rgba(24, 24, 27, 0.06)' : 'rgba(255, 255, 255, 0.06)';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(0, 0.5);
-    ctx.lineTo(width, 0.5);
-    ctx.stroke();
-
-    // Header bottom divider
-    ctx.strokeStyle = isLight ? '#e4e4e7' : '#22222a';
-    ctx.beginPath();
-    ctx.moveTo(0, CARD_HEADER_HEIGHT + 0.5);
-    ctx.lineTo(width, CARD_HEADER_HEIGHT + 0.5);
-    ctx.stroke();
-
-    // Compact Treemap tile layout when box is narrow/short so pills never clip or overlap
     if (isCompact) {
-      drawLanguageIcon(ctx, data.file.language, 10, 10, 20);
+      const offscreen = document.createElement('canvas');
+      offscreen.width = Math.round(width * dpr);
+      offscreen.height = Math.round(height * dpr);
+      const ctx = offscreen.getContext('2d')!;
+      ctx.scale(dpr, dpr);
+      ctx.save();
+      roundRectPath(ctx, 0, 0, width, height, CARD_RADIUS);
+      ctx.clip();
+      ctx.fillStyle = pal.cardBody;
+      ctx.fillRect(0, 0, width, height);
+      ctx.fillStyle = pal.cardChrome;
+      ctx.fillRect(0, 0, width, CARD_HEADER_HEIGHT);
+      ctx.strokeStyle = pal.topSheen;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, 0.5);
+      ctx.lineTo(width, 0.5);
+      ctx.stroke();
+      ctx.strokeStyle = pal.hairline;
+      ctx.beginPath();
+      ctx.moveTo(0, CARD_HEADER_HEIGHT + 0.5);
+      ctx.lineTo(width, CARD_HEADER_HEIGHT + 0.5);
+      ctx.stroke();
+      drawLanguageIcon(ctx, data.file.language, 10, 10, 20, this.theme);
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillStyle = '#f4f4f5';
+      ctx.fillStyle = pal.textPrimary;
       ctx.font = '600 12px ui-sans-serif, system-ui, -apple-system, sans-serif';
       const maxTitleW = Math.max(40, width - 44);
       ctx.fillText(truncateCanvasText(ctx, data.file.name, maxTitleW), 36, 16);
-      ctx.fillStyle = '#63636e';
+      ctx.fillStyle = pal.textMuted;
       ctx.font = `400 9.5px ${CODE_FONT}`;
       ctx.fillText(truncateCanvasText(ctx, data.file.directory || '/', maxTitleW), 36, 30);
 
       const meta = `${ROLE_LABELS[data.file.category]} · ${data.file.lineCount}L · ←${data.incomingCount} ${data.outgoingCount}→`;
-      ctx.fillStyle = '#a1a1a6';
+      ctx.fillStyle = pal.textSecondary;
       ctx.font = `500 10px ${CODE_FONT}`;
       ctx.fillText(truncateCanvasText(ctx, meta, Math.max(40, width - 20)), 12, Math.min(height - 16, CARD_HEADER_HEIGHT + 22));
       ctx.restore();
       return {
-        texture: Texture.from(offscreen),
+        tiles: [{ texture: Texture.from(offscreen), y: 0, height }],
         codeTop: CARD_HEADER_HEIGHT,
         visualRowLines,
         sourceLineToVisualRow,
       };
     }
 
-    // Header RIGHT: flow role, diagnostic, and note pills right-to-left using measured widths
     const noteText = this.notesByFile.get(data.file.relativePath);
     const diag = this.diagnosticsByFile.get(data.file.relativePath);
     const roleText = ROLE_LABELS[data.file.category];
-    ctx.font = `700 8.5px ${CODE_FONT}`;
-    const pillW = ctx.measureText(roleText).width + 12;
-    let rightCursorX = width - 12;
-
-    const pillX = rightCursorX - pillW;
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.03)';
-    roundRectPath(ctx, pillX, 11, pillW, 18, 4);
-    ctx.fill();
-    ctx.strokeStyle = '#2d2d36';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-    ctx.fillStyle = '#a1a1aa';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(roleText, pillX + pillW / 2, 20.5);
-    rightCursorX = pillX - 6;
-
-    if (diag && (diag.errorCount > 0 || diag.warningCount > 0)) {
-      const isErr = diag.errorCount > 0;
-      const dLabel = isErr ? `● ${diag.errorCount}` : `● ${diag.warningCount}`;
-      ctx.font = `700 8.5px ${CODE_FONT}`;
-      const dw = ctx.measureText(dLabel).width + 10;
-      const dx = rightCursorX - dw;
-      ctx.fillStyle = isErr ? 'rgba(239, 68, 68, 0.16)' : 'rgba(245, 158, 11, 0.16)';
-      roundRectPath(ctx, dx, 11, dw, 18, 4);
-      ctx.fill();
-      ctx.strokeStyle = isErr ? 'rgba(239, 68, 68, 0.45)' : 'rgba(245, 158, 11, 0.45)';
-      ctx.stroke();
-      ctx.fillStyle = isErr ? '#f87171' : '#fbbf24';
-      ctx.textAlign = 'center';
-      ctx.fillText(dLabel, dx + dw / 2, 20.5);
-      rightCursorX = dx - 6;
-    }
-
-    if (noteText) {
-      const nLabel = '●NOTE';
-      ctx.font = `700 8.5px ${CODE_FONT}`;
-      const nw = ctx.measureText(nLabel).width + 8;
-      const nx = rightCursorX - nw;
-      ctx.fillStyle = '#38bdf8';
-      ctx.textAlign = 'center';
-      ctx.fillText(nLabel, nx + nw / 2, 20.5);
-      rightCursorX = nx - 6;
-    }
-
-    // Header LEFT: crisp vector language icon + filename truncated to available space
-    drawLanguageIcon(ctx, data.file.language, 11, 9, 22);
-    const maxNameW = Math.max(60, rightCursorX - 44);
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    ctx.fillStyle = isLight ? '#18181b' : '#f4f4f5';
-    ctx.font = '600 12.5px ui-sans-serif, system-ui, -apple-system, sans-serif';
-    ctx.fillText(truncateCanvasText(ctx, data.file.name, maxNameW), 41, 15.5);
-
-    const parentDir = data.file.directory ? `${data.file.directory}/` : '/';
-    ctx.fillStyle = '#63636e';
-    ctx.font = `400 9.5px ${CODE_FONT}`;
-    ctx.fillText(truncateCanvasTextStart(ctx, parentDir, maxNameW), 41, 29.5);
-
     const currentOffset = this.scrollOffsets.get(data.file.relativePath) ?? 0;
-    // Only show summary strip when scrolled past line 1 so top JSDoc isn't duplicated right below itself
     const hasSummaryBand = !folded && currentOffset > 0 && Boolean(data.summary);
     const codeTop = CARD_HEADER_HEIGHT + (hasSummaryBand ? CARD_SUMMARY_HEIGHT : 0);
-    if (hasSummaryBand && data.summary) {
-      ctx.fillStyle = '#16161a';
-      ctx.fillRect(0, CARD_HEADER_HEIGHT, width, CARD_SUMMARY_HEIGHT);
-      ctx.strokeStyle = '#1f1f27';
-      ctx.beginPath();
-      ctx.moveTo(0, codeTop + 0.5);
-      ctx.lineTo(width, codeTop + 0.5);
-      ctx.stroke();
-      ctx.fillStyle = '#85858b';
-      ctx.font = '400 9.5px ui-sans-serif, system-ui, -apple-system, sans-serif';
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(truncateCanvasText(ctx, data.summary, width - 24), 12, CARD_HEADER_HEIGHT + CARD_SUMMARY_HEIGHT / 2 + 0.5);
-    }
-
-    // Gutter divider hairline
     const codeBottom = height - CARD_FOOTER_HEIGHT;
-    ctx.strokeStyle = '#1b1b22';
-    ctx.beginPath();
-    ctx.moveTo(GUTTER_X + 0.5, codeTop);
-    ctx.lineTo(GUTTER_X + 0.5, codeBottom);
-    ctx.stroke();
 
-    // Build line highlight maps (diagnostics, live AI diffs, routes, exported symbols)
     const fileRoutes = this.routesByFile.get(data.file.relativePath) ?? [];
     const routeLineSet = new Set<number>(fileRoutes.map((r) => r.line));
     const exportLineSet = new Set<number>(
@@ -2293,88 +2490,61 @@ export class BlackboxCanvas {
       changedByLine.set(cl.line, cl.kind);
     }
 
-    // Code lines (or Outline Fold view)
-    ctx.textBaseline = 'top';
-    ctx.font = `400 10.3px ${CODE_FONT}`;
     const codeStartX = GUTTER_X + 10;
     const wrapChars = Math.max(24, Math.min(CARD_WRAP_CHARS, Math.floor((width - codeStartX - 14) / 6.2)));
+    const maxVisibleRows = Math.max(
+      1,
+      Math.floor((codeBottom - codeTop - CARD_PAD_Y) / CARD_LINE_HEIGHT)
+    );
+
+    // Precompute visible row model once across all vertical tiles
+    let totalVisualRows = 0;
+    let offset = 0;
+    let visualRows: { lineNo: number; text: string; isFirst: boolean }[] = [];
+    const foldedRows: {
+      row: number;
+      isImports: boolean;
+      lineNo: number;
+      rawSig: string;
+    }[] = [];
 
     if (folded) {
       let row = 0;
-      const maxRows = Math.floor((codeBottom - codeTop - CARD_PAD_Y) / CARD_LINE_HEIGHT);
-      if (data.imports.length > 0 && row < maxRows) {
-        const y = codeTop + CARD_PAD_Y + row * CARD_LINE_HEIGHT;
+      if (data.imports.length > 0 && row < maxVisibleRows) {
         visualRowLines.push(1);
-        ctx.fillStyle = '#52525b';
-        ctx.textAlign = 'right';
-        ctx.fillText('···', GUTTER_X - 8, y);
-        ctx.textAlign = 'left';
-        const preview = data.imports.slice(0, 3).join(', ');
-        ctx.fillStyle = '#71717a';
-        ctx.fillText(
-          truncateCanvasText(ctx, `${data.imports.length} imports (${preview}${data.imports.length > 3 ? ', …' : ''})`, width - codeStartX - 12),
-          codeStartX,
-          y
-        );
+        foldedRows.push({ row, isImports: true, lineNo: 1, rawSig: '' });
         row++;
       }
-
       for (const sym of data.symbols) {
-        if (row >= maxRows) {
+        if (row >= maxVisibleRows) {
           break;
         }
-        const y = codeTop + CARD_PAD_Y + row * CARD_LINE_HEIGHT;
         visualRowLines.push(sym.startLine);
         if (!sourceLineToVisualRow.has(sym.startLine)) {
           sourceLineToVisualRow.set(sym.startLine, row);
         }
-        const isRouteLine = routeLineSet.has(sym.startLine);
-        if (isRouteLine) {
-          ctx.fillStyle = 'rgba(217, 119, 6, 0.12)';
-          ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
-          ctx.fillStyle = '#d97706';
-          ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
-        }
-        ctx.fillStyle = isRouteLine ? '#d97706' : '#52525b';
-        ctx.textAlign = 'right';
-        ctx.fillText(String(sym.startLine), GUTTER_X - 8, y);
-        ctx.textAlign = 'left';
         const rawSig = (data.previewLines[sym.startLine - 1] ?? `${sym.kind} ${sym.name}`).trim();
-        let x = codeStartX;
-        for (const tok of tokenizeLine(rawSig, data.file.language, this.theme)) {
-          if (x > width - 14) {
-            break;
-          }
-          ctx.fillStyle = tok.color;
-          ctx.fillText(tok.text, x, y);
-          x += ctx.measureText(tok.text).width;
-        }
+        foldedRows.push({ row, isImports: false, lineNo: sym.startLine, rawSig });
         row++;
       }
     } else {
-      const totalPreview = data.previewLines.length;
-      // Compute total wrapped visual rows so cards with long wrapped lines stay fully scrollable
-      const maxVisibleRows = Math.max(
-        1,
-        Math.floor((codeBottom - codeTop - CARD_PAD_Y) / CARD_LINE_HEIGHT)
-      );
       const allWrappedRows: { lineNo: number; text: string; isFirst: boolean }[] = [];
-      for (let i = 0; i < totalPreview; i++) {
+      for (let i = 0; i < data.previewLines.length; i++) {
         const lineNo = i + 1;
         const wrapped = wrapCodeLine(data.previewLines[i], wrapChars);
         for (let w = 0; w < wrapped.length; w++) {
           allWrappedRows.push({ lineNo, text: wrapped[w], isFirst: w === 0 });
         }
       }
-      const totalVisualRows = allWrappedRows.length;
-      const offset = Math.max(
+      totalVisualRows = allWrappedRows.length;
+      offset = Math.max(
         0,
         Math.min(
           this.scrollOffsets.get(data.file.relativePath) ?? 0,
           Math.max(0, totalVisualRows - maxVisibleRows)
         )
       );
-      const visualRows = allWrappedRows.slice(offset, offset + maxVisibleRows);
+      visualRows = allWrappedRows.slice(offset, offset + maxVisibleRows);
       for (let r = 0; r < visualRows.length; r++) {
         const vr = visualRows[r];
         if (vr.isFirst && !sourceLineToVisualRow.has(vr.lineNo)) {
@@ -2382,167 +2552,361 @@ export class BlackboxCanvas {
         }
         visualRowLines.push(vr.lineNo);
       }
+    }
 
-      for (let r = 0; r < visualRows.length; r++) {
-        const vr = visualRows[r];
-        const lineNo = vr.lineNo;
-        const y = codeTop + CARD_PAD_Y + r * CARD_LINE_HEIGHT;
-        const diagSev = diagByLine.get(lineNo);
-        const changedKind = changedByLine.get(lineNo);
+    // Even CSS-pixel tile height ensures exact integer pixel boundaries at 1.5x/2x/3x/4x DPR
+    const tileCssH = Math.max(256, Math.floor(MAX_TILE_PIXELS / dpr / 2) * 2);
+    const tiles: { texture: Texture; y: number; height: number }[] = [];
+    const footerY = height - CARD_FOOTER_HEIGHT;
 
-        if (diagSev === 'error') {
-          ctx.fillStyle = 'rgba(239, 68, 68, 0.14)';
-          ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
-          ctx.fillStyle = '#ef4444';
-          ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
-        } else if (changedKind) {
-          ctx.fillStyle =
-            changedKind === 'added' ? 'rgba(16, 185, 129, 0.13)' : 'rgba(56, 189, 248, 0.12)';
-          ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
-          ctx.fillStyle = changedKind === 'added' ? '#10b981' : '#38bdf8';
-          ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
-        } else if (diagSev === 'warning') {
-          ctx.fillStyle = 'rgba(245, 158, 11, 0.1)';
-          ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
-          ctx.fillStyle = '#f59e0b';
-          ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
-        } else if (routeLineSet.has(lineNo)) {
-          ctx.fillStyle = 'rgba(217, 119, 6, 0.12)';
-          ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
-          ctx.fillStyle = '#d97706';
-          ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
-        } else if (exportLineSet.has(lineNo)) {
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.025)';
-          ctx.fillRect(GUTTER_X + 1, y - 1.5, width - GUTTER_X - 1, CARD_LINE_HEIGHT);
+    for (let tileY = 0; tileY < height; tileY += tileCssH) {
+      const tileH = Math.min(tileCssH, height - tileY);
+      const tileEnd = tileY + tileH;
+      const offscreen = document.createElement('canvas');
+      offscreen.width = Math.round(width * dpr);
+      offscreen.height = Math.max(1, Math.round(tileH * dpr));
+      const ctx = offscreen.getContext('2d')!;
+      ctx.scale(dpr, dpr);
+      ctx.translate(0, -tileY);
+
+      ctx.save();
+      roundRectPath(ctx, 0, 0, width, height, CARD_RADIUS);
+      ctx.clip();
+
+      // Body surface for this slice
+      ctx.fillStyle = pal.cardBody;
+      ctx.fillRect(0, tileY, width, tileH);
+
+      // Header surface & chrome (top tile only)
+      if (tileY < CARD_HEADER_HEIGHT + 1) {
+        ctx.fillStyle = pal.cardChrome;
+        ctx.fillRect(0, 0, width, CARD_HEADER_HEIGHT);
+
+        ctx.strokeStyle = pal.topSheen;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(0, 0.5);
+        ctx.lineTo(width, 0.5);
+        ctx.stroke();
+
+        ctx.strokeStyle = pal.hairline;
+        ctx.beginPath();
+        ctx.moveTo(0, CARD_HEADER_HEIGHT + 0.5);
+        ctx.lineTo(width, CARD_HEADER_HEIGHT + 0.5);
+        ctx.stroke();
+
+        ctx.font = `700 8.5px ${CODE_FONT}`;
+        const pillW = ctx.measureText(roleText).width + 12;
+        let rightCursorX = width - 12;
+
+        const pillX = rightCursorX - pillW;
+        ctx.fillStyle = pal.pillBg;
+        roundRectPath(ctx, pillX, 11, pillW, 18, 4);
+        ctx.fill();
+        ctx.strokeStyle = pal.pillBorder;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = pal.pillText;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(roleText, pillX + pillW / 2, 20.5);
+        rightCursorX = pillX - 6;
+
+        if (diag && (diag.errorCount > 0 || diag.warningCount > 0)) {
+          const isErr = diag.errorCount > 0;
+          const dLabel = isErr ? `● ${diag.errorCount}` : `● ${diag.warningCount}`;
+          ctx.font = `700 8.5px ${CODE_FONT}`;
+          const dw = ctx.measureText(dLabel).width + 10;
+          const dx = rightCursorX - dw;
+          ctx.fillStyle = isErr ? pal.negativeSoft : pal.warningSoft;
+          roundRectPath(ctx, dx, 11, dw, 18, 4);
+          ctx.fill();
+          ctx.strokeStyle = isErr ? pal.negativeBorder : pal.warningBorder;
+          ctx.stroke();
+          ctx.fillStyle = isErr ? pal.negativeText : pal.warningText;
+          ctx.textAlign = 'center';
+          ctx.fillText(dLabel, dx + dw / 2, 20.5);
+          rightCursorX = dx - 6;
         }
 
-        // Line number on first visual row only (wrapped continuation rows stay clean)
-        if (vr.isFirst) {
-          ctx.fillStyle =
-            diagSev === 'error'
-              ? '#f87171'
-              : changedKind === 'added'
-                ? '#34d399'
-                : routeLineSet.has(lineNo)
-                  ? '#d97706'
-                  : '#52525b';
-          ctx.textAlign = 'right';
-          ctx.fillText(String(lineNo), GUTTER_X - 8, y);
+        if (noteText) {
+          const nLabel = '● NOTE';
+          ctx.font = `700 8.5px ${CODE_FONT}`;
+          const nw = ctx.measureText(nLabel).width + 10;
+          const nx = rightCursorX - nw;
+          ctx.fillStyle = pal.accentSoft;
+          roundRectPath(ctx, nx, 11, nw, 18, 4);
+          ctx.fill();
+          ctx.strokeStyle = pal.accent;
+          ctx.globalAlpha = 0.45;
+          ctx.stroke();
+          ctx.globalAlpha = 1;
+          ctx.fillStyle = pal.accent;
+          ctx.textAlign = 'center';
+          ctx.fillText(nLabel, nx + nw / 2, 20.5);
+          rightCursorX = nx - 6;
         }
 
-        // Optional On-Card Symbol Outline ("Lenses") scope brackets
-        if (this.showLenses) {
-          const covering = data.symbols.filter(
-            (s) => lineNo >= s.startLine && lineNo <= s.endLine
-          );
-          if (covering.length > 0) {
-            const bracketColors = ['#38bdf8', '#4cc38a', '#e5a93b'];
-            for (let b = 0; b < Math.min(3, covering.length); b++) {
-              ctx.fillStyle = bracketColors[b];
-              ctx.globalAlpha = 0.55;
-              ctx.fillRect(GUTTER_X + 2 + b * 3, y - 1.5, 1.5, CARD_LINE_HEIGHT);
-              ctx.globalAlpha = 1;
+        drawLanguageIcon(ctx, data.file.language, 11, 9, 22, this.theme);
+        const maxNameW = Math.max(60, rightCursorX - 44);
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = pal.textPrimary;
+        ctx.font = '600 12.5px ui-sans-serif, system-ui, -apple-system, sans-serif';
+        ctx.fillText(truncateCanvasText(ctx, data.file.name, maxNameW), 41, 15.5);
+
+        const parentDir = data.file.directory ? `${data.file.directory}/` : '/';
+        ctx.fillStyle = pal.textMuted;
+        ctx.font = `400 9.5px ${CODE_FONT}`;
+        ctx.fillText(truncateCanvasTextStart(ctx, parentDir, maxNameW), 41, 29.5);
+      }
+
+      // Optional summary strip when scrolled past line 1
+      if (hasSummaryBand && data.summary && tileY < codeTop + 1 && tileEnd > CARD_HEADER_HEIGHT) {
+        ctx.fillStyle = pal.cardSummary;
+        ctx.fillRect(0, CARD_HEADER_HEIGHT, width, CARD_SUMMARY_HEIGHT);
+        ctx.strokeStyle = pal.hairline;
+        ctx.beginPath();
+        ctx.moveTo(0, codeTop + 0.5);
+        ctx.lineTo(width, codeTop + 0.5);
+        ctx.stroke();
+        ctx.fillStyle = pal.textSecondary;
+        ctx.font = '400 9.5px ui-sans-serif, system-ui, -apple-system, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(truncateCanvasText(ctx, data.summary, width - 24), 12, CARD_HEADER_HEIGHT + CARD_SUMMARY_HEIGHT / 2 + 0.5);
+      }
+
+      // Gutter divider hairline within this slice
+      const gutterStart = Math.max(codeTop, tileY);
+      const gutterEnd = Math.min(codeBottom, tileEnd);
+      if (gutterEnd > gutterStart) {
+        ctx.strokeStyle = pal.gutterDivider;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(GUTTER_X + 0.5, gutterStart);
+        ctx.lineTo(GUTTER_X + 0.5, gutterEnd);
+        ctx.stroke();
+      }
+
+      // Code lines (only rows intersecting this vertical tile)
+      ctx.textBaseline = 'top';
+      ctx.font = `400 10.3px ${CODE_FONT}`;
+
+      if (folded) {
+        for (const fr of foldedRows) {
+          const y = codeTop + CARD_PAD_Y + fr.row * CARD_LINE_HEIGHT;
+          if (y + CARD_LINE_HEIGHT < tileY || y > tileEnd) {
+            continue;
+          }
+          if (fr.isImports) {
+            ctx.fillStyle = pal.textGutter;
+            ctx.textAlign = 'right';
+            ctx.fillText('···', GUTTER_X - 8, y);
+            ctx.textAlign = 'left';
+            const preview = data.imports.slice(0, 3).join(', ');
+            ctx.fillStyle = pal.textMuted;
+            ctx.fillText(
+              truncateCanvasText(ctx, `${data.imports.length} imports (${preview}${data.imports.length > 3 ? ', …' : ''})`, width - codeStartX - 12),
+              codeStartX,
+              y
+            );
+          } else {
+            const isRouteLine = routeLineSet.has(fr.lineNo);
+            if (isRouteLine) {
+              ctx.fillStyle = pal.routeSoft;
+              ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
+              ctx.fillStyle = pal.route;
+              ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
+            }
+            ctx.fillStyle = isRouteLine ? pal.routeText : pal.textGutter;
+            ctx.textAlign = 'right';
+            ctx.fillText(String(fr.lineNo), GUTTER_X - 8, y);
+            ctx.textAlign = 'left';
+            let x = codeStartX;
+            for (const tok of tokenizeLine(fr.rawSig, data.file.language, this.theme)) {
+              if (x > width - 14) {
+                break;
+              }
+              ctx.fillStyle = tok.color;
+              ctx.fillText(tok.text, x, y);
+              x += ctx.measureText(tok.text).width;
             }
           }
         }
+      } else {
+        const firstRow = Math.max(0, Math.floor((tileY - codeTop - CARD_PAD_Y) / CARD_LINE_HEIGHT) - 1);
+        const lastRow = Math.min(
+          visualRows.length - 1,
+          Math.ceil((tileEnd - codeTop - CARD_PAD_Y) / CARD_LINE_HEIGHT)
+        );
+        for (let r = firstRow; r <= lastRow; r++) {
+          const vr = visualRows[r];
+          const lineNo = vr.lineNo;
+          const y = codeTop + CARD_PAD_Y + r * CARD_LINE_HEIGHT;
+          const diagSev = diagByLine.get(lineNo);
+          const changedKind = changedByLine.get(lineNo);
 
-        // Tokenized wrapped code segment
+          if (diagSev === 'error') {
+            ctx.fillStyle = pal.negativeSoft;
+            ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
+            ctx.fillStyle = pal.negative;
+            ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
+          } else if (changedKind) {
+            ctx.fillStyle =
+              changedKind === 'added' ? pal.positiveSoft : pal.accentSoft;
+            ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
+            ctx.fillStyle = changedKind === 'added' ? pal.positive : pal.accent;
+            ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
+          } else if (diagSev === 'warning') {
+            ctx.fillStyle = pal.warningSoft;
+            ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
+            ctx.fillStyle = pal.warning;
+            ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
+          } else if (routeLineSet.has(lineNo)) {
+            ctx.fillStyle = pal.routeSoft;
+            ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
+            ctx.fillStyle = pal.route;
+            ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
+          } else if (exportLineSet.has(lineNo)) {
+            ctx.fillStyle = pal.exportRowBg;
+            ctx.fillRect(GUTTER_X + 1, y - 1.5, width - GUTTER_X - 1, CARD_LINE_HEIGHT);
+          }
+
+          if (vr.isFirst) {
+            ctx.fillStyle =
+              diagSev === 'error'
+                ? pal.negativeText
+                : changedKind === 'added'
+                  ? pal.positive
+                  : changedKind === 'modified'
+                    ? pal.accent
+                    : diagSev === 'warning'
+                      ? pal.warningText
+                      : routeLineSet.has(lineNo)
+                        ? pal.routeText
+                        : pal.textGutter;
+            ctx.textAlign = 'right';
+            ctx.fillText(String(lineNo), GUTTER_X - 8, y);
+          }
+
+          if (this.showLenses) {
+            const covering = data.symbols.filter(
+              (s) => lineNo >= s.startLine && lineNo <= s.endLine
+            );
+            if (covering.length > 0) {
+              const bracketColors = pal.lensColors;
+              for (let b = 0; b < Math.min(3, covering.length); b++) {
+                ctx.fillStyle = bracketColors[b];
+                ctx.globalAlpha = 0.55;
+                ctx.fillRect(GUTTER_X + 2 + b * 3, y - 1.5, 1.5, CARD_LINE_HEIGHT);
+                ctx.globalAlpha = 1;
+              }
+            }
+          }
+
+          ctx.textAlign = 'left';
+          let x = codeStartX;
+          for (const tok of tokenizeLine(vr.text, data.file.language, this.theme)) {
+            ctx.fillStyle = tok.color;
+            ctx.fillText(tok.text, x, y);
+            x += ctx.measureText(tok.text).width;
+          }
+        }
+
+        // Bottom fade + scrollbar thumb when capped lines exceed card height
+        if (totalVisualRows > maxVisibleRows) {
+          const fadeH = 26;
+          if (tileEnd > codeBottom - fadeH && tileY < codeBottom) {
+            const grad = ctx.createLinearGradient(0, codeBottom - fadeH, 0, codeBottom);
+            grad.addColorStop(0, pal.fadeStopZero);
+            grad.addColorStop(1, pal.fadeStopFull);
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, codeBottom - fadeH, width, fadeH);
+
+            const remaining = totalVisualRows - offset - maxVisibleRows;
+            if (remaining > 0) {
+              ctx.fillStyle = pal.textGutterFade;
+              ctx.font = `500 9px ${CODE_FONT}`;
+              ctx.textAlign = 'right';
+              ctx.textBaseline = 'bottom';
+              const scrollCue = this.scrollCardWithoutShift ? 'Scroll' : 'Shift+scroll';
+              ctx.fillText(`${scrollCue} · ↓ ${remaining} more`, width - 12, codeBottom - 5);
+            }
+          }
+
+          const trackTop = codeTop + 6;
+          const trackH = codeBottom - codeTop - 12;
+          const thumbH = Math.max(20, (maxVisibleRows / totalVisualRows) * trackH);
+          const maxOffset = Math.max(1, totalVisualRows - maxVisibleRows);
+          const thumbY = trackTop + (offset / maxOffset) * (trackH - thumbH);
+          if (thumbY + thumbH >= tileY && thumbY <= tileEnd) {
+            ctx.fillStyle =
+              this.hoveredPath === data.file.relativePath ? pal.scrollThumbHover : pal.scrollThumb;
+            roundRectPath(ctx, width - 6, thumbY, 3, thumbH, 1.5);
+            ctx.fill();
+          }
+        }
+      }
+
+      // Footer bar (bottom tile only)
+      if (tileEnd > footerY - 1) {
+        ctx.fillStyle = pal.cardChrome;
+        ctx.fillRect(0, footerY, width, CARD_FOOTER_HEIGHT);
+        ctx.strokeStyle = pal.hairline;
+        ctx.beginPath();
+        ctx.moveTo(0, footerY + 0.5);
+        ctx.lineTo(width, footerY + 0.5);
+        ctx.stroke();
+
         ctx.textAlign = 'left';
-        let x = codeStartX;
-        for (const tok of tokenizeLine(vr.text, data.file.language, this.theme)) {
-          ctx.fillStyle = tok.color;
-          ctx.fillText(tok.text, x, y);
-          x += ctx.measureText(tok.text).width;
+        ctx.textBaseline = 'middle';
+        ctx.font = `500 9.5px ${CODE_FONT}`;
+        ctx.fillStyle = pal.textMuted;
+        const healthParts: string[] = [];
+        if (data.gitStatus) {
+          healthParts.push(data.gitStatus);
+        }
+        if (data.inCycle) {
+          healthParts.push('⟳cycle');
+        }
+        if (data.isHub) {
+          healthParts.push('◎hub');
+        }
+        if (data.isUnreferenced) {
+          healthParts.push('∅unused');
+        }
+        const healthSuffix = healthParts.length > 0 ? `   ${healthParts.join(' ')}` : '';
+        const statsText = `←${data.incomingCount} ${data.outgoingCount}→  ${data.symbols.length}s  ${data.file.lineCount}L${healthSuffix}`;
+        ctx.fillText(statsText, 12, footerY + CARD_FOOTER_HEIGHT / 2 + 0.5);
+
+        if (fileRoutes.length > 0) {
+          const first = fileRoutes[0];
+          const label =
+            fileRoutes.length > 1
+              ? `${first.method} ${first.rawPath} +${fileRoutes.length - 1}`
+              : `${first.method} ${first.rawPath}`;
+          const short = label.length > 26 ? `${label.slice(0, 24)}…` : label;
+          ctx.font = `600 9px ${CODE_FONT}`;
+          const rw = ctx.measureText(short).width + 12;
+          const rx = width - rw - 10;
+          ctx.fillStyle = pal.routeSoft;
+          roundRectPath(ctx, rx, footerY + 5, rw, 16, 4);
+          ctx.fill();
+          ctx.strokeStyle = pal.routeBorder;
+          ctx.stroke();
+          ctx.fillStyle = pal.routeText;
+          ctx.textAlign = 'center';
+          ctx.fillText(short, rx + rw / 2, footerY + CARD_FOOTER_HEIGHT / 2 + 0.5);
         }
       }
 
-      // Subtle bottom gradient fade + right-edge scrollbar thumb when wrapped rows exceed card height
-      if (totalVisualRows > maxVisibleRows) {
-        const fadeH = 26;
-        const grad = ctx.createLinearGradient(0, codeBottom - fadeH, 0, codeBottom);
-        grad.addColorStop(0, isLight ? 'rgba(255, 255, 255, 0)' : 'rgba(20, 20, 21, 0)');
-        grad.addColorStop(1, isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(20, 20, 21, 0.92)');
-        ctx.fillStyle = grad;
-        ctx.fillRect(0, codeBottom - fadeH, width, fadeH);
-
-        const remaining = totalVisualRows - offset - maxVisibleRows;
-        if (remaining > 0) {
-          ctx.fillStyle = '#85858b';
-          ctx.font = `500 9px ${CODE_FONT}`;
-          ctx.textAlign = 'right';
-          ctx.textBaseline = 'bottom';
-          ctx.fillText(`↓ ${remaining} more rows`, width - 12, codeBottom - 5);
-        }
-
-        const trackTop = codeTop + 6;
-        const trackH = codeBottom - codeTop - 12;
-        const thumbH = Math.max(20, (maxVisibleRows / totalVisualRows) * trackH);
-        const maxOffset = Math.max(1, totalVisualRows - maxVisibleRows);
-        const thumbY = trackTop + (offset / maxOffset) * (trackH - thumbH);
-        ctx.fillStyle = this.hoveredPath === data.file.relativePath
-          ? isLight ? 'rgba(24, 24, 27, 0.34)' : 'rgba(237, 237, 237, 0.34)'
-          : isLight ? 'rgba(24, 24, 27, 0.16)' : 'rgba(255, 255, 255, 0.18)';
-        roundRectPath(ctx, width - 6, thumbY, 3, thumbH, 1.5);
-        ctx.fill();
-      }
+      ctx.restore();
+      tiles.push({ texture: Texture.from(offscreen), y: tileY, height: tileH });
     }
-
-    // Footer bar (graphite ramp)
-    const footerY = height - CARD_FOOTER_HEIGHT;
-    ctx.fillStyle = '#19191b';
-    ctx.fillRect(0, footerY, width, CARD_FOOTER_HEIGHT);
-    ctx.strokeStyle = '#1f1f27';
-    ctx.beginPath();
-    ctx.moveTo(0, footerY + 0.5);
-    ctx.lineTo(width, footerY + 0.5);
-    ctx.stroke();
-
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    ctx.font = `500 9.5px ${CODE_FONT}`;
-    ctx.fillStyle = '#71717a';
-    const healthParts: string[] = [];
-    if (data.gitStatus) {
-      healthParts.push(data.gitStatus);
-    }
-    if (data.inCycle) {
-      healthParts.push('⟳cycle');
-    }
-    if (data.isHub) {
-      healthParts.push('◎hub');
-    }
-    if (data.isUnreferenced) {
-      healthParts.push('∅unused');
-    }
-    const healthSuffix = healthParts.length > 0 ? `   ${healthParts.join(' ')}` : '';
-    const statsText = `←${data.incomingCount} ${data.outgoingCount}→  ${data.symbols.length}s  ${data.file.lineCount}L${healthSuffix}`;
-    ctx.fillText(statsText, 12, footerY + CARD_FOOTER_HEIGHT / 2 + 0.5);
-
-    // Footer RIGHT: route endpoint pill if defined in this file
-    if (fileRoutes.length > 0) {
-      const first = fileRoutes[0];
-      const label =
-        fileRoutes.length > 1
-          ? `${first.method} ${first.rawPath} +${fileRoutes.length - 1}`
-          : `${first.method} ${first.rawPath}`;
-      const short = label.length > 26 ? `${label.slice(0, 24)}…` : label;
-      ctx.font = `600 9px ${CODE_FONT}`;
-      const rw = ctx.measureText(short).width + 12;
-      const rx = width - rw - 10;
-      ctx.fillStyle = 'rgba(217, 119, 6, 0.14)';
-      roundRectPath(ctx, rx, footerY + 5, rw, 16, 4);
-      ctx.fill();
-      ctx.strokeStyle = 'rgba(217, 119, 6, 0.4)';
-      ctx.stroke();
-      ctx.fillStyle = '#fbbf24';
-      ctx.textAlign = 'center';
-      ctx.fillText(short, rx + rw / 2, footerY + CARD_FOOTER_HEIGHT / 2 + 0.5);
-    }
-
-    ctx.restore();
 
     return {
-      texture: Texture.from(offscreen),
+      tiles,
       codeTop,
       visualRowLines,
       sourceLineToVisualRow,
@@ -2558,6 +2922,7 @@ export class BlackboxCanvas {
     if (visualIdx === undefined || visualIdx < 0 || visualIdx >= view.visualRowLines.length) {
       return;
     }
+    const pal = getCanvasPalette(this.theme);
     const y = view.node.y + view.codeTop + CARD_PAD_Y + visualIdx * CARD_LINE_HEIGHT - 1.5;
     this.hoverLineLayer.rect(
       view.node.x + GUTTER_X + 1,
@@ -2565,7 +2930,7 @@ export class BlackboxCanvas {
       view.node.width - GUTTER_X - 2,
       CARD_LINE_HEIGHT
     );
-    this.hoverLineLayer.fill({ color: 0xffffff, alpha: 0.055 });
+    this.hoverLineLayer.fill({ color: pal.hoverLineColorNum, alpha: pal.hoverLineAlpha });
   }
 
   private drawBorder(
@@ -2575,39 +2940,54 @@ export class BlackboxCanvas {
     inTrace: boolean
   ): void {
     const { node, border } = view;
+    const pal = getCanvasPalette(this.theme);
     const diag = this.diagnosticsByFile.get(node.data.file.relativePath);
     const hasError = (diag?.errorCount ?? 0) > 0;
     const isSelected = this.selectedPath === node.data.file.relativePath;
-    const accent = ROLE_ACCENTS[node.data.file.category] ?? 0x52525b;
-    const traceColor = this.traceMode === 'blast' ? 0xfb923c : 0x38bdf8;
+    const accent = getRoleAccent(node.data.file.category, this.theme);
+    const traceColor = this.traceMode === 'blast' ? pal.blastNum : pal.accentNum;
     const churn = node.data.churnCount;
     const heatColor =
-      churn >= 6 ? 0xef4444 : churn >= 3 ? 0xf59e0b : churn >= 1 ? 0x38bdf8 : 0x26262e;
+      churn >= 6 ? pal.heatHighNum : churn >= 3 ? pal.heatMedNum : churn >= 1 ? pal.heatLowNum : pal.heatNoneNum;
+
+    const statusColor = inTrace
+      ? traceColor
+      : hasError
+        ? pal.negativeNum
+        : this.heatmapMode
+          ? heatColor
+          : node.data.inCycle
+            ? pal.cycleNum
+            : null;
 
     border.clear();
-    // Subtle resting role accent top strip so architectural layers scan effortlessly
+    // Subtle resting role accent top strip (yields to status color when selected so errors/cycles stay visible)
     border.moveTo(CARD_RADIUS, 0.75);
     border.lineTo(node.width - CARD_RADIUS, 0.75);
-    border.stroke({ color: accent, width: 1.6, alpha: dimmed ? 0.12 : 0.45 });
+    border.stroke({
+      color: statusColor ?? accent,
+      width: statusColor && isSelected ? 2.4 : 1.6,
+      alpha: dimmed ? 0.14 : statusColor && isSelected ? 0.96 : 0.55,
+    });
 
     border.roundRect(0, 0, node.width, node.height, CARD_RADIUS);
     border.stroke({
       color: isSelected
-        ? 0xe4e4e7
-        : inTrace
-          ? traceColor
-          : hasError
-            ? 0xef4444
-            : this.heatmapMode
-              ? heatColor
-              : node.data.inCycle
-                ? 0xf43f5e
-                : active
-                  ? accent
-                  : 0x2a2a33,
+        ? pal.selectedBorderNum
+        : statusColor
+          ? statusColor
+          : active
+            ? accent
+            : pal.borderRestNum,
       width: isSelected || inTrace ? 1.85 : hasError || node.data.inCycle ? 1.4 : active || this.heatmapMode ? 1.35 : 1,
-      alpha: isSelected || inTrace ? 0.96 : hasError ? 0.8 : active || this.heatmapMode ? 0.85 : 1,
+      alpha: isSelected ? pal.selectedGlowAlpha : inTrace ? 0.96 : hasError ? 0.85 : active || this.heatmapMode ? 0.88 : 1,
     });
+
+    // Inner status ring when selected so error/cycle/trace borders aren't completely hidden
+    if (isSelected && statusColor !== null) {
+      border.roundRect(1.5, 1.5, node.width - 3, node.height - 3, Math.max(2, CARD_RADIUS - 1.5));
+      border.stroke({ color: statusColor, width: 1.25, alpha: 0.9 });
+    }
     view.container.alpha = dimmed ? 0.18 : 1;
   }
 
@@ -2653,7 +3033,8 @@ export class BlackboxCanvas {
         ? 0
         : (this.scrollOffsets.get(src.data.file.relativePath) ?? 0);
       const visualLine = (edge.line || 1) - offset;
-      const clampedLine = Math.max(1, Math.min(visualLine, MAX_PREVIEW_LINES));
+      const lineCap = this.maxCardLines ?? Number.MAX_SAFE_INTEGER;
+      const clampedLine = Math.max(1, Math.min(visualLine, lineCap));
       srcY = Math.min(
         src.y + src.height - CARD_FOOTER_HEIGHT - 8,
         src.y + codeTop + CARD_PAD_Y + (clampedLine - 0.5) * CARD_LINE_HEIGHT
@@ -2696,13 +3077,14 @@ export class BlackboxCanvas {
       return;
     }
 
+    const pal = getCanvasPalette(this.theme);
     const hasTrace = this.tracedPaths.size > 0;
     const anchor = this.focusedNeighborPath ?? this.hoveredPath ?? this.selectedPath;
     // In Map (Treemap) view, keep tiles clean by only showing edges when hovering, selecting, or tracing
     const focusOnly = (this.edgeMode === 'focus' || this.layoutMode === 'treemap') && !hasTrace;
     const totalEdges = this.layout.edges.length;
     const baseOpacity =
-      totalEdges <= 40 ? 0.48 : totalEdges <= 100 ? 0.34 : totalEdges <= 180 ? 0.24 : 0.16;
+      totalEdges <= 40 ? 0.52 : totalEdges <= 100 ? 0.4 : totalEdges <= 180 ? 0.3 : 0.24;
 
     const viewW = this.host.clientWidth || 800;
     const viewH = this.host.clientHeight || 600;
@@ -2759,50 +3141,50 @@ export class BlackboxCanvas {
           edge.line === this.hoveredLine;
 
         let color = edge.isCycleEdge
-          ? 0xf43f5e
+          ? pal.cycleNum
           : edge.isBackwardsEdge
-            ? 0xe07a47
+            ? pal.backwardsNum
             : isRoute
-              ? 0xd97706
-              : 0x52525b;
+              ? pal.routeNum
+              : pal.edgeRestNum;
         let alpha = edge.isCycleEdge
-          ? Math.max(0.55, baseOpacity + 0.25)
+          ? Math.max(0.58, baseOpacity + 0.25)
           : edge.isBackwardsEdge
-            ? Math.max(0.52, baseOpacity + 0.22)
+            ? Math.max(0.55, baseOpacity + 0.22)
             : isRoute
-              ? Math.max(0.48, baseOpacity + 0.16)
+              ? Math.max(0.52, baseOpacity + 0.16)
               : baseOpacity;
-        let width = edge.isCycleEdge || edge.isBackwardsEdge ? 1.7 : isRoute ? 1.5 : 1.05;
+        let width = edge.isCycleEdge || edge.isBackwardsEdge ? 1.7 : isRoute ? 1.5 : 1.1;
 
         if (hasTrace) {
           if (inTrace) {
             color =
-              this.traceMode === 'blast' ? 0xfb7185 : isRoute ? 0xfbbf24 : 0x38bdf8;
+              this.traceMode === 'blast' ? pal.blastNum : isRoute ? pal.routeNum : pal.accentNum;
             alpha = 0.95;
             width = isRoute ? 2.4 : 1.9;
           } else {
-            alpha = 0.08;
+            alpha = 0.12;
           }
         } else if (isolateSingleLine) {
           if (lineMatch) {
-            color = isRoute ? 0xfbbf24 : 0x38bdf8;
+            color = isRoute ? pal.routeNum : pal.accentNum;
             alpha = 1;
             width = 2.4;
           } else {
-            alpha = 0.08;
+            alpha = 0.12;
           }
         } else if (anchor !== null) {
           if (isAnchorActive) {
             // Direction-coded hover edges: violet for incoming callers, cyan for outgoing dependencies
             color = isRoute
-              ? 0xfbbf24
+              ? pal.routeNum
               : edge.target === anchor
-                ? 0xa78bfa
-                : 0x38bdf8;
+                ? pal.incomingNum
+                : pal.accentNum;
             alpha = 0.95;
             width = 1.65;
           } else {
-            alpha = 0.08;
+            alpha = 0.12;
           }
         }
 
@@ -2810,12 +3192,24 @@ export class BlackboxCanvas {
         const isElevated = inTrace || lineMatch || isAnchorActive;
         const targetLayer = isElevated ? this.activeEdgeLayer : this.edgeLayer;
 
-        targetLayer.moveTo(ep.x1, ep.y1);
-        targetLayer.bezierCurveTo(ep.cx1, ep.cy1, ep.cx2, ep.cy2, ep.x2, ep.y2);
-        targetLayer.stroke({ color, width, alpha });
+        // Non-hue cue for colorblind accessibility: dashed curve on cycle/backwards edges
+        if (edge.isCycleEdge || edge.isBackwardsEdge) {
+          const steps = 20;
+          for (let i = 0; i < steps; i += 2) {
+            const p0 = evalCubicBezier(i / steps, ep.x1, ep.y1, ep.cx1, ep.cy1, ep.cx2, ep.cy2, ep.x2, ep.y2);
+            const p1 = evalCubicBezier(Math.min(1, (i + 1.2) / steps), ep.x1, ep.y1, ep.cx1, ep.cy1, ep.cx2, ep.cy2, ep.x2, ep.y2);
+            targetLayer.moveTo(p0.x, p0.y);
+            targetLayer.lineTo(p1.x, p1.y);
+          }
+          targetLayer.stroke({ color, width, alpha });
+        } else {
+          targetLayer.moveTo(ep.x1, ep.y1);
+          targetLayer.bezierCurveTo(ep.cx1, ep.cy1, ep.cx2, ep.cy2, ep.x2, ep.y2);
+          targetLayer.stroke({ color, width, alpha });
+        }
 
         targetLayer.circle(ep.x1, ep.y1, 2.5);
-        targetLayer.fill({ color: 0x141419, alpha });
+        targetLayer.fill({ color: pal.edgeOriginFillNum, alpha });
         targetLayer.stroke({ color, width: 1.1, alpha });
 
         // Directional arrowhead pointing into destination card
@@ -2835,7 +3229,7 @@ export class BlackboxCanvas {
             label: edge.label,
             x: mid.x * this.zoom + this.world.position.x,
             y: mid.y * this.zoom + this.world.position.y,
-            isRoute,
+            variant: isRoute ? 'route' : 'default',
           };
         }
       }
@@ -2855,7 +3249,7 @@ export class BlackboxCanvas {
           label: `${lineDiag.severity === 'error' ? '✕' : '!'} L${lineDiag.line}: ${msg}`,
           x: wx * this.zoom + this.world.position.x,
           y: wy * this.zoom + this.world.position.y - 16,
-          isRoute: lineDiag.severity === 'warning',
+          variant: lineDiag.severity === 'error' ? 'error' : 'warning',
         };
       }
     }
@@ -2875,6 +3269,7 @@ export class BlackboxCanvas {
     this.pulseLayerDirty = true;
     this.pulseLayer.clear();
 
+    const pal = getCanvasPalette(this.theme);
     const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     if (this.tracedPaths.size > 0 && this.showEdges && !reducedMotion) {
       this.flowPhase = (this.flowPhase + 0.00068 * Math.min(50, this.app.ticker.deltaMS)) % 1;
@@ -2889,7 +3284,7 @@ export class BlackboxCanvas {
         }
         const ep = this.edgeEndpoints(edge, src, dst);
         const isBlast = this.traceMode === 'blast';
-        const color = isBlast ? 0xfb923c : edge.kind === 'routeCall' ? 0xfbbf24 : 0x38bdf8;
+        const color = isBlast ? pal.blastNum : edge.kind === 'routeCall' ? pal.routeNum : pal.accentNum;
         for (let k = 0; k < 2; k++) {
           const rawT = (this.flowPhase + k * 0.5) % 1;
           const t = isBlast ? 1 - rawT : rawT;
@@ -2927,9 +3322,9 @@ export class BlackboxCanvas {
       const pulseColor =
         pulse.kind === 'runtime'
           ? isRuntimeError
-            ? 0xef4444
-            : 0xfbbf24
-          : 0x10b981;
+            ? pal.negativeNum
+            : pal.routeNum
+          : pal.positiveNum;
 
       this.pulseLayer.roundRect(
         node.x - expand,
@@ -2952,9 +3347,9 @@ export class BlackboxCanvas {
       const textFill =
         pulse.kind === 'runtime'
           ? isRuntimeError
-            ? 0xf87171
-            : 0xfbbf24
-          : 0x34d399;
+            ? pal.negativeText
+            : pal.routeText
+          : pal.positive;
       if (!badge || badge.destroyed) {
         badge = new Text({
           text: labelText,
@@ -3089,7 +3484,7 @@ export class BlackboxCanvas {
         const clampedDelta = Math.max(-100, Math.min(100, e.deltaY));
         const sensitivity = e.ctrlKey ? 0.006 : 0.0016;
         const factor = Math.exp(-clampedDelta * sensitivity);
-        const nextZoom = Math.max(MIN_ZOOM, Math.min(this.maxZoom, this.zoom * factor));
+        const nextZoom = Math.max(this.getMinZoom(), Math.min(this.maxZoom, this.zoom * factor));
 
         this.zoom = nextZoom;
         this.world.scale.set(this.zoom);

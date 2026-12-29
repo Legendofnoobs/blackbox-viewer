@@ -50,6 +50,8 @@ export const CARD_WRAP_CHARS = 62;
 export interface FoldState {
   globalFold: boolean;
   foldedPaths: Set<string>;
+  /** Max visual lines shown per unfolded card, or null/undefined to show all lines. */
+  maxPreviewLines?: number | null;
 }
 
 /**
@@ -147,6 +149,395 @@ const SECTION_PAD_TOP = 52;
 const SECTION_PAD_BOTTOM = 28;
 const SECTION_GAP_X = 64;
 const SECTION_GAP_Y = 64;
+const CARD_GAP_X = 40;
+
+interface BoxSize {
+  width: number;
+  height: number;
+}
+
+interface PackedBoxes {
+  width: number;
+  height: number;
+  positions: { x: number; y: number }[];
+}
+
+interface SkylineSegment {
+  x: number;
+  y: number;
+  w: number;
+}
+
+interface NodeCluster {
+  label: string;
+  nodes: GraphNode[];
+}
+
+function getDirSegments(node: GraphNode): string[] {
+  return node.file.directory ? node.file.directory.split('/').filter(Boolean) : [];
+}
+
+/**
+ * Splits large sets of nodes into semantic directory/category clusters so
+ * giant components or skewed swimlanes scatter into readable islands.
+ */
+function splitIntoDirectoryClusters(
+  items: GraphNode[],
+  depth: number,
+  fallbackLabel: string,
+  maxClusterSize: number = 26
+): NodeCluster[] {
+  if (items.length <= maxClusterSize) {
+    return [{ label: fallbackLabel, nodes: items }];
+  }
+
+  const byKey = new Map<string, GraphNode[]>();
+  for (const n of items) {
+    const segs = getDirSegments(n);
+    const key =
+      segs.length >= depth
+        ? segs.slice(0, depth).join('/')
+        : segs.length > 0
+          ? segs.join('/')
+          : 'root';
+    const bucket = byKey.get(key);
+    if (bucket) {
+      bucket.push(n);
+    } else {
+      byKey.set(key, [n]);
+    }
+  }
+
+  if (byKey.size === 1) {
+    const canGoDeeper = items.some((n) => getDirSegments(n).length > depth);
+    if (canGoDeeper && depth < 6) {
+      return splitIntoDirectoryClusters(items, depth + 1, fallbackLabel, maxClusterSize);
+    }
+    const byCat = new Map<string, GraphNode[]>();
+    for (const n of items) {
+      const cat = n.file.category;
+      const bucket = byCat.get(cat);
+      if (bucket) {
+        bucket.push(n);
+      } else {
+        byCat.set(cat, [n]);
+      }
+    }
+    if (byCat.size > 1) {
+      return Array.from(byCat.entries()).map(([cat, list]) => ({
+        label: `${fallbackLabel} · ${cat}`,
+        nodes: list,
+      }));
+    }
+    return [{ label: fallbackLabel, nodes: items }];
+  }
+
+  const out: NodeCluster[] = [];
+  for (const [key, list] of byKey.entries()) {
+    const canGoDeeper =
+      list.length > maxClusterSize && list.some((n) => getDirSegments(n).length > depth);
+    if (canGoDeeper && depth < 6) {
+      out.push(...splitIntoDirectoryClusters(list, depth + 1, key, maxClusterSize));
+    } else {
+      out.push({ label: key, nodes: list });
+    }
+  }
+  return out;
+}
+
+/**
+ * Deterministically scatters heterogeneous boxes along a golden-angle elliptical
+ * spiral with guaranteed minimum clearance and zero overlaps.
+ */
+function scatterBoxesSpiral(
+  boxes: BoxSize[],
+  gap: number,
+  aspectX: number = 1.48
+): PackedBoxes {
+  if (boxes.length === 0) {
+    return { width: 0, height: 0, positions: [] };
+  }
+  if (boxes.length === 1) {
+    return { width: boxes[0].width, height: boxes[0].height, positions: [{ x: 0, y: 0 }] };
+  }
+
+  const placedRects: { x: number; y: number; w: number; h: number }[] = [];
+  const rawPositions: { x: number; y: number }[] = [];
+  const goldenAngle = 2.399963229728653;
+  const totalBoxArea = boxes.reduce((s, b) => s + (b.width + gap) * (b.height + gap), 0);
+  const radiusStep = Math.max(160, Math.round(Math.sqrt(totalBoxArea) * 0.035));
+
+  const collides = (x: number, y: number, w: number, h: number): boolean => {
+    for (const r of placedRects) {
+      if (x < r.x + r.w + gap && x + w + gap > r.x && y < r.y + r.h + gap && y + h + gap > r.y) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  for (let i = 0; i < boxes.length; i++) {
+    const box = boxes[i];
+    if (i === 0) {
+      const x = Math.round(-box.width / 2);
+      const y = Math.round(-box.height / 2);
+      rawPositions.push({ x, y });
+      placedRects.push({ x, y, w: box.width, h: box.height });
+      continue;
+    }
+    const startAngle = i * goldenAngle;
+    let chosenX = 0;
+    let chosenY = 0;
+    for (let step = 1; step < 2500; step++) {
+      const r = step * radiusStep;
+      const angle = startAngle + step * 0.42;
+      const cx = Math.cos(angle) * r * aspectX;
+      const cy = Math.sin(angle) * r;
+      const x = Math.round(cx - box.width / 2);
+      const y = Math.round(cy - box.height / 2);
+      if (!collides(x, y, box.width, box.height)) {
+        chosenX = x;
+        chosenY = y;
+        break;
+      }
+    }
+    rawPositions.push({ x: chosenX, y: chosenY });
+    placedRects.push({ x: chosenX, y: chosenY, w: box.width, h: box.height });
+  }
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < boxes.length; i++) {
+    minX = Math.min(minX, rawPositions[i].x);
+    minY = Math.min(minY, rawPositions[i].y);
+    maxX = Math.max(maxX, rawPositions[i].x + boxes[i].width);
+    maxY = Math.max(maxY, rawPositions[i].y + boxes[i].height);
+  }
+
+  return {
+    width: maxX - minX,
+    height: maxY - minY,
+    positions: rawPositions.map((p) => ({ x: p.x - minX, y: p.y - minY })),
+  };
+}
+
+/**
+ * Picks a column count for a masonry grid of fixed-width cards that targets a
+ * balanced 2D aspect ratio using the actual measured card heights.
+ */
+function chooseCardGridCols(
+  heights: number[],
+  gapX: number,
+  gapY: number,
+  targetAspect: number,
+  maxCols: number = 12,
+  minCols: number = 1
+): number {
+  const n = heights.length;
+  if (n <= 1) {
+    return 1;
+  }
+  const limit = Math.min(n, maxCols);
+  const floorCols = Math.min(limit, Math.max(1, minCols));
+  const totalH = heights.reduce((sum, h) => sum + h + gapY, 0);
+  const colStep = CARD_WIDTH + gapX;
+  const est = Math.sqrt((targetAspect * totalH) / colStep);
+  const candidates = new Set<number>();
+  for (let delta = -2; delta <= 2; delta++) {
+    candidates.add(Math.max(floorCols, Math.min(limit, Math.round(est) + delta)));
+  }
+  candidates.add(Math.max(floorCols, Math.min(limit, Math.ceil(Math.sqrt(n)))));
+
+  let bestCols = floorCols;
+  let bestScore = Infinity;
+  const usedArea = heights.reduce((sum, h) => sum + CARD_WIDTH * h, 0);
+
+  for (const cols of candidates) {
+    const colHeights = new Array<number>(cols).fill(0);
+    for (const h of heights) {
+      let shortest = 0;
+      for (let c = 1; c < cols; c++) {
+        if (colHeights[c] < colHeights[shortest]) {
+          shortest = c;
+        }
+      }
+      colHeights[shortest] += h + gapY;
+    }
+    const usedCols = colHeights.filter((ch) => ch > 0).length;
+    const w = usedCols * CARD_WIDTH + Math.max(0, usedCols - 1) * gapX;
+    const h = Math.max(1, Math.max(...colHeights) - gapY);
+    const aspectErr = Math.abs(Math.log(w / h / targetAspect));
+    const fillRatio = Math.min(1, usedArea / (w * h));
+    const score = aspectErr + 0.55 * (1 - fillRatio);
+    if (score < bestScore) {
+      bestScore = score;
+      bestCols = usedCols;
+    }
+  }
+
+  return bestCols;
+}
+
+/**
+ * Deterministic bottom-left skyline 2D bin-packer. Guarantees zero overlap and
+ * avoids tall empty canyons when sibling boxes have very different heights.
+ */
+function packBoxesSkyline(boxes: BoxSize[], gap: number, maxWidth: number): PackedBoxes {
+  if (boxes.length === 0) {
+    return { width: 0, height: 0, positions: [] };
+  }
+  if (boxes.length === 1) {
+    return { width: boxes[0].width, height: boxes[0].height, positions: [{ x: 0, y: 0 }] };
+  }
+
+  const maxBoxW = boxes.reduce((m, b) => Math.max(m, b.width), 0);
+  const skylineW = Math.ceil(Math.max(maxWidth, maxBoxW)) + gap;
+  let skyline: SkylineSegment[] = [{ x: 0, y: 0, w: skylineW }];
+  const positions: { x: number; y: number }[] = [];
+  let actualW = 0;
+  let actualH = 0;
+
+  for (const box of boxes) {
+    const bw = Math.ceil(box.width) + gap;
+    const bh = Math.ceil(box.height) + gap;
+
+    let bestX = 0;
+    let bestY = Infinity;
+
+    for (let i = 0; i < skyline.length; i++) {
+      const startX = skyline[i].x;
+      if (startX + bw > skylineW) {
+        break;
+      }
+      let spanW = 0;
+      let maxY = 0;
+      for (let j = i; j < skyline.length && spanW < bw; j++) {
+        spanW += skyline[j].w;
+        if (skyline[j].y > maxY) {
+          maxY = skyline[j].y;
+        }
+      }
+      if (spanW >= bw && (maxY < bestY || (maxY === bestY && startX < bestX))) {
+        bestY = maxY;
+        bestX = startX;
+      }
+    }
+
+    positions.push({ x: bestX, y: bestY });
+    actualW = Math.max(actualW, bestX + box.width);
+    actualH = Math.max(actualH, bestY + box.height);
+
+    const endX = bestX + bw;
+    const newY = bestY + bh;
+    const next: SkylineSegment[] = [];
+    let inserted = false;
+
+    for (const seg of skyline) {
+      const segEnd = seg.x + seg.w;
+      if (segEnd <= bestX) {
+        next.push(seg);
+        continue;
+      }
+      if (seg.x >= endX) {
+        if (!inserted) {
+          next.push({ x: bestX, y: newY, w: bw });
+          inserted = true;
+        }
+        next.push(seg);
+        continue;
+      }
+      if (seg.x < bestX) {
+        next.push({ x: seg.x, y: seg.y, w: bestX - seg.x });
+      }
+      if (!inserted) {
+        next.push({ x: bestX, y: newY, w: bw });
+        inserted = true;
+      }
+      if (segEnd > endX) {
+        next.push({ x: endX, y: seg.y, w: segEnd - endX });
+      }
+    }
+    if (!inserted) {
+      next.push({ x: bestX, y: newY, w: bw });
+    }
+
+    skyline = [];
+    for (const seg of next) {
+      if (seg.w <= 0) {
+        continue;
+      }
+      const prev = skyline[skyline.length - 1];
+      if (prev && prev.y === seg.y) {
+        prev.w += seg.w;
+      } else {
+        skyline.push({ ...seg });
+      }
+    }
+  }
+
+  return { width: actualW, height: actualH, positions };
+}
+
+/**
+ * Packs a list of heterogeneous 2D boxes into a balanced widescreen footprint
+ * by testing a small set of candidate skyline widths around sqrt(area * aspect).
+ */
+function packBoxesBalanced(
+  boxes: BoxSize[],
+  gap: number,
+  targetAspect: number,
+  minWidth: number = 0
+): PackedBoxes {
+  if (boxes.length === 0) {
+    return { width: 0, height: 0, positions: [] };
+  }
+  if (boxes.length === 1) {
+    return { width: boxes[0].width, height: boxes[0].height, positions: [{ x: 0, y: 0 }] };
+  }
+
+  let maxChildW = 0;
+  let sumChildW = 0;
+  let totalArea = 0;
+  let usedArea = 0;
+  for (const b of boxes) {
+    maxChildW = Math.max(maxChildW, b.width);
+    sumChildW += b.width;
+    totalArea += (b.width + gap) * (b.height + gap);
+    usedArea += b.width * b.height;
+  }
+  sumChildW += (boxes.length - 1) * gap;
+
+  const idealW = Math.max(maxChildW, minWidth, Math.sqrt(totalArea * targetAspect));
+  const multipliers = boxes.length > 120 ? [1.0, 1.25] : [0.85, 1.0, 1.2, 1.45];
+  const widths = new Set<number>();
+  for (const mult of multipliers) {
+    const w = Math.round(Math.max(maxChildW, Math.min(sumChildW, idealW * mult)));
+    widths.add(w);
+  }
+  if (boxes.length <= 6) {
+    widths.add(Math.ceil(sumChildW));
+  }
+
+  let best: PackedBoxes | null = null;
+  let bestScore = Infinity;
+
+  for (const candW of widths) {
+    const packed = packBoxesSkyline(boxes, gap, candW);
+    const w = Math.max(1, packed.width);
+    const h = Math.max(1, packed.height);
+    const aspectErr = Math.abs(Math.log(w / h / targetAspect));
+    const fillRatio = Math.min(1, usedArea / (w * h));
+    const score = aspectErr + 0.6 * (1 - fillRatio);
+    if (score < bestScore) {
+      bestScore = score;
+      best = packed;
+    }
+  }
+
+  return best!;
+}
 
 function isNodeFolded(node: GraphNode, foldState?: FoldState): boolean {
   if (!foldState) {
@@ -157,6 +548,10 @@ function isNodeFolded(node: GraphNode, foldState?: FoldState): boolean {
 
 function measureCardHeight(node: GraphNode, foldState?: FoldState): number {
   const folded = isNodeFolded(node, foldState);
+  const maxLines =
+    foldState?.maxPreviewLines != null && foldState.maxPreviewLines > 0
+      ? foldState.maxPreviewLines
+      : null;
   let visualLines = 0;
   if (folded) {
     const importRow = node.imports.length > 0 ? 1 : 0;
@@ -165,15 +560,19 @@ function measureCardHeight(node: GraphNode, foldState?: FoldState): number {
   } else if (node.previewLines.length > 0) {
     for (const line of node.previewLines) {
       visualLines += wrapCodeLine(line).length;
-      if (visualLines >= MAX_PREVIEW_LINES) {
-        visualLines = MAX_PREVIEW_LINES;
+      if (maxLines !== null && visualLines >= maxLines) {
+        visualLines = maxLines;
         break;
       }
     }
   } else {
     visualLines = node.file.lineCount || 8;
   }
-  const lineCount = folded ? visualLines : Math.max(4, Math.min(MAX_PREVIEW_LINES, visualLines));
+  const lineCount = folded
+    ? visualLines
+    : maxLines !== null
+      ? Math.max(4, Math.min(maxLines, visualLines))
+      : Math.max(4, visualLines);
   return Math.round(
     CARD_HEADER_HEIGHT + CARD_PAD_Y * 2 + lineCount * CARD_LINE_HEIGHT + CARD_FOOTER_HEIGHT
   );
@@ -184,7 +583,7 @@ export { measureCardHeight };
 export function computeGraphLayout(
   nodes: GraphNode[],
   edges: GraphEdge[],
-  mode: LayoutMode = 'flow',
+  mode: LayoutMode = 'auto',
   collapsedFolders: Set<string> = new Set(),
   foldState?: FoldState
 ): CanvasLayout {
@@ -352,36 +751,147 @@ function layoutByFlowLayers(
     }
   }
 
-  let cursorX = 0;
-  for (const { layer, group } of columns) {
-    const colW = CARD_WIDTH + SECTION_PAD_X * 2;
-    let y = SECTION_PAD_TOP;
+  const isLarge = nodes.length > 24;
+  const flowCardGapX = isLarge ? 160 : 64;
+  const flowRowGapY = isLarge ? 120 : 56;
+  const flowLayerGapX = isLarge ? 480 : 140;
+  const flowClusterGap = 320;
+  const flowPadX = isLarge ? 48 : SECTION_PAD_X;
 
-    for (const data of group) {
-      const h = measureCardHeight(data, foldState);
-      placed.push({
-        data,
-        x: cursorX + SECTION_PAD_X,
+  interface FlowLayerBox {
+    layer: (typeof FLOW_LAYERS)[number];
+    count: number;
+    width: number;
+    height: number;
+    nodes: LayoutNode[];
+  }
+
+  const flowLayerBoxes: FlowLayerBox[] = [];
+  const largeLayerCount = columns.filter(({ group }) => group.length > 20).length;
+  const swimlaneAspectX = largeLayerCount >= 5 ? 0.45 : largeLayerCount >= 3 ? 0.65 : 0.9;
+
+  for (const { layer, group } of columns) {
+    // Large layers split into directory clusters and scatter organically inside their swimlane
+    if (isLarge && group.length > 20) {
+      const subClusters = splitIntoDirectoryClusters(group, 1, layer.label, 24);
+      subClusters.sort((a, b) => b.nodes.length - a.nodes.length || a.label.localeCompare(b.label));
+
+      const clusterBoxes = subClusters.map((sc) => {
+        const heights = sc.nodes.map((n) => measureCardHeight(n, foldState));
+        const cols = chooseCardGridCols(heights, flowCardGapX, flowRowGapY, 1.35, 10);
+        const colHeights = new Array<number>(cols).fill(0);
+        const colBuckets: LayoutNode[][] = Array.from({ length: cols }, () => []);
+        const order = sc.nodes.map((data, idx) => ({ data, h: heights[idx] }));
+        if (cols > 1) {
+          order.sort((a, b) => b.h - a.h || a.data.file.relativePath.localeCompare(b.data.file.relativePath));
+        }
+
+        for (const { data, h } of order) {
+          let col = 0;
+          for (let c = 1; c < cols; c++) {
+            if (colHeights[c] < colHeights[col]) {
+              col = c;
+            }
+          }
+          colBuckets[col].push({
+            data,
+            x: col * (CARD_WIDTH + flowCardGapX),
+            y: colHeights[col],
+            width: CARD_WIDTH,
+            height: h,
+          });
+          colHeights[col] += h + flowRowGapY;
+        }
+
+        const usedCols = Math.min(cols, sc.nodes.length);
+        const width = usedCols * CARD_WIDTH + Math.max(0, usedCols - 1) * flowCardGapX;
+        const height = Math.max(...colHeights) - flowRowGapY;
+        const localNodes: LayoutNode[] = [];
+        for (let c = 0; c < cols; c++) {
+          if (colBuckets[c].length === 0) {
+            continue;
+          }
+          const actualH = colHeights[c] - flowRowGapY;
+          const offsetY = Math.round((height - actualH) / 2);
+          for (const node of colBuckets[c]) {
+            localNodes.push({ ...node, y: node.y + offsetY });
+          }
+        }
+        return { width, height, nodes: localNodes };
+      });
+
+      // Adapt scatter aspect to the number of large swimlanes so Flow stays balanced horizontally
+      const scattered = scatterBoxesSpiral(
+        clusterBoxes.map((b) => ({ width: b.width, height: b.height })),
+        flowClusterGap,
+        swimlaneAspectX
+      );
+      const localNodes: LayoutNode[] = [];
+      for (let i = 0; i < clusterBoxes.length; i++) {
+        const b = clusterBoxes[i];
+        const pos = scattered.positions[i];
+        for (const node of b.nodes) {
+          localNodes.push({ ...node, x: flowPadX + pos.x + node.x, y: pos.y + node.y });
+        }
+      }
+      flowLayerBoxes.push({
+        layer,
+        count: group.length,
+        width: scattered.width + flowPadX * 2,
+        height: scattered.height,
+        nodes: localNodes,
+      });
+      continue;
+    }
+
+    // Small / medium layers: clean single-column stack (or compact grid) preserving barycenter order
+    const heights = group.map((n) => measureCardHeight(n, foldState));
+    let y = 0;
+    const localNodes: LayoutNode[] = [];
+    for (let i = 0; i < group.length; i++) {
+      const h = heights[i];
+      localNodes.push({
+        data: group[i],
+        x: flowPadX,
         y,
         width: CARD_WIDTH,
         height: h,
       });
-      y += h + ROW_GAP_Y;
+      y += h + flowRowGapY;
+    }
+    flowLayerBoxes.push({
+      layer,
+      count: group.length,
+      width: CARD_WIDTH + flowPadX * 2,
+      height: Math.max(0, y - flowRowGapY),
+      nodes: localNodes,
+    });
+  }
+
+  const maxFlowContentH = flowLayerBoxes.reduce((m, fl) => Math.max(m, fl.height), 0);
+  let cursorX = 0;
+  for (const fl of flowLayerBoxes) {
+    const offsetY = Math.round((maxFlowContentH - fl.height) / 2);
+    for (const node of fl.nodes) {
+      placed.push({
+        ...node,
+        x: cursorX + node.x,
+        y: SECTION_PAD_TOP + offsetY + node.y,
+      });
     }
 
-    const totalH = y - ROW_GAP_Y + SECTION_PAD_BOTTOM;
     sections.push({
-      id: layer.id,
-      label: layer.label,
-      count: group.length,
+      id: fl.layer.id,
+      label: fl.layer.label,
+      count: fl.count,
       x: cursorX,
       y: 0,
-      width: colW,
-      height: totalH,
+      width: fl.width,
+      height: SECTION_PAD_TOP + maxFlowContentH + SECTION_PAD_BOTTOM,
       style: 'column',
     });
 
-    cursorX += colW + COLUMN_GAP_X - SECTION_PAD_X;
+    cursorX += fl.width + flowLayerGapX;
   }
 
   return finalizeLayout('flow', placed, sections, edges);
@@ -476,11 +986,14 @@ function layoutByGroups(
     sections: LayoutSection[];
   }
 
-  const SUB_PAD_X = 22;
-  const SUB_PAD_TOP = 44;
-  const SUB_PAD_BOTTOM = 22;
-  const SUB_GAP = 36;
-  const CARD_GAP_X = 40;
+  const isLarge = nodes.length > 24;
+  const groupCardGapX = isLarge ? 140 : CARD_GAP_X;
+  const groupRowGapY = isLarge ? 110 : ROW_GAP_Y;
+  const SUB_PAD_X = isLarge ? 44 : 22;
+  const SUB_PAD_TOP = isLarge ? 60 : 44;
+  const SUB_PAD_BOTTOM = isLarge ? 40 : 22;
+  const SUB_GAP = isLarge ? 220 : 36;
+  const ROOT_GAP = isLarge ? 340 : 36;
 
   const packFolder = (folder: FolderTreeNode, depth: number): BoxResult => {
     const isRoot = folder.path === '';
@@ -609,61 +1122,91 @@ function layoutByGroups(
     let contentW = 0;
     let cursorY = isRoot ? 0 : SUB_PAD_TOP;
 
-    // 1. Place direct files inside this folder
+    // 1. Place direct files inside this folder (vertically centering shorter columns)
     if (sortedFiles.length > 0) {
-      const cols = Math.min(3, Math.max(1, Math.ceil(Math.sqrt(sortedFiles.length))));
-      const colHeights = Array(cols).fill(0);
+      const heights = sortedFiles.map((data) => measureCardHeight(data, foldState));
+      const cols = chooseCardGridCols(heights, groupCardGapX, groupRowGapY, 1.35, 12);
+      const colHeights = Array<number>(cols).fill(0);
+      const colBuckets: LayoutNode[][] = Array.from({ length: cols }, () => []);
       const startX = isRoot ? 0 : SUB_PAD_X;
       for (let i = 0; i < sortedFiles.length; i++) {
         const data = sortedFiles[i];
-        const h = measureCardHeight(data, foldState);
+        const h = heights[i];
         let col = 0;
         for (let c = 1; c < cols; c++) {
           if (colHeights[c] < colHeights[col]) {
             col = c;
           }
         }
-        localNodes.push({
+        colBuckets[col].push({
           data,
-          x: startX + col * (CARD_WIDTH + CARD_GAP_X),
+          x: startX + col * (CARD_WIDTH + groupCardGapX),
           y: cursorY + colHeights[col],
           width: CARD_WIDTH,
           height: h,
         });
-        colHeights[col] += h + ROW_GAP_Y;
+        colHeights[col] += h + groupRowGapY;
       }
       const usedCols = Math.min(cols, sortedFiles.length);
-      const filesW = usedCols * CARD_WIDTH + Math.max(0, usedCols - 1) * CARD_GAP_X;
-      const filesH = Math.max(...colHeights) - ROW_GAP_Y;
+      const filesW = usedCols * CARD_WIDTH + Math.max(0, usedCols - 1) * groupCardGapX;
+      const filesH = Math.max(...colHeights) - groupRowGapY;
+      for (let c = 0; c < cols; c++) {
+        const bucket = colBuckets[c];
+        if (bucket.length === 0) {
+          continue;
+        }
+        const actualH = colHeights[c] - groupRowGapY;
+        const offsetY = Math.round((filesH - actualH) / 2);
+        for (const node of bucket) {
+          localNodes.push({ ...node, y: node.y + offsetY });
+        }
+      }
       contentW = Math.max(contentW, filesW);
-      cursorY += filesH + (sortedChildren.length > 0 ? SUB_GAP : 0);
+      cursorY += filesH + (sortedChildren.length > 0 ? (isRoot ? ROOT_GAP : SUB_GAP) : 0);
     }
 
-    // 2. Pack nested child folders in rows
+    // 2. Scatter nested child folders organically on large repos (or balanced pack on small repos)
     if (sortedChildren.length > 0) {
       const childBoxes = sortedChildren.map((c) => ({ node: c, box: packFolder(c, depth + 1) }));
-      const maxRowW = isRoot ? 2600 : 1900;
       const startX = isRoot ? 0 : SUB_PAD_X;
-      let rx = 0;
-      let rowH = 0;
+      const gap = isRoot ? ROOT_GAP : SUB_GAP;
+      const orderedBoxes =
+        isLarge && childBoxes.length > 2
+          ? [...childBoxes].sort(
+              (a, b) =>
+                b.box.width * b.box.height - a.box.width * a.box.height ||
+                a.node.name.localeCompare(b.node.name)
+            )
+          : childBoxes;
 
-      for (const { box } of childBoxes) {
-        if (rx > 0 && rx + box.width > maxRowW) {
-          rx = 0;
-          cursorY += rowH + SUB_GAP;
-          rowH = 0;
-        }
+      const packedChildren =
+        isLarge && orderedBoxes.length > 2
+          ? scatterBoxesSpiral(
+              orderedBoxes.map(({ box }) => ({ width: box.width, height: box.height })),
+              gap,
+              isRoot ? 1.5 : 1.35
+            )
+          : packBoxesBalanced(
+              orderedBoxes.map(({ box }) => ({ width: box.width, height: box.height })),
+              gap,
+              isRoot ? 1.55 : 1.35,
+              contentW
+            );
+
+      for (let i = 0; i < orderedBoxes.length; i++) {
+        const { box } = orderedBoxes[i];
+        const pos = packedChildren.positions[i];
+        const ox = startX + pos.x;
+        const oy = cursorY + pos.y;
         for (const n of box.nodes) {
-          localNodes.push({ ...n, x: n.x + startX + rx, y: n.y + cursorY });
+          localNodes.push({ ...n, x: n.x + ox, y: n.y + oy });
         }
         for (const s of box.sections) {
-          localSections.push({ ...s, x: s.x + startX + rx, y: s.y + cursorY });
+          localSections.push({ ...s, x: s.x + ox, y: s.y + oy });
         }
-        rx += box.width + SUB_GAP;
-        contentW = Math.max(contentW, rx - SUB_GAP);
-        rowH = Math.max(rowH, box.height);
       }
-      cursorY += rowH;
+      contentW = Math.max(contentW, packedChildren.width);
+      cursorY += packedChildren.height;
     }
 
     if (isRoot) {
@@ -830,15 +1373,59 @@ function layoutByTopology(
   // Largest islands first
   islands.sort((a, b) => b.length - a.length);
 
+  const SPLIT_THRESHOLD = 20;
+  const clusters: NodeCluster[] = [];
+  islands.forEach((comp, idx) => {
+    if (comp.length <= SPLIT_THRESHOLD) {
+      const firstSegs = getDirSegments(comp[0]);
+      const sharedLabel =
+        firstSegs.length > 0 && comp.every((n) => n.file.directory === comp[0].file.directory)
+          ? comp[0].file.directory
+          : `Connected flow ${idx + 1}`;
+      clusters.push({ label: sharedLabel, nodes: comp });
+    } else {
+      clusters.push(...splitIntoDirectoryClusters(comp, 1, `Connected flow ${idx + 1}`, 26));
+    }
+  });
+
+  clusters.sort((a, b) => b.nodes.length - a.nodes.length || a.label.localeCompare(b.label));
+
+  // Generous Auto-view spacing so nodes and clusters breathe visually
+  const AUTO_CARD_GAP_X = 160;
+  const AUTO_ROW_GAP_Y = 120;
+  const AUTO_COL_GAP_X = 240;
+  const AUTO_PAD_X = 48;
+  const AUTO_PAD_TOP = 64;
+  const AUTO_PAD_BOTTOM = 44;
+  const AUTO_ISLAND_GAP = 380;
+
   const placed: LayoutNode[] = [];
   const sections: LayoutSection[] = [];
-  let cursorY = 0;
+  const islandBoxes: {
+    width: number;
+    height: number;
+    nodes: LayoutNode[];
+    section: LayoutSection;
+  }[] = [];
 
-  islands.forEach((comp, idx) => {
+  clusters.forEach((cluster, idx) => {
+    const comp = cluster.nodes;
     const compPaths = new Set(comp.map((n) => n.file.relativePath));
-    // Assign BFS depth from entry nodes (lowest in-degree in this component)
+    // Assign BFS depth using local in-degree inside this cluster
+    const localIn = new Map<string, number>();
+    for (const n of comp) {
+      localIn.set(n.file.relativePath, 0);
+    }
+    for (const n of comp) {
+      const p = n.file.relativePath;
+      for (const nxt of outAdj.get(p) ?? []) {
+        if (compPaths.has(nxt) && nxt !== p) {
+          localIn.set(nxt, (localIn.get(nxt) ?? 0) + 1);
+        }
+      }
+    }
     const roots = comp
-      .filter((n) => (inCount.get(n.file.relativePath) ?? 0) === 0)
+      .filter((n) => (localIn.get(n.file.relativePath) ?? 0) === 0)
       .map((n) => n.file.relativePath);
     if (roots.length === 0) {
       roots.push(comp[0].file.relativePath);
@@ -873,7 +1460,16 @@ function layoutByTopology(
     }
 
     const byDepth = new Map<number, GraphNode[]>();
+    let compArea = 0;
+    let maxCardH = 0;
+    const nodeHeights = new Map<string, number>();
     for (const n of comp) {
+      const h = measureCardHeight(n, foldState);
+      nodeHeights.set(n.file.relativePath, h);
+      compArea += (CARD_WIDTH + AUTO_CARD_GAP_X) * (h + AUTO_ROW_GAP_Y);
+      if (h > maxCardH) {
+        maxCardH = h;
+      }
       const d = depth.get(n.file.relativePath)!;
       const list = byDepth.get(d);
       if (list) {
@@ -884,60 +1480,195 @@ function layoutByTopology(
     }
 
     const depthKeys = Array.from(byDepth.keys()).sort((a, b) => a - b);
-    let maxColH = 0;
-    let colX = SECTION_PAD_X;
-
-    for (const d of depthKeys) {
-      const colNodes = byDepth.get(d)!;
-      let y = cursorY + SECTION_PAD_TOP;
-      for (const data of colNodes) {
-        const h = measureCardHeight(data, foldState);
-        placed.push({ data, x: colX, y, width: CARD_WIDTH, height: h });
-        y += h + ROW_GAP_Y;
-      }
-      maxColH = Math.max(maxColH, y - cursorY - ROW_GAP_Y);
-      colX += CARD_WIDTH + COLUMN_GAP_X;
+    const targetAspect = 1.5;
+    const baseTargetH = Math.max(maxCardH, 1600, Math.sqrt(compArea / targetAspect));
+    const candidateHeights = new Set<number>();
+    for (const mult of [0.55, 0.75, 1.0, 1.3, 1.65]) {
+      candidateHeights.add(Math.max(maxCardH, Math.round(baseTargetH * mult)));
     }
 
-    const zoneW = colX - COLUMN_GAP_X + SECTION_PAD_X;
-    const zoneH = maxColH + SECTION_PAD_BOTTOM;
-    sections.push({
-      id: `island:${idx}`,
-      label: `Connected flow ${idx + 1}`,
-      count: comp.length,
-      x: 0,
-      y: cursorY,
+    const packDepthBands = (targetH: number) => {
+      const colGroups: { nodes: LayoutNode[]; contentH: number }[] = [];
+      let maxContentH = 0;
+      let colX = AUTO_PAD_X;
+
+      for (const d of depthKeys) {
+        const rawCol = byDepth.get(d)!;
+        // Sort tallest-first inside each depth band so masonry sub-columns balance evenly
+        const colNodes =
+          rawCol.length > 1
+            ? [...rawCol].sort(
+                (a, b) =>
+                  (nodeHeights.get(b.file.relativePath) ?? 0) -
+                    (nodeHeights.get(a.file.relativePath) ?? 0) ||
+                  a.file.relativePath.localeCompare(b.file.relativePath)
+              )
+            : rawCol;
+        const colTotalH = colNodes.reduce(
+          (sum, n) => sum + (nodeHeights.get(n.file.relativePath) ?? 200) + AUTO_ROW_GAP_Y,
+          0
+        );
+        const subCols =
+          colNodes.length <= 2 || colTotalH <= targetH
+            ? 1
+            : Math.min(colNodes.length, Math.max(2, Math.ceil(colTotalH / targetH)));
+        const subHeights = new Array<number>(subCols).fill(0);
+        const subBuckets: LayoutNode[][] = Array.from({ length: subCols }, () => []);
+
+        for (const data of colNodes) {
+          const h = nodeHeights.get(data.file.relativePath) ?? measureCardHeight(data, foldState);
+          let sub = 0;
+          for (let c = 1; c < subCols; c++) {
+            if (subHeights[c] < subHeights[sub]) {
+              sub = c;
+            }
+          }
+          subBuckets[sub].push({
+            data,
+            x: colX + sub * (CARD_WIDTH + AUTO_CARD_GAP_X),
+            y: AUTO_PAD_TOP + subHeights[sub],
+            width: CARD_WIDTH,
+            height: h,
+          });
+          subHeights[sub] += h + AUTO_ROW_GAP_Y;
+        }
+        let usedSubCols = 0;
+        for (let s = 0; s < subCols; s++) {
+          if (subBuckets[s].length === 0) {
+            continue;
+          }
+          usedSubCols++;
+          const contentH = subHeights[s] - AUTO_ROW_GAP_Y;
+          maxContentH = Math.max(maxContentH, contentH);
+          colGroups.push({ nodes: subBuckets[s], contentH });
+        }
+        const bandW = usedSubCols * CARD_WIDTH + Math.max(0, usedSubCols - 1) * AUTO_CARD_GAP_X;
+        colX += bandW + AUTO_COL_GAP_X;
+      }
+
+      const zoneW = colX - AUTO_COL_GAP_X + AUTO_PAD_X;
+      const zoneH = AUTO_PAD_TOP + maxContentH + AUTO_PAD_BOTTOM;
+      return { colGroups, maxContentH, zoneW, zoneH };
+    };
+
+    let bestBand = packDepthBands(baseTargetH);
+    if (comp.length >= 4) {
+      let bestScore = Infinity;
+      for (const candH of candidateHeights) {
+        const res = packDepthBands(candH);
+        const aspectErr = Math.abs(Math.log(Math.max(1, res.zoneW) / Math.max(1, res.zoneH) / targetAspect));
+        const fillRatio = Math.min(1, compArea / Math.max(1, res.zoneW * res.zoneH));
+        const score = aspectErr + 0.45 * (1 - fillRatio);
+        if (score < bestScore) {
+          bestScore = score;
+          bestBand = res;
+        }
+      }
+    }
+
+    const localNodes: LayoutNode[] = [];
+    for (const cg of bestBand.colGroups) {
+      const offsetY = Math.round((bestBand.maxContentH - cg.contentH) / 2);
+      for (const node of cg.nodes) {
+        localNodes.push({ ...node, y: node.y + offsetY });
+      }
+    }
+
+    const { zoneW, zoneH } = bestBand;
+    islandBoxes.push({
       width: zoneW,
       height: zoneH,
-      style: 'zone',
+      nodes: localNodes,
+      section: {
+        id: `island:${idx}`,
+        label: cluster.label,
+        count: comp.length,
+        x: 0,
+        y: 0,
+        width: zoneW,
+        height: zoneH,
+        style: 'zone',
+      },
     });
-
-    cursorY += zoneH + SECTION_GAP_Y;
   });
 
+  // Scatter islands organically along a golden-angle elliptical spiral with guaranteed clearance
+  let islandsW = 0;
+  let cursorY = 0;
+  if (islandBoxes.length > 0) {
+    const scattered = scatterBoxesSpiral(
+      islandBoxes.map((b) => ({ width: b.width, height: b.height })),
+      AUTO_ISLAND_GAP,
+      1.48
+    );
+    for (let i = 0; i < islandBoxes.length; i++) {
+      const box = islandBoxes[i];
+      const pos = scattered.positions[i];
+      for (const n of box.nodes) {
+        placed.push({ ...n, x: n.x + pos.x, y: n.y + pos.y });
+      }
+      sections.push({ ...box.section, x: pos.x, y: pos.y });
+    }
+    islandsW = scattered.width;
+    cursorY = scattered.height + AUTO_ISLAND_GAP + 80;
+  }
+
   if (orphans.length > 0) {
-    const cols = Math.min(4, Math.max(1, orphans.length));
-    const colHeights = Array(cols).fill(0);
+    const orphanGapX = AUTO_CARD_GAP_X;
+    const orphanGapY = AUTO_ROW_GAP_Y;
+    const orphanHeights = orphans.map((data) => measureCardHeight(data, foldState));
+    const preferredColsFromWidth =
+      islandsW > 0
+        ? Math.max(1, Math.floor((islandsW - AUTO_PAD_X * 2 + orphanGapX) / (CARD_WIDTH + orphanGapX)))
+        : 1;
+    const cols = chooseCardGridCols(
+      orphanHeights,
+      orphanGapX,
+      orphanGapY,
+      1.8,
+      Math.max(12, Math.min(20, preferredColsFromWidth))
+    );
+    const colHeights = Array<number>(cols).fill(0);
+    const colBuckets: LayoutNode[][] = Array.from({ length: cols }, () => []);
     for (let i = 0; i < orphans.length; i++) {
       const data = orphans[i];
-      const h = measureCardHeight(data, foldState);
-      const col = i % cols;
-      placed.push({
+      const h = orphanHeights[i];
+      let col = 0;
+      for (let c = 1; c < cols; c++) {
+        if (colHeights[c] < colHeights[col]) {
+          col = c;
+        }
+      }
+      colBuckets[col].push({
         data,
-        x: SECTION_PAD_X + col * (CARD_WIDTH + 48),
-        y: cursorY + SECTION_PAD_TOP + colHeights[col],
+        x: AUTO_PAD_X + col * (CARD_WIDTH + orphanGapX),
+        y: cursorY + AUTO_PAD_TOP + colHeights[col],
         width: CARD_WIDTH,
         height: h,
       });
-      colHeights[col] += h + ROW_GAP_Y;
+      colHeights[col] += h + orphanGapY;
     }
-    const zoneW = SECTION_PAD_X * 2 + cols * CARD_WIDTH + Math.max(0, cols - 1) * 48;
-    const zoneH = SECTION_PAD_TOP + Math.max(...colHeights) - ROW_GAP_Y + SECTION_PAD_BOTTOM;
+    const usedCols = Math.min(cols, orphans.length);
+    const maxOrphanH = Math.max(...colHeights) - orphanGapY;
+    const zoneW = AUTO_PAD_X * 2 + usedCols * CARD_WIDTH + Math.max(0, usedCols - 1) * orphanGapX;
+    const zoneH = AUTO_PAD_TOP + maxOrphanH + AUTO_PAD_BOTTOM;
+    const orphanOffsetX = islandsW > zoneW ? Math.round((islandsW - zoneW) / 2) : 0;
+    for (let c = 0; c < cols; c++) {
+      const bucket = colBuckets[c];
+      if (bucket.length === 0) {
+        continue;
+      }
+      const actualH = colHeights[c] - orphanGapY;
+      const offsetY = Math.round((maxOrphanH - actualH) / 2);
+      for (const node of bucket) {
+        placed.push({ ...node, x: node.x + orphanOffsetX, y: node.y + offsetY });
+      }
+    }
     sections.push({
       id: 'orphans',
       label: 'Standalone & unreferenced',
       count: orphans.length,
-      x: 0,
+      x: orphanOffsetX,
       y: cursorY,
       width: zoneW,
       height: zoneH,

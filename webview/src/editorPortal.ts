@@ -34,8 +34,8 @@ const darkCardTheme = EditorView.theme(
   {
     '&': {
       height: '100%',
-      backgroundColor: '#0f0f10',
-      color: '#d4d4d8',
+      backgroundColor: '#141415',
+      color: '#c4c4cc',
       fontSize: '13.5px',
     },
     '.cm-scroller': {
@@ -46,9 +46,9 @@ const darkCardTheme = EditorView.theme(
       padding: '14px 0',
     },
     '.cm-gutters': {
-      backgroundColor: '#0d0d10',
-      color: '#52525b',
-      borderRight: '1px solid #1e1e24',
+      backgroundColor: '#141415',
+      color: '#7e7e88',
+      borderRight: '1px solid #22222a',
     },
     '.cm-activeLine': {
       backgroundColor: 'rgba(255, 255, 255, 0.03)',
@@ -98,6 +98,7 @@ const lightCardTheme = EditorView.theme(
 export class EditorPortal {
   private active: ActiveEditor | null = null;
   private pendingOriginRect: ScreenRect | null = null;
+  private previousFocus: HTMLElement | null = null;
   private themeCompartment = new Compartment();
   private themeMode: 'dark' | 'light' = 'dark';
 
@@ -133,6 +134,9 @@ export class EditorPortal {
 
     // Flush any pending debounced edits from the previous file before replacing it
     this.flushPendingEdit();
+    if (!this.active && document.activeElement instanceof HTMLElement) {
+      this.previousFocus = document.activeElement;
+    }
     this.destroyActive();
 
     const origin = this.pendingOriginRect;
@@ -140,6 +144,14 @@ export class EditorPortal {
 
     const el = document.createElement('div');
     el.className = 'expanded-node-editor';
+    // Prevent Escape inside Quick View from bubbling to window and clearing the selected node
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.close();
+      }
+    });
 
     const header = document.createElement('div');
     header.className = 'fe-header';
@@ -370,7 +382,12 @@ export class EditorPortal {
     }
     this.flushPendingEdit();
     const closingPath = this.active.relativePath;
+    const prev = this.previousFocus;
+    this.previousFocus = null;
     this.destroyActive();
+    if (prev && prev.isConnected) {
+      prev.focus();
+    }
     this.callbacks.onClose(closingPath);
   }
 

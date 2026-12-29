@@ -1,4 +1,5 @@
 import type { CanvasLayout } from './layout';
+import { getCanvasPalette, type ThemeMode } from './canvasTheme';
 
 export interface MinimapState {
   layout: CanvasLayout | null;
@@ -12,6 +13,7 @@ export interface MinimapState {
   tracedPaths: Set<string>;
   searchMatchPaths?: Set<string>;
   selectedPath?: string | null;
+  theme?: ThemeMode;
 }
 
 /**
@@ -50,7 +52,9 @@ export class CanvasMinimap {
       this.canvas.height = Math.round(h * dpr);
     }
 
-    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+    const theme: ThemeMode =
+      state.theme ?? (document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark');
+    const pTheme = getCanvasPalette(theme);
     const ctx = this.ctx;
     ctx.save();
     ctx.scale(dpr, dpr);
@@ -77,21 +81,30 @@ export class CanvasMinimap {
       const ny = offsetY + (node.y - minY) * scale;
       const nw = Math.max(3, node.width * scale);
       const nh = Math.max(2, node.height * scale);
+      const isLive = state.livePaths.has(p);
+      const isErr = state.errorPaths.has(p);
 
-      if (state.livePaths.has(p)) {
-        ctx.fillStyle = '#10b981';
-      } else if (state.errorPaths.has(p)) {
-        ctx.fillStyle = '#ef4444';
+      if (isLive) {
+        ctx.fillStyle = pTheme.positive;
+      } else if (isErr) {
+        ctx.fillStyle = pTheme.negative;
       } else if (state.tracedPaths.has(p)) {
-        ctx.fillStyle = '#38bdf8';
+        ctx.fillStyle = pTheme.accent;
       } else if (state.searchMatchPaths?.has(p)) {
-        ctx.fillStyle = isLight ? '#18181b' : '#e5e7eb';
+        ctx.fillStyle = pTheme.minimap.searchFill;
       } else {
-        ctx.fillStyle = isLight ? 'rgba(82, 82, 91, 0.4)' : 'rgba(113, 113, 122, 0.55)';
+        ctx.fillStyle = pTheme.minimap.defaultFill;
       }
       ctx.fillRect(nx, ny, nw, nh);
+
+      // Non-hue cue for colorblind users: crisp outline on errors
+      if (isErr && !isLive) {
+        ctx.strokeStyle = pTheme.textPrimary;
+        ctx.lineWidth = 0.75;
+        ctx.strokeRect(nx, ny, nw, nh);
+      }
       if (state.selectedPath && p === state.selectedPath) {
-        ctx.strokeStyle = '#38bdf8';
+        ctx.strokeStyle = pTheme.accent;
         ctx.lineWidth = 1.5;
         ctx.strokeRect(nx - 1, ny - 1, nw + 2, nh + 2);
       }
@@ -108,8 +121,8 @@ export class CanvasMinimap {
     const vw = visW * scale;
     const vh = visH * scale;
 
-    ctx.strokeStyle = isLight ? 'rgba(24, 24, 27, 0.72)' : 'rgba(228, 228, 231, 0.78)';
-    ctx.fillStyle = isLight ? 'rgba(24, 24, 27, 0.06)' : 'rgba(255, 255, 255, 0.06)';
+    ctx.strokeStyle = pTheme.minimap.viewportStroke;
+    ctx.fillStyle = pTheme.minimap.viewportFill;
     ctx.lineWidth = 1;
     ctx.fillRect(vx, vy, vw, vh);
     ctx.strokeRect(vx, vy, vw, vh);
