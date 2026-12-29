@@ -236,6 +236,8 @@ export class BlackboxCanvas {
         nv.container.position.set(updated.x, updated.y);
       }
     }
+    this.hoverLineLayer.clear();
+    this.hoveredLine = null;
     this.applyHighlightState();
     this.cullViewport();
     this.fitToView();
@@ -815,7 +817,7 @@ export class BlackboxCanvas {
       }
       if (nextLine !== this.hoveredLine) {
         this.hoveredLine = nextLine;
-        this.drawHoverLine(node, nextLine);
+        this.drawHoverLine(view.node, nextLine);
         this.redrawEdges();
       }
     });
@@ -838,8 +840,8 @@ export class BlackboxCanvas {
           view,
           startClientX: e.global.x,
           startClientY: e.global.y,
-          origX: node.x,
-          origY: node.y,
+          origX: view.node.x,
+          origY: view.node.y,
           moved: false,
         };
       }
