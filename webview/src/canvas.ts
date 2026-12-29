@@ -129,6 +129,7 @@ export class BlackboxCanvas {
   private rawEdges: GraphEdge[] = [];
   private layoutMode: LayoutMode = 'auto';
   private routesByFile = new Map<string, HttpEndpoint[]>();
+  private neighborsByPath = new Map<string, Set<string>>();
   private notesByFile = new Map<string, string>();
   private diagnosticsByFile = new Map<string, FileDiagnosticsPayload>();
   private changedLinesByFile = new Map<string, ChangedLine[]>();
@@ -170,6 +171,13 @@ export class BlackboxCanvas {
   private onWindowPointerMove: ((e: PointerEvent) => void) | null = null;
   private onWindowPointerUp: (() => void) | null = null;
   private onWindowBlur: (() => void) | null = null;
+  private onContextLost: ((e: Event) => void) | null = null;
+  private onContextRestored: (() => void) | null = null;
+  private reducedMotionQuery: MediaQueryList | null = null;
+  private onReducedMotionChange: ((e: MediaQueryListEvent) => void) | null = null;
+  private prefersReducedMotion = false;
+  private contextLost = false;
+  private bakeRafId: number | null = null;
   private lspOverlay: {
     sourcePath: string;
     sourceLine: number;
@@ -235,6 +243,27 @@ export class BlackboxCanvas {
       this.scheduleCull();
     });
     this.resizeObserver.observe(this.host);
+
+    if (typeof window.matchMedia === 'function') {
+      const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+      this.prefersReducedMotion = mq.matches;
+      this.reducedMotionQuery = mq;
+      this.onReducedMotionChange = (e) => {
+        this.prefersReducedMotion = e.matches;
+      };
+      mq.addEventListener?.('change', this.onReducedMotionChange);
+    }
+
+    this.onContextLost = (e) => {
+      e.preventDefault();
+      this.contextLost = true;
+    };
+    this.onContextRestored = () => {
+      this.contextLost = false;
+      this.renderScene();
+    };
+    this.app.canvas.addEventListener('webglcontextlost', this.onContextLost, false);
+    this.app.canvas.addEventListener('webglcontextrestored', this.onContextRestored, false);
 
     this.app.ticker.add(() => this.tickPulses());
     this.bindInteractions();
@@ -349,6 +378,19 @@ export class BlackboxCanvas {
       window.clearTimeout(this.crispTimer);
       this.crispTimer = null;
     }
+    if (this.bakeRafId !== null) {
+      cancelAnimationFrame(this.bakeRafId);
+      this.bakeRafId = null;
+    }
+    if (this.reducedMotionQuery && this.onReducedMotionChange) {
+      this.reducedMotionQuery.removeEventListener?.('change', this.onReducedMotionChange);
+    }
+    if (this.mounted && this.onContextLost) {
+      this.app.canvas.removeEventListener('webglcontextlost', this.onContextLost, false);
+    }
+    if (this.mounted && this.onContextRestored) {
+      this.app.canvas.removeEventListener('webglcontextrestored', this.onContextRestored, false);
+    }
     for (const timer of this.changedLineTimers.values()) {
       window.clearTimeout(timer);
     }
@@ -383,6 +425,21 @@ export class BlackboxCanvas {
     const preserve = options?.preserveCamera === true && this.layout !== null;
     this.rawNodes = nodes;
     this.rawEdges = edges;
+    this.neighborsByPath.clear();
+    for (const e of edges) {
+      let srcSet = this.neighborsByPath.get(e.source);
+      if (!srcSet) {
+        srcSet = new Set();
+        this.neighborsByPath.set(e.source, srcSet);
+      }
+      srcSet.add(e.target);
+      let dstSet = this.neighborsByPath.get(e.target);
+      if (!dstSet) {
+        dstSet = new Set();
+        this.neighborsByPath.set(e.target, dstSet);
+      }
+      dstSet.add(e.source);
+    }
     this.routesByFile.clear();
     for (const r of routes) {
       const list = this.routesByFile.get(r.filePath);
@@ -1458,7 +1515,7 @@ export class BlackboxCanvas {
       this.cameraAnimId = null;
     }
 
-    const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const reducedMotion = this.prefersReducedMotion;
     if (reducedMotion || durationMs <= 0) {
       this.zoom = targetZoom;
       this.world.scale.set(this.zoom);
@@ -1647,19 +1704,33 @@ export class BlackboxCanvas {
   }
 
   private refreshVisibleTextures(): void {
-    if (!this.layout || !this.mounted) {
+    if (!this.layout || !this.mounted || this.contextLost) {
       return;
     }
+    const MAX_BAKES_PER_FRAME = 10;
+    let bakedCount = 0;
+    let hasMore = false;
     for (const nv of this.nodeViews) {
       if (!nv.container.visible || nv.showingMacro || nv.node.isFolder || this.layoutMode === 'treemap') {
         continue;
       }
       const target = this.desiredRasterScale(nv.node.width, nv.node.height);
       if (nv.detailDirty || target > nv.rasterScale + 0.25) {
+        if (bakedCount >= MAX_BAKES_PER_FRAME) {
+          hasMore = true;
+          break;
+        }
         this.ensureDetailTextures(nv, target);
         nv.macroSprite.visible = false;
         nv.detailContainer.visible = true;
+        bakedCount++;
       }
+    }
+    if (hasMore && this.bakeRafId === null) {
+      this.bakeRafId = requestAnimationFrame(() => {
+        this.bakeRafId = null;
+        this.refreshVisibleTextures();
+      });
     }
   }
 
@@ -1757,17 +1828,10 @@ export class BlackboxCanvas {
   }
 
   private isConnectedTo(anchor: string, path: string): boolean {
-    if (!this.layout) {
-      return false;
-    }
     if (path === anchor) {
       return true;
     }
-    return this.layout.edges.some(
-      (e) =>
-        (e.source === anchor && e.target === path) ||
-        (e.target === anchor && e.source === path)
-    );
+    return this.neighborsByPath.get(anchor)?.has(path) ?? false;
   }
 
   private renderScene(): void {
@@ -3270,7 +3334,7 @@ export class BlackboxCanvas {
     this.pulseLayer.clear();
 
     const pal = getCanvasPalette(this.theme);
-    const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const reducedMotion = this.prefersReducedMotion;
     if (this.tracedPaths.size > 0 && this.showEdges && !reducedMotion) {
       this.flowPhase = (this.flowPhase + 0.00068 * Math.min(50, this.app.ticker.deltaMS)) % 1;
       for (const edge of this.layout.edges) {
