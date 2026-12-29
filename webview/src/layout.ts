@@ -15,13 +15,14 @@ export interface CanvasLayout {
   bounds: { minX: number; minY: number; maxX: number; maxY: number };
 }
 
-export const CARD_WIDTH = 440;
-export const CARD_HEADER_HEIGHT = 34;
+export const CARD_WIDTH = 468;
+export const CARD_HEADER_HEIGHT = 40;
+export const CARD_FOOTER_HEIGHT = 26;
 export const CARD_PAD_Y = 12;
-export const CARD_LINE_HEIGHT = 13.5;
+export const CARD_LINE_HEIGHT = 14;
 export const MAX_PREVIEW_LINES = 68;
 const COLUMN_GAP_X = 120;
-const ROW_GAP_Y = 48;
+const ROW_GAP_Y = 52;
 
 /**
  * Clean spacious multi-column layout where tall syntax-highlighted code cards
@@ -63,7 +64,9 @@ export function computeGraphLayout(nodes: GraphNode[], edges: GraphEdge[]): Canv
       4,
       Math.min(MAX_PREVIEW_LINES, data.previewLines.length || data.file.lineCount || 8)
     );
-    const height = Math.round(CARD_HEADER_HEIGHT + CARD_PAD_Y * 2 + lineCount * CARD_LINE_HEIGHT);
+    const height = Math.round(
+      CARD_HEADER_HEIGHT + CARD_PAD_Y * 2 + lineCount * CARD_LINE_HEIGHT + CARD_FOOTER_HEIGHT
+    );
 
     // Place in the shortest column among the natural left-to-right flow
     let col = i % colCount;

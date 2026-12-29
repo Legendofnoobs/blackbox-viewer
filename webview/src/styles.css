@@ -155,7 +155,7 @@ button:hover {
 }
 
 .hidden {
-  display: none;
+  display: none !important;
 }
 
 .live-pill {
@@ -346,4 +346,42 @@ button:hover {
   margin-left: 6px;
   padding: 2px 7px;
   font-size: 12px;
+}
+
+.node-actions {
+  position: fixed;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 7px;
+  background: rgba(20, 20, 25, 0.94);
+  border: 1px solid #2e2e38;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(8px);
+  z-index: 15;
+}
+
+.node-actions button {
+  padding: 2px 7px;
+  font-size: 11px;
+  background: #1b1b22;
+  border-color: #2c2c36;
+  color: #d4d4d8;
+}
+
+.node-actions button:hover {
+  background: #272731;
+  color: #f4f4f5;
+}
+
+.node-actions #na-trace {
+  color: #38bdf8;
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+.node-actions #na-focus.active {
+  color: #fbbf24;
+  border-color: rgba(251, 191, 36, 0.45);
+  background: rgba(251, 191, 36, 0.14);
 }

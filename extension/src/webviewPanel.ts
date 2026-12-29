@@ -7,9 +7,9 @@ import { DocumentSyncManager } from './documentSync';
 type WebviewMessage =
   | { type: 'webview:ready' }
   | { type: 'repo:rescan'; includeHidden: boolean }
-  | { type: 'file:open'; relativePath: string }
+  | { type: 'file:open'; relativePath: string; line?: number }
   | { type: 'file:preload'; relativePath: string }
-  | { type: 'file:openInPlace'; relativePath: string }
+  | { type: 'file:openInPlace'; relativePath: string; line?: number }
   | { type: 'file:read'; relativePath: string }
   | { type: 'file:edit'; relativePath: string; content: string }
   | { type: 'file:save'; relativePath: string }
@@ -134,7 +134,12 @@ export class BlackboxWebviewPanel {
         }
         const target = path.join(this.currentRoot, msg.relativePath);
         const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(target));
-        await vscode.window.showTextDocument(doc, vscode.ViewColumn.Beside);
+        const editor = await vscode.window.showTextDocument(doc, vscode.ViewColumn.Beside);
+        if (msg.line && msg.line > 0) {
+          const pos = new vscode.Position(Math.min(msg.line - 1, Math.max(0, doc.lineCount - 1)), 0);
+          editor.selection = new vscode.Selection(pos, pos);
+          editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
+        }
         break;
       }
       case 'file:preload': {
@@ -158,11 +163,16 @@ export class BlackboxWebviewPanel {
           (d) => d.uri.fsPath === uri.fsPath
         );
         const doc = existing ?? (await vscode.workspace.openTextDocument(uri));
-        await vscode.window.showTextDocument(doc, {
+        const editor = await vscode.window.showTextDocument(doc, {
           viewColumn: this.panel.viewColumn ?? vscode.ViewColumn.Active,
           preview: false,
           preserveFocus: false,
         });
+        if (msg.line && msg.line > 0) {
+          const pos = new vscode.Position(Math.min(msg.line - 1, Math.max(0, doc.lineCount - 1)), 0);
+          editor.selection = new vscode.Selection(pos, pos);
+          editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
+        }
         break;
       }
       case 'file:read': {
