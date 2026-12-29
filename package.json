@@ -1,0 +1,15 @@
+{
+  "name": "blackbox-viewer",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Rust-powered multi-language code canvas VS Code extension",
+  "scripts": {
+    "build:engine": "cargo build --release --workspace",
+    "build:engine:debug": "cargo build --workspace",
+    "test:engine": "cargo test --workspace",
+    "build:webview": "pnpm --filter blackbox-webview build",
+    "build:extension": "pnpm --filter blackbox-viewer-extension build",
+    "build": "pnpm build:engine:debug && pnpm build:webview && pnpm build:extension",
+    "typecheck": "pnpm --filter blackbox-webview typecheck && pnpm --filter blackbox-viewer-extension typecheck"
+  }
+}
