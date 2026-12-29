@@ -27,6 +27,7 @@ dependencies = [
  "bb-scanner",
  "petgraph",
  "rayon",
+ "serde_json",
  "tempfile",
  "thiserror",
 ]
