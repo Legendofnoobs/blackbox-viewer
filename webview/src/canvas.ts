@@ -1,5 +1,6 @@
 import { Application, Container, Graphics, Sprite, Text, TextStyle, Texture } from 'pixi.js';
 import {
+  CARD_FOOTER_HEIGHT,
   CARD_HEADER_HEIGHT,
   CARD_LINE_HEIGHT,
   CARD_PAD_Y,
@@ -9,7 +10,7 @@ import {
   type LayoutNode,
 } from './layout';
 import { tokenizeLine } from './syntax';
-import type { GraphEdge, GraphNode } from './types';
+import type { FileCategory, GraphEdge, GraphNode, HttpEndpoint, Language } from './types';
 
 export type ZoomTier = 'MACRO' | 'MESO' | 'MICRO';
 
@@ -21,16 +22,19 @@ export interface ScreenRect {
 }
 
 export interface CanvasCallbacks {
-  onOpenFile: (relativePath: string, originRect: ScreenRect) => void;
-  onHoverFile?: (relativePath: string) => void;
+  onOpenFile: (relativePath: string, originRect: ScreenRect, line?: number) => void;
+  onHoverFile?: (relativePath: string, rect: ScreenRect) => void;
+  onHoverLeave?: () => void;
   onZoomChange: (zoom: number, tier: ZoomTier) => void;
 }
 
 interface NodeView {
   node: LayoutNode;
   container: Container;
+  sprite: Sprite;
   border: Graphics;
   texture: Texture;
+  rasterScale: number;
 }
 
 interface ActivePulse {
@@ -46,15 +50,63 @@ const MACRO_THRESHOLD = 0.42;
 const MICRO_THRESHOLD = 0.9;
 const PULSE_DURATION_MS = 4500;
 const CARD_RADIUS = 10;
+const GUTTER_X = 38;
 const CODE_FONT = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+
+const LANG_CHIPS: Partial<Record<Language, { label: string; dot: string }>> = {
+  typeScript: { label: 'TS', dot: '#3b82f6' },
+  tsx: { label: 'TSX', dot: '#60a5fa' },
+  javaScript: { label: 'JS', dot: '#eab308' },
+  jsx: { label: 'JSX', dot: '#facc15' },
+  python: { label: 'PY', dot: '#10b981' },
+  rust: { label: 'RS', dot: '#f97316' },
+  go: { label: 'GO', dot: '#06b6d4' },
+  sql: { label: 'SQL', dot: '#a855f7' },
+};
+
+const ROLE_LABELS: Record<FileCategory, string> = {
+  uiComponent: 'UI',
+  pageOrEntry: 'ENTRY',
+  apiClient: 'API',
+  routeOrRouter: 'ROUTE',
+  controllerOrHandler: 'CTRL',
+  serviceOrDomain: 'SVC',
+  dataOrSchema: 'DATA',
+  utility: 'UTIL',
+  source: 'SRC',
+  config: 'CFG',
+  test: 'TEST',
+  generated: 'GEN',
+  asset: 'ASSET',
+  docs: 'DOCS',
+};
+
+const ROLE_ACCENTS: Record<FileCategory, number> = {
+  uiComponent: 0x3b82f6,
+  pageOrEntry: 0x6366f1,
+  apiClient: 0x06b6d4,
+  routeOrRouter: 0xf59e0b,
+  controllerOrHandler: 0xf97316,
+  serviceOrDomain: 0x10b981,
+  dataOrSchema: 0xa855f7,
+  utility: 0x64748b,
+  source: 0x52525b,
+  config: 0x52525b,
+  test: 0x22c55e,
+  generated: 0x3f3f46,
+  asset: 0x71717a,
+  docs: 0x8b5cf6,
+};
 
 export class BlackboxCanvas {
   private app = new Application();
   private world = new Container();
+  private shadowLayer = new Graphics();
   private edgeLayer = new Graphics();
   private pulseLayer = new Graphics();
   private nodeLayer = new Container();
   private layout: CanvasLayout | null = null;
+  private routesByFile = new Map<string, HttpEndpoint[]>();
   private nodeViews: NodeView[] = [];
   private activePulses = new Map<string, ActivePulse>();
   private diffBadges = new Map<string, Text>();
@@ -63,6 +115,7 @@ export class BlackboxCanvas {
   private currentTier: ZoomTier = 'MESO';
   private showEdges = true;
   private hoveredPath: string | null = null;
+  private focusedNeighborPath: string | null = null;
   private tracedPaths = new Set<string>();
   private searchQuery = '';
   private flowPhase = 0;
@@ -73,6 +126,7 @@ export class BlackboxCanvas {
   private worldStartY = 0;
   private mounted = false;
   private cullScheduled = false;
+  private crispTimer: number | null = null;
   private cameraAnimId: number | null = null;
   private savedCamera: { x: number; y: number; zoom: number } | null = null;
 
@@ -95,7 +149,7 @@ export class BlackboxCanvas {
     });
 
     this.host.appendChild(this.app.canvas);
-    this.world.addChild(this.nodeLayer, this.edgeLayer, this.pulseLayer);
+    this.world.addChild(this.shadowLayer, this.nodeLayer, this.edgeLayer, this.pulseLayer);
     this.app.stage.addChild(this.world);
 
     this.app.ticker.add(() => this.tickPulses());
@@ -103,9 +157,19 @@ export class BlackboxCanvas {
     this.mounted = true;
   }
 
-  public setGraph(nodes: GraphNode[], edges: GraphEdge[]): void {
+  public setGraph(nodes: GraphNode[], edges: GraphEdge[], routes: HttpEndpoint[] = []): void {
+    this.routesByFile.clear();
+    for (const r of routes) {
+      const list = this.routesByFile.get(r.filePath);
+      if (list) {
+        list.push(r);
+      } else {
+        this.routesByFile.set(r.filePath, [r]);
+      }
+    }
     this.layout = computeGraphLayout(nodes, edges);
     this.hoveredPath = null;
+    this.focusedNeighborPath = null;
     this.renderScene();
     this.fitToView();
   }
@@ -123,6 +187,7 @@ export class BlackboxCanvas {
 
   public setTracedPaths(paths: string[]): void {
     this.tracedPaths = new Set(paths);
+    this.focusedNeighborPath = null;
     this.applyHighlightState();
     this.redrawEdges();
   }
@@ -131,6 +196,18 @@ export class BlackboxCanvas {
     this.tracedPaths.clear();
     this.applyHighlightState();
     this.redrawEdges();
+  }
+
+  public toggleFocusNeighbors(relativePath: string): boolean {
+    if (this.focusedNeighborPath === relativePath) {
+      this.focusedNeighborPath = null;
+    } else {
+      this.focusedNeighborPath = relativePath;
+      this.tracedPaths.clear();
+    }
+    this.applyHighlightState();
+    this.redrawEdges();
+    return this.focusedNeighborPath === relativePath;
   }
 
   public markLiveEdit(relativePath: string, addedLines: number, removedLines: number): void {
@@ -164,7 +241,6 @@ export class BlackboxCanvas {
       return null;
     }
 
-    // Save camera so closing the expanded editor returns cleanly where the user was
     if (!this.savedCamera) {
       this.savedCamera = {
         x: this.world.position.x,
@@ -188,7 +264,7 @@ export class BlackboxCanvas {
     const targetX = viewW / 2 - (node.x + node.width / 2) * targetZoom;
     const targetY = padTop + (availH - node.height * targetZoom) / 2 - node.y * targetZoom;
 
-    this.animateCameraTo(targetX, targetY, targetZoom, 260);
+    this.animateCameraTo(targetX, targetY, targetZoom, 220);
     return {
       left: node.x * targetZoom + targetX,
       top: node.y * targetZoom + targetY,
@@ -203,10 +279,15 @@ export class BlackboxCanvas {
     }
     const { x, y, zoom } = this.savedCamera;
     this.savedCamera = null;
-    this.animateCameraTo(x, y, zoom, 260);
+    this.animateCameraTo(x, y, zoom, 240);
   }
 
-  private animateCameraTo(targetX: number, targetY: number, targetZoom: number, durationMs: number): void {
+  private animateCameraTo(
+    targetX: number,
+    targetY: number,
+    targetZoom: number,
+    durationMs: number
+  ): void {
     if (this.cameraAnimId !== null) {
       cancelAnimationFrame(this.cameraAnimId);
       this.cameraAnimId = null;
@@ -220,7 +301,6 @@ export class BlackboxCanvas {
     const step = (now: number) => {
       const elapsed = now - startTime;
       const rawT = Math.min(1, elapsed / durationMs);
-      // Cubic ease-out
       const t = 1 - Math.pow(1 - rawT, 3);
 
       this.zoom = startZoom + (targetZoom - startZoom) * t;
@@ -254,7 +334,7 @@ export class BlackboxCanvas {
     const targetZoom = Math.max(0.95, this.zoom);
     const targetX = viewW / 2 - (node.x + node.width / 2) * targetZoom;
     const targetY = viewH / 2 - (node.y + Math.min(node.height / 2, 220)) * targetZoom;
-    this.animateCameraTo(targetX, targetY, targetZoom, 280);
+    this.animateCameraTo(targetX, targetY, targetZoom, 260);
   }
 
   public focusFirstMatch(): void {
@@ -276,7 +356,7 @@ export class BlackboxCanvas {
     const contentH = Math.max(1, maxY - minY);
     const viewW = this.host.clientWidth || 800;
     const viewH = this.host.clientHeight || 600;
-    const padTop = 70;
+    const padTop = 72;
     const pad = 42;
 
     const availW = Math.max(100, viewW - pad * 2);
@@ -308,7 +388,52 @@ export class BlackboxCanvas {
   private updateLodTier(): void {
     this.currentTier = this.computeTier(this.zoom);
     this.callbacks.onZoomChange(this.zoom, this.currentTier);
+    if (this.hoveredPath) {
+      const rect = this.getNodeScreenRect(this.hoveredPath);
+      if (rect) {
+        this.callbacks.onHoverFile?.(this.hoveredPath, rect);
+      }
+    }
     this.scheduleCull();
+    this.scheduleCrispRerender();
+  }
+
+  private scheduleCrispRerender(): void {
+    if (this.crispTimer !== null) {
+      window.clearTimeout(this.crispTimer);
+    }
+    this.crispTimer = window.setTimeout(() => {
+      this.crispTimer = null;
+      this.refreshVisibleTextures();
+    }, 85);
+  }
+
+  private desiredRasterScale(width: number, height: number): number {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const raw = dpr * Math.max(1, this.zoom);
+    // Bucket into crisp steps (2x, 3x, 4x) and cap texture size to 4096px
+    const bucketed = raw <= 2.2 ? 2 : raw <= 3.2 ? 3 : 4;
+    const maxScaleForTex = Math.min(4096 / width, 4096 / height);
+    return Math.max(1.5, Math.min(bucketed, maxScaleForTex));
+  }
+
+  private refreshVisibleTextures(): void {
+    if (!this.layout || !this.mounted) {
+      return;
+    }
+    for (const nv of this.nodeViews) {
+      if (!nv.container.visible) {
+        continue;
+      }
+      const target = this.desiredRasterScale(nv.node.width, nv.node.height);
+      if (target > nv.rasterScale + 0.25) {
+        const nextTex = this.renderCardTexture(nv.node, target);
+        nv.sprite.texture = nextTex;
+        nv.texture.destroy(true);
+        nv.texture = nextTex;
+        nv.rasterScale = target;
+      }
+    }
   }
 
   private scheduleCull(): void {
@@ -334,10 +459,16 @@ export class BlackboxCanvas {
     const maxX = (viewW - this.world.position.x) / this.zoom + margin;
     const maxY = (viewH - this.world.position.y) / this.zoom + margin;
 
+    this.shadowLayer.clear();
     for (const nv of this.nodeViews) {
       const n = nv.node;
-      nv.container.visible =
+      const visible =
         n.x + n.width >= minX && n.x <= maxX && n.y + n.height >= minY && n.y <= maxY;
+      nv.container.visible = visible;
+      if (visible) {
+        this.shadowLayer.roundRect(n.x + 2, n.y + 8, n.width, n.height, CARD_RADIUS + 2);
+        this.shadowLayer.fill({ color: 0x000000, alpha: 0.42 });
+      }
     }
 
     this.redrawEdges();
@@ -354,17 +485,17 @@ export class BlackboxCanvas {
     return node.symbols.some((s) => s.name.toLowerCase().includes(q));
   }
 
-  private isConnectedToHovered(path: string): boolean {
-    if (!this.hoveredPath || !this.layout) {
+  private isConnectedTo(anchor: string, path: string): boolean {
+    if (!this.layout) {
       return false;
     }
-    if (path === this.hoveredPath) {
+    if (path === anchor) {
       return true;
     }
     return this.layout.edges.some(
       (e) =>
-        (e.source === this.hoveredPath && e.target === path) ||
-        (e.target === this.hoveredPath && e.source === path)
+        (e.source === anchor && e.target === path) ||
+        (e.target === anchor && e.source === path)
     );
   }
 
@@ -373,6 +504,7 @@ export class BlackboxCanvas {
       nv.texture.destroy(true);
     }
     this.nodeLayer.removeChildren().forEach((c) => c.destroy({ children: true }));
+    this.shadowLayer.clear();
     this.edgeLayer.clear();
     this.nodeViews = [];
 
@@ -387,16 +519,69 @@ export class BlackboxCanvas {
     }
 
     this.applyHighlightState();
-    this.redrawEdges();
+    this.cullViewport();
   }
 
-  /**
-   * Renders a full syntax-highlighted file card onto a HiDPI offscreen canvas
-   * and uploads it as a single WebGL textured quad for crisp 60fps zooming.
-   */
   private createCodeCardView(node: LayoutNode): NodeView {
     const { data, width, height } = node;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const rasterScale = this.desiredRasterScale(width, height);
+    const texture = this.renderCardTexture(node, rasterScale);
+    const sprite = new Sprite(texture);
+    sprite.width = width;
+    sprite.height = height;
+
+    const border = new Graphics();
+    const container = new Container();
+    container.position.set(node.x, node.y);
+    container.eventMode = 'static';
+    container.cursor = 'pointer';
+    container.addChild(sprite, border);
+
+    const view: NodeView = { node, container, sprite, border, texture, rasterScale };
+    this.drawBorder(view, false, false, false);
+
+    container.on('pointerover', () => {
+      this.hoveredPath = data.file.relativePath;
+      const rect = this.getNodeScreenRect(data.file.relativePath);
+      if (rect) {
+        this.callbacks.onHoverFile?.(data.file.relativePath, rect);
+      }
+      this.applyHighlightState();
+      this.redrawEdges();
+    });
+    container.on('pointerout', () => {
+      if (this.hoveredPath === data.file.relativePath) {
+        this.hoveredPath = null;
+        this.callbacks.onHoverLeave?.();
+        this.applyHighlightState();
+        this.redrawEdges();
+      }
+    });
+    container.on('pointertap', (e) => {
+      if (this.isDragging) {
+        return;
+      }
+      const rect = this.getNodeScreenRect(data.file.relativePath);
+      if (!rect) {
+        return;
+      }
+      // Compute clicked line number inside the card body
+      const local = e.getLocalPosition(container);
+      let line: number | undefined;
+      if (local.y > CARD_HEADER_HEIGHT + CARD_PAD_Y && local.y < height - CARD_FOOTER_HEIGHT) {
+        const idx = Math.floor((local.y - CARD_HEADER_HEIGHT - CARD_PAD_Y) / CARD_LINE_HEIGHT);
+        if (idx >= 0 && idx < MAX_PREVIEW_LINES) {
+          line = idx + 1;
+        }
+      }
+      this.callbacks.onOpenFile(data.file.relativePath, rect, line);
+    });
+
+    return view;
+  }
+
+  private renderCardTexture(node: LayoutNode, dpr: number): Texture {
+    const { data, width, height } = node;
 
     const offscreen = document.createElement('canvas');
     offscreen.width = Math.round(width * dpr);
@@ -409,53 +594,122 @@ export class BlackboxCanvas {
     roundRectPath(ctx, 0, 0, width, height, CARD_RADIUS);
     ctx.clip();
 
-    // Matte dark code body
-    ctx.fillStyle = '#0d0d10';
+    // Body surface
+    ctx.fillStyle = '#0d0d11';
     ctx.fillRect(0, 0, width, height);
 
-    // Subtle header bar
-    ctx.fillStyle = '#141418';
+    // Header surface
+    ctx.fillStyle = '#141419';
     ctx.fillRect(0, 0, width, CARD_HEADER_HEIGHT);
 
-    // Header divider hairline
-    ctx.strokeStyle = '#232329';
+    // Subtle top inner highlight sheen (physical elevation)
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
     ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, 0.5);
+    ctx.lineTo(width, 0.5);
+    ctx.stroke();
+
+    // Header bottom divider
+    ctx.strokeStyle = '#22222a';
     ctx.beginPath();
     ctx.moveTo(0, CARD_HEADER_HEIGHT + 0.5);
     ctx.lineTo(width, CARD_HEADER_HEIGHT + 0.5);
     ctx.stroke();
 
-    // Centered filename in header
-    ctx.fillStyle = '#e4e4e7';
-    ctx.font = `500 12.5px ui-sans-serif, system-ui, -apple-system, sans-serif`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    const headerTitle =
-      data.file.name.length > 42 ? `${data.file.name.slice(0, 40)}…` : data.file.name;
-    ctx.fillText(headerTitle, width / 2, CARD_HEADER_HEIGHT / 2 + 0.5);
+    // Header LEFT: language chip + filename + muted parent directory
+    const chip = LANG_CHIPS[data.file.language] ?? { label: 'SRC', dot: '#71717a' };
+    ctx.fillStyle = '#1d1d24';
+    roundRectPath(ctx, 11, 10, 32, 20, 5);
+    ctx.fill();
+    ctx.strokeStyle = '#2c2c35';
+    ctx.lineWidth = 1;
+    ctx.stroke();
 
-    // Syntax-highlighted code lines with dimmed line numbers
+    ctx.fillStyle = chip.dot;
+    ctx.beginPath();
+    ctx.arc(18, 20, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#d4d4d8';
+    ctx.font = `700 8.5px ${CODE_FONT}`;
     ctx.textAlign = 'left';
-    ctx.textBaseline = 'top';
-    ctx.font = `400 10.2px ${CODE_FONT}`;
+    ctx.textBaseline = 'middle';
+    ctx.fillText(chip.label, 24, 20.5);
 
+    const fileName =
+      data.file.name.length > 26 ? `${data.file.name.slice(0, 24)}…` : data.file.name;
+    ctx.fillStyle = '#f4f4f5';
+    ctx.font = '600 12.5px ui-sans-serif, system-ui, -apple-system, sans-serif';
+    ctx.fillText(fileName, 51, 15.5);
+
+    const parentDir = data.file.directory ? `${data.file.directory}/` : '/';
+    const dirDisplay = parentDir.length > 42 ? `…${parentDir.slice(-40)}` : parentDir;
+    ctx.fillStyle = '#63636e';
+    ctx.font = `400 9.5px ${CODE_FONT}`;
+    ctx.fillText(dirDisplay, 51, 29.5);
+
+    // Header RIGHT: understated role micro-pill
+    const roleText = ROLE_LABELS[data.file.category];
+    ctx.font = `700 8.5px ${CODE_FONT}`;
+    const pillW = ctx.measureText(roleText).width + 12;
+    const pillX = width - pillW - 12;
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.03)';
+    roundRectPath(ctx, pillX, 11, pillW, 18, 4);
+    ctx.fill();
+    ctx.strokeStyle = '#2d2d36';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = '#a1a1aa';
+    ctx.textAlign = 'center';
+    ctx.fillText(roleText, pillX + pillW / 2, 20.5);
+
+    // Gutter divider hairline
+    const codeTop = CARD_HEADER_HEIGHT;
+    const codeBottom = height - CARD_FOOTER_HEIGHT;
+    ctx.strokeStyle = '#1b1b22';
+    ctx.beginPath();
+    ctx.moveTo(GUTTER_X + 0.5, codeTop);
+    ctx.lineTo(GUTTER_X + 0.5, codeBottom);
+    ctx.stroke();
+
+    // Build line highlight maps (routes = amber tint, exported symbols = subtle tint)
+    const fileRoutes = this.routesByFile.get(data.file.relativePath) ?? [];
+    const routeLineSet = new Set<number>(fileRoutes.map((r) => r.line));
+    const exportLineSet = new Set<number>(
+      data.symbols.filter((s) => s.exported).map((s) => s.startLine)
+    );
+
+    // Code lines
+    ctx.textBaseline = 'top';
+    ctx.font = `400 10.3px ${CODE_FONT}`;
     const isPython = data.file.language === 'python';
     const lines = data.previewLines.slice(0, MAX_PREVIEW_LINES);
-    const codeStartX = 40;
+    const codeStartX = GUTTER_X + 10;
 
     for (let i = 0; i < lines.length; i++) {
+      const lineNo = i + 1;
       const y = CARD_HEADER_HEIGHT + CARD_PAD_Y + i * CARD_LINE_HEIGHT;
 
+      if (routeLineSet.has(lineNo)) {
+        ctx.fillStyle = 'rgba(217, 119, 6, 0.12)';
+        ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
+        ctx.fillStyle = '#d97706';
+        ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
+      } else if (exportLineSet.has(lineNo)) {
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.025)';
+        ctx.fillRect(GUTTER_X + 1, y - 1.5, width - GUTTER_X - 1, CARD_LINE_HEIGHT);
+      }
+
       // Line number
-      ctx.fillStyle = '#3f3f46';
+      ctx.fillStyle = routeLineSet.has(lineNo) ? '#d97706' : '#3f3f46';
       ctx.textAlign = 'right';
-      ctx.fillText(String(i + 1), 30, y);
+      ctx.fillText(String(lineNo), GUTTER_X - 8, y);
 
       // Tokenized code line
       ctx.textAlign = 'left';
       let x = codeStartX;
-      const tokens = tokenizeLine(lines[i], isPython);
-      for (const tok of tokens) {
+      for (const tok of tokenizeLine(lines[i], isPython)) {
         if (x > width - 10) {
           break;
         }
@@ -466,54 +720,55 @@ export class BlackboxCanvas {
     }
 
     if (data.file.lineCount > MAX_PREVIEW_LINES) {
-      const y = CARD_HEADER_HEIGHT + CARD_PAD_Y + (MAX_PREVIEW_LINES - 1) * CARD_LINE_HEIGHT;
-      ctx.fillStyle = 'rgba(13, 13, 16, 0.85)';
-      ctx.fillRect(0, y - 4, width, 24);
+      const y = codeBottom - 16;
+      ctx.fillStyle = 'rgba(13, 13, 17, 0.9)';
+      ctx.fillRect(0, y - 4, width, 20);
       ctx.fillStyle = '#52525b';
       ctx.textAlign = 'center';
       ctx.fillText(`… ${data.file.lineCount - MAX_PREVIEW_LINES} more lines`, width / 2, y);
     }
 
+    // Footer bar
+    const footerY = height - CARD_FOOTER_HEIGHT;
+    ctx.fillStyle = '#111115';
+    ctx.fillRect(0, footerY, width, CARD_FOOTER_HEIGHT);
+    ctx.strokeStyle = '#1f1f27';
+    ctx.beginPath();
+    ctx.moveTo(0, footerY + 0.5);
+    ctx.lineTo(width, footerY + 0.5);
+    ctx.stroke();
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.font = `500 9.5px ${CODE_FONT}`;
+    ctx.fillStyle = '#71717a';
+    const statsText = `← ${data.incomingCount} in  ·  ${data.outgoingCount} out →   ${data.symbols.length} sym   ${data.file.lineCount}L`;
+    ctx.fillText(statsText, 12, footerY + CARD_FOOTER_HEIGHT / 2 + 0.5);
+
+    // Footer RIGHT: route endpoint pill if defined in this file
+    if (fileRoutes.length > 0) {
+      const first = fileRoutes[0];
+      const label =
+        fileRoutes.length > 1
+          ? `${first.method} ${first.rawPath} +${fileRoutes.length - 1}`
+          : `${first.method} ${first.rawPath}`;
+      const short = label.length > 26 ? `${label.slice(0, 24)}…` : label;
+      ctx.font = `600 9px ${CODE_FONT}`;
+      const rw = ctx.measureText(short).width + 12;
+      const rx = width - rw - 10;
+      ctx.fillStyle = 'rgba(217, 119, 6, 0.14)';
+      roundRectPath(ctx, rx, footerY + 5, rw, 16, 4);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(217, 119, 6, 0.4)';
+      ctx.stroke();
+      ctx.fillStyle = '#fbbf24';
+      ctx.textAlign = 'center';
+      ctx.fillText(short, rx + rw / 2, footerY + CARD_FOOTER_HEIGHT / 2 + 0.5);
+    }
+
     ctx.restore();
 
-    const texture = Texture.from(offscreen);
-    const sprite = new Sprite(texture);
-    sprite.width = width;
-    sprite.height = height;
-
-    const border = new Graphics();
-    const container = new Container();
-    container.position.set(node.x, node.y);
-    container.eventMode = 'static';
-    container.cursor = 'pointer';
-    container.addChild(sprite, border);
-
-    const view: NodeView = { node, container, border, texture };
-    this.drawBorder(view, false, false, false);
-
-    container.on('pointerover', () => {
-      this.hoveredPath = data.file.relativePath;
-      this.callbacks.onHoverFile?.(data.file.relativePath);
-      this.applyHighlightState();
-      this.redrawEdges();
-    });
-    container.on('pointerout', () => {
-      if (this.hoveredPath === data.file.relativePath) {
-        this.hoveredPath = null;
-        this.applyHighlightState();
-        this.redrawEdges();
-      }
-    });
-    container.on('pointertap', () => {
-      if (!this.isDragging) {
-        const rect = this.getNodeScreenRect(data.file.relativePath);
-        if (rect) {
-          this.callbacks.onOpenFile(data.file.relativePath, rect);
-        }
-      }
-    });
-
-    return view;
+    return Texture.from(offscreen);
   }
 
   private drawBorder(
@@ -523,27 +778,29 @@ export class BlackboxCanvas {
     inTrace: boolean
   ): void {
     const { node, border } = view;
+    const accent = ROLE_ACCENTS[node.data.file.category] ?? 0x52525b;
     border.clear();
     border.roundRect(0, 0, node.width, node.height, CARD_RADIUS);
     border.stroke({
-      color: inTrace ? 0x38bdf8 : active ? 0x52525b : 0x26262b,
+      color: inTrace ? 0x38bdf8 : active ? accent : 0x26262e,
       width: inTrace ? 1.8 : active ? 1.35 : 1,
+      alpha: inTrace ? 0.95 : active ? 0.8 : 1,
     });
-    view.container.alpha = dimmed ? 0.22 : 1;
+    view.container.alpha = dimmed ? 0.2 : 1;
   }
 
   private applyHighlightState(): void {
     const hasTrace = this.tracedPaths.size > 0;
+    const anchor = this.focusedNeighborPath ?? this.hoveredPath;
     const hasSearch = this.searchQuery.length > 0;
-    const hasHover = this.hoveredPath !== null;
 
     for (const view of this.nodeViews) {
       const path = view.node.data.file.relativePath;
       if (hasTrace) {
         const inTrace = this.tracedPaths.has(path);
         this.drawBorder(view, inTrace, !inTrace, inTrace);
-      } else if (hasHover) {
-        const connected = this.isConnectedToHovered(path);
+      } else if (anchor) {
+        const connected = this.isConnectedTo(anchor, path);
         this.drawBorder(view, connected, !connected, false);
       } else if (hasSearch) {
         const match = this.matchesSearch(view.node.data);
@@ -557,7 +814,7 @@ export class BlackboxCanvas {
   private edgeEndpoints(edge: GraphEdge, src: LayoutNode, dst: LayoutNode) {
     const clampedLine = Math.max(1, Math.min(edge.line || 1, MAX_PREVIEW_LINES));
     const srcY = Math.min(
-      src.y + src.height - 14,
+      src.y + src.height - CARD_FOOTER_HEIGHT - 8,
       src.y + CARD_HEADER_HEIGHT + CARD_PAD_Y + (clampedLine - 0.5) * CARD_LINE_HEIGHT
     );
     const dstY = dst.y + CARD_HEADER_HEIGHT / 2;
@@ -582,7 +839,7 @@ export class BlackboxCanvas {
     }
 
     const hasTrace = this.tracedPaths.size > 0;
-    const hasHover = this.hoveredPath !== null;
+    const anchor = this.focusedNeighborPath ?? this.hoveredPath;
 
     const viewW = this.host.clientWidth || 800;
     const viewH = this.host.clientHeight || 600;
@@ -619,11 +876,11 @@ export class BlackboxCanvas {
         }
       }
 
-      const isHoverActive =
-        !hasTrace && hasHover && (edge.source === this.hoveredPath || edge.target === this.hoveredPath);
+      const isAnchorActive =
+        !hasTrace && anchor !== null && (edge.source === anchor || edge.target === anchor);
 
       let color = isRoute ? 0xd97706 : 0x52525b;
-      let alpha = isRoute ? 0.68 : 0.55;
+      let alpha = isRoute ? 0.68 : 0.52;
       let width = isRoute ? 1.5 : 1.05;
 
       if (hasTrace) {
@@ -634,13 +891,13 @@ export class BlackboxCanvas {
         } else {
           alpha = 0.08;
         }
-      } else if (hasHover) {
-        if (isHoverActive) {
+      } else if (anchor !== null) {
+        if (isAnchorActive) {
           color = isRoute ? 0xfbbf24 : 0xa1a1aa;
           alpha = 0.95;
           width = 1.65;
         } else {
-          alpha = 0.12;
+          alpha = 0.1;
         }
       }
 
@@ -649,9 +906,8 @@ export class BlackboxCanvas {
       this.edgeLayer.bezierCurveTo(ep.cx1, ep.cy1, ep.cx2, ep.cy2, ep.x2, ep.y2);
       this.edgeLayer.stroke({ color, width, alpha });
 
-      // Subtle connector port dots at exact source line and target header
       this.edgeLayer.circle(ep.x1, ep.y1, 2.8);
-      this.edgeLayer.fill({ color: 0x141418, alpha });
+      this.edgeLayer.fill({ color: 0x141419, alpha });
       this.edgeLayer.stroke({ color, width: 1.1, alpha });
 
       this.edgeLayer.circle(ep.x2, ep.y2, 2.8);
@@ -748,6 +1004,15 @@ export class BlackboxCanvas {
 
   private bindInteractions(): void {
     const canvas = this.app.canvas;
+
+    canvas.addEventListener('pointerleave', () => {
+      if (this.hoveredPath !== null) {
+        this.hoveredPath = null;
+        this.callbacks.onHoverLeave?.();
+        this.applyHighlightState();
+        this.redrawEdges();
+      }
+    });
 
     canvas.addEventListener(
       'wheel',

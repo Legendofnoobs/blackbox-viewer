@@ -10,6 +10,10 @@ declare function acquireVsCodeApi(): {
 const vscode = acquireVsCodeApi();
 
 const canvasRoot = document.getElementById('canvas-root')!;
+const nodeActions = document.getElementById('node-actions')!;
+const naTrace = document.getElementById('na-trace')!;
+const naFocus = document.getElementById('na-focus')!;
+const naSplit = document.getElementById('na-split')!;
 const editorPortalRoot = document.getElementById('editor-portal')!;
 const engineBadge = document.getElementById('engine-badge')!;
 const statsLabel = document.getElementById('stats-label')!;
@@ -50,35 +54,91 @@ const editors = new EditorPortal(editorPortalRoot, {
 });
 
 let transitionTimer: number | null = null;
+let hoveredActionPath: string | null = null;
+let hideActionsTimer: number | null = null;
 const preloadedPaths = new Set<string>();
 
-function openNodeInNativeEditor(relativePath: string): void {
+function openNodeInNativeEditor(relativePath: string, line?: number): void {
   if (transitionTimer !== null) {
     window.clearTimeout(transitionTimer);
   }
+  nodeActions.classList.add('hidden');
   canvas.expandToNode(relativePath);
   document.body.classList.add('transitioning-to-editor');
-  // Open immediately in parallel with the zoom animation so VS Code renders right away
   transitionTimer = window.setTimeout(() => {
-    vscode.postMessage({ type: 'file:openInPlace', relativePath });
+    vscode.postMessage({ type: 'file:openInPlace', relativePath, line });
     transitionTimer = null;
   }, 60);
 }
 
 const canvas = new BlackboxCanvas(canvasRoot, {
-  onOpenFile: (relativePath) => {
-    openNodeInNativeEditor(relativePath);
+  onOpenFile: (relativePath, _rect, line) => {
+    openNodeInNativeEditor(relativePath, line);
   },
-  onHoverFile: (relativePath) => {
+  onHoverFile: (relativePath, rect) => {
+    if (hideActionsTimer !== null) {
+      window.clearTimeout(hideActionsTimer);
+      hideActionsTimer = null;
+    }
+    hoveredActionPath = relativePath;
+    nodeActions.style.left = `${Math.max(12, Math.min(window.innerWidth - 190, rect.left + rect.width - 178))}px`;
+    nodeActions.style.top = `${Math.max(58, rect.top - 32)}px`;
+    nodeActions.classList.remove('hidden');
+
     if (!preloadedPaths.has(relativePath)) {
       preloadedPaths.add(relativePath);
       vscode.postMessage({ type: 'file:preload', relativePath });
     }
   },
+  onHoverLeave: () => {
+    hideActionsTimer = window.setTimeout(() => {
+      nodeActions.classList.add('hidden');
+    }, 180);
+  },
   onZoomChange: (zoom, tier: ZoomTier) => {
     zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
     lodBadge.textContent = tier;
   },
+});
+
+nodeActions.addEventListener('mouseenter', () => {
+  if (hideActionsTimer !== null) {
+    window.clearTimeout(hideActionsTimer);
+    hideActionsTimer = null;
+  }
+});
+
+nodeActions.addEventListener('mouseleave', () => {
+  nodeActions.classList.add('hidden');
+});
+
+naTrace.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (!hoveredActionPath) {
+    return;
+  }
+  vscode.postMessage({
+    type: 'trace:request',
+    fromPath: hoveredActionPath,
+    includeHidden: toggleHidden.checked,
+  });
+});
+
+naFocus.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (!hoveredActionPath) {
+    return;
+  }
+  const active = canvas.toggleFocusNeighbors(hoveredActionPath);
+  naFocus.classList.toggle('active', active);
+});
+
+naSplit.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (!hoveredActionPath) {
+    return;
+  }
+  vscode.postMessage({ type: 'file:open', relativePath: hoveredActionPath });
 });
 
 function showError(message: string): void {
@@ -153,7 +213,7 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       const totalMs = stats.scanDurationMs + stats.parseDurationMs;
       const routeInfo = routes.length > 0 ? ` • ${routes.length} routes` : '';
       statsLabel.textContent = `${stats.totalNodes} files • ${stats.totalEdges} edges • ${stats.totalSymbols} sym${routeInfo} • ${totalMs}ms`;
-      canvas.setGraph(nodes, edges);
+      canvas.setGraph(nodes, edges, routes);
       break;
     }
     case 'file:content': {
