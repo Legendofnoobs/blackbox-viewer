@@ -248,6 +248,41 @@ pub struct GraphStats {
     pub parse_duration_ms: u32,
 }
 
+/// Category of a detected framework or library in a repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum FrameworkKind {
+    Frontend,
+    Backend,
+    Fullstack,
+    Mobile,
+    Orm,
+    Testing,
+    BuildTool,
+    Styling,
+    Other,
+}
+
+/// Detected framework, runtime, or major library discovered from repository manifests or routes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DetectedFramework {
+    /// Canonical lowercase identifier (e.g. `react`, `nextjs`, `fastapi`, `gin`, `spring-boot`).
+    pub id: String,
+    /// Human-readable display name (e.g. `React`, `Next.js`, `FastAPI`, `Gin`, `Spring Boot`).
+    pub name: String,
+    pub kind: FrameworkKind,
+    /// Ecosystem label (e.g. `js/ts`, `python`, `rust`, `go`, `java`, `csharp`, `ruby`, `php`).
+    pub ecosystem: String,
+    /// Relative path to the manifest or route file where it was detected (e.g. `package.json`, `apps/web/package.json`).
+    pub source: String,
+    /// Optional detected version constraint (e.g. `^18.2.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
 /// Result payload for `repo/graph`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -257,6 +292,8 @@ pub struct GraphResult {
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
     pub routes: Vec<HttpEndpoint>,
+    #[serde(default)]
+    pub frameworks: Vec<DetectedFramework>,
     pub stats: GraphStats,
     #[serde(default)]
     pub warnings: Vec<String>,
@@ -392,6 +429,321 @@ pub struct PingResult {
     pub engine: String,
     pub version: String,
     pub status: String,
+}
+
+// ---------------------------------------------------------------------------
+// Database Visualizer Protocol Types (`db/*`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbPolicy {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub using: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbForeignKey {
+    pub table: String,
+    pub column: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_delete: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbColumn {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub col_type: String,
+    pub nullable: bool,
+    pub primary_key: bool,
+    pub unique: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pii_category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub foreign_key: Option<DbForeignKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbIndex {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub columns: Vec<String>,
+    pub unique: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbTable {
+    pub name: String,
+    pub source_path: String,
+    pub line: u32,
+    pub columns: Vec<DbColumn>,
+    pub primary_key: Vec<String>,
+    pub indexes: Vec<DbIndex>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_namespace: Option<String>,
+    #[serde(default)]
+    pub is_join_table: bool,
+    #[serde(default)]
+    pub rls_enabled: bool,
+    #[serde(default)]
+    pub policies: Vec<DbPolicy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbRelation {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub from_table: String,
+    pub from_columns: Vec<String>,
+    pub to_table: String,
+    pub to_columns: Vec<String>,
+    pub cardinality: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_delete: Option<String>,
+    pub source_path: String,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbEnum {
+    pub name: String,
+    pub values: Vec<String>,
+    pub source_path: String,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbSourceFile {
+    pub relative_path: String,
+    pub kind: String,
+    pub is_migration: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbHealthPenalty {
+    pub kind: String,
+    pub label: String,
+    pub count: u32,
+    pub penalty: u32,
+    pub cap: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbDiagnostic {
+    pub id: String,
+    pub kind: String,
+    pub severity: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column: Option<String>,
+    pub source_path: String,
+    pub line: u32,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix_sql: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbInstance {
+    pub id: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dialect: Option<String>,
+    pub table_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbSchemaResult {
+    pub root_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dialect: Option<String>,
+    pub sources: Vec<DbSourceFile>,
+    pub tables: Vec<DbTable>,
+    pub relations: Vec<DbRelation>,
+    pub enums: Vec<DbEnum>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[ts(type = "number")]
+    pub scan_duration_ms: u64,
+    pub health_score: u32,
+    #[serde(default)]
+    pub health_breakdown: Vec<DbHealthPenalty>,
+    #[serde(default)]
+    pub diagnostics: Vec<DbDiagnostic>,
+    pub migration_count: u32,
+    #[serde(default)]
+    pub databases: Vec<DbInstance>,
+    #[serde(default)]
+    pub seed_order: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbMigrationStep {
+    pub index: u32,
+    pub relative_path: String,
+    pub label: String,
+    pub added_tables: Vec<String>,
+    pub dropped_tables: Vec<String>,
+    pub modified_tables: Vec<String>,
+    pub rollback_sql: String,
+    pub snapshot: DbSchemaResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbScanParams {
+    pub root_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbCodeUsage {
+    pub relative_path: String,
+    pub lines: Vec<u32>,
+    pub access_kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbCodeUsagesParams {
+    pub root_path: String,
+    pub table: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbDependentTable {
+    pub table: String,
+    pub via_column: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_delete: Option<String>,
+    pub depth: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbBlastRadiusParams {
+    pub root_path: String,
+    pub table: String,
+    #[serde(default)]
+    pub column: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbBlastRadiusResult {
+    pub table: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column: Option<String>,
+    pub dependent_tables: Vec<DbDependentTable>,
+    pub affected_files: Vec<DbCodeUsage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbDiffParams {
+    pub root_path: String,
+    #[serde(default)]
+    pub base_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbTableDiff {
+    pub table: String,
+    pub status: String,
+    pub added_columns: Vec<String>,
+    pub removed_columns: Vec<String>,
+    pub modified_columns: Vec<String>,
+    #[serde(default)]
+    pub renamed_columns: Vec<String>,
+    pub destructive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbSchemaDiffSummary {
+    pub added: u32,
+    pub removed: u32,
+    pub modified: u32,
+    pub destructive: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbSchemaDiffResult {
+    pub base_ref: String,
+    pub tables: Vec<DbTableDiff>,
+    pub summary: DbSchemaDiffSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbTimelineStepParams {
+    pub root_path: String,
+    pub index: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbExportParams {
+    pub root_path: String,
+    pub format: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DbExportResult {
+    pub format: String,
+    pub content: String,
 }
 
 /// JSON-RPC 2.0 request envelope.
