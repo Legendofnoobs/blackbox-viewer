@@ -6,7 +6,15 @@ import { isNoisePath, resolveWithinRoot, toRelativePosix } from './pathUtils';
 
 export interface ChangedLine {
   line: number;
-  kind: 'added' | 'modified';
+  kind: 'added' | 'modified' | 'deleted';
+}
+
+export interface DiffRow {
+  kind: 'context' | 'del' | 'add';
+  text: string;
+  oldLine?: number;
+  newLine?: number;
+  span?: [number, number];
 }
 
 export interface LiveEditPayload {
@@ -14,6 +22,7 @@ export interface LiveEditPayload {
   addedLines: number;
   removedLines: number;
   changedLines: ChangedLine[];
+  diffRows?: DiffRow[];
   source: 'editor' | 'disk';
   content: string;
   timestamp: number;
@@ -61,6 +70,8 @@ export class DocumentSyncManager implements vscode.Disposable {
   private readonly postSaveSuppressUntil = new Map<string, number>();
   private readonly fileQueues = new Map<string, Promise<unknown>>();
   private readonly lastSnapshots = new Map<string, string>();
+  private readonly headBaselines = new Map<string, string | null>();
+  private readonly headBaselineInFlight = new Map<string, Promise<string | undefined>>();
   private readonly diskDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private watcher: vscode.FileSystemWatcher | undefined;
   private activeGitShows = 0;
@@ -83,6 +94,43 @@ export class DocumentSyncManager implements vscode.Disposable {
     }
   }
 
+  private setHeadBaseline(rel: string, content: string | null): void {
+    if (this.headBaselines.has(rel)) {
+      this.headBaselines.delete(rel);
+    }
+    this.headBaselines.set(rel, content);
+    while (this.headBaselines.size > MAX_SNAPSHOTS) {
+      const oldest = this.headBaselines.keys().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      this.headBaselines.delete(oldest);
+    }
+  }
+
+  private async getOrLoadHeadBaseline(rel: string, fallback?: string): Promise<string | undefined> {
+    if (this.headBaselines.has(rel)) {
+      return this.headBaselines.get(rel) ?? fallback;
+    }
+    const existing = this.headBaselineInFlight.get(rel);
+    if (existing) {
+      const res = await existing;
+      return res ?? fallback;
+    }
+    const promise = this.readGitHead(rel)
+      .then((raw) => {
+        const norm = raw !== undefined ? normalizeLf(raw) : null;
+        this.setHeadBaseline(rel, norm);
+        return norm ?? undefined;
+      })
+      .finally(() => {
+        this.headBaselineInFlight.delete(rel);
+      });
+    this.headBaselineInFlight.set(rel, promise);
+    const res = await promise;
+    return res ?? fallback;
+  }
+
   constructor(
     private rootPath: string,
     private readonly postToWebview: (message: unknown) => void,
@@ -98,6 +146,8 @@ export class DocumentSyncManager implements vscode.Disposable {
     }
     this.rootPath = rootPath;
     this.lastSnapshots.clear();
+    this.headBaselines.clear();
+    this.headBaselineInFlight.clear();
     this.applyingInFlight.clear();
     this.postSaveSuppressUntil.clear();
     for (const t of this.diskDebounceTimers.values()) {
@@ -165,15 +215,33 @@ export class DocumentSyncManager implements vscode.Disposable {
       const prevContent = this.lastSnapshots.get(rel);
       this.setSnapshot(rel, nextContent);
 
-      if (prevContent === undefined) {
-        this.emitLiveEdit(rel, 0, 0, [], 'editor', nextContent);
-        return;
-      }
-      const diff = computeLineDiff(prevContent, nextContent);
-      this.emitLiveEdit(rel, diff.addedLines, diff.removedLines, diff.changedLines, 'editor', nextContent);
-      if (hasImportChange(prevContent, nextContent)) {
+      if (prevContent !== undefined && hasImportChange(prevContent, nextContent)) {
         this.emitStale(rel, 'edit');
       }
+
+      if (this.headBaselines.has(rel)) {
+        const baseline = this.headBaselines.get(rel) ?? prevContent;
+        if (baseline === undefined) {
+          this.emitLiveEdit(rel, 0, 0, [], 'editor', nextContent);
+          return;
+        }
+        const diff = computeLineDiff(baseline, nextContent);
+        this.emitLiveEdit(rel, diff.addedLines, diff.removedLines, diff.changedLines, 'editor', nextContent, diff.diffRows);
+        return;
+      }
+
+      void this.getOrLoadHeadBaseline(rel, prevContent).then((baseline) => {
+        // Skip stale async result if a newer edit has already arrived
+        if (this.lastSnapshots.get(rel) !== nextContent) {
+          return;
+        }
+        if (baseline === undefined) {
+          this.emitLiveEdit(rel, 0, 0, [], 'editor', nextContent);
+          return;
+        }
+        const diff = computeLineDiff(baseline, nextContent);
+        this.emitLiveEdit(rel, diff.addedLines, diff.removedLines, diff.changedLines, 'editor', nextContent, diff.diffRows);
+      });
     });
 
     const docSave = vscode.workspace.onDidSaveTextDocument((doc) => {
@@ -231,6 +299,7 @@ export class DocumentSyncManager implements vscode.Disposable {
         }
         this.stormStaleTimer = setTimeout(() => {
           this.stormStaleTimer = undefined;
+          this.headBaselines.clear();
           this.emitStale('*', 'edit');
         }, 350);
         return;
@@ -262,6 +331,7 @@ export class DocumentSyncManager implements vscode.Disposable {
         return;
       }
       this.lastSnapshots.delete(rel);
+      this.headBaselines.delete(rel);
       this.emitStale(rel, 'delete');
     });
   }
@@ -284,26 +354,67 @@ export class DocumentSyncManager implements vscode.Disposable {
         return;
       }
       const nextContent = normalizeLf(rawBuf.toString('utf8'));
-      let prevContent = this.lastSnapshots.get(rel);
+      const prevContent = this.lastSnapshots.get(rel);
       if (prevContent === nextContent) {
         return;
       }
-      if (prevContent === undefined) {
-        prevContent = await this.readGitHead(rel);
-      }
       this.setSnapshot(rel, nextContent);
-      if (prevContent === undefined) {
+      const baseline = await this.getOrLoadHeadBaseline(rel, prevContent);
+      if (baseline === undefined) {
         this.emitLiveEdit(rel, 0, 0, [], 'disk', nextContent);
         return;
       }
-      const normPrev = normalizeLf(prevContent);
-      const diff = computeLineDiff(normPrev, nextContent);
-      this.emitLiveEdit(rel, diff.addedLines, diff.removedLines, diff.changedLines, 'disk', nextContent);
-      if (hasImportChange(normPrev, nextContent)) {
+      const diff = computeLineDiff(baseline, nextContent);
+      this.emitLiveEdit(rel, diff.addedLines, diff.removedLines, diff.changedLines, 'disk', nextContent, diff.diffRows);
+      if (prevContent !== undefined && hasImportChange(prevContent, nextContent)) {
         this.emitStale(rel, 'edit');
       }
     } catch {
       // Ignore transient or deleted files
+    }
+  }
+
+  public async pushInitialDiffs(relativePaths: string[]): Promise<void> {
+    if (!this.rootPath || relativePaths.length === 0) {
+      return;
+    }
+    const entries: { relativePath: string; changedLines: ChangedLine[]; diffRows?: DiffRow[] }[] = [];
+    for (const rel of relativePaths.slice(0, 60)) {
+      if (isNoisePath(rel) || isLikelyBinary(rel)) {
+        continue;
+      }
+      const fullPath = resolveWithinRoot(this.rootPath, rel);
+      if (!fullPath) {
+        continue;
+      }
+      try {
+        const stat = await fs.promises.stat(fullPath);
+        if (!stat.isFile() || stat.size > 512 * 1024) {
+          continue;
+        }
+        const rawBuf = await fs.promises.readFile(fullPath);
+        if (isLikelyBinary(fullPath, rawBuf)) {
+          continue;
+        }
+        const nextContent = normalizeLf(rawBuf.toString('utf8'));
+        const baseline = await this.getOrLoadHeadBaseline(rel);
+        if (baseline === undefined) {
+          continue;
+        }
+        const diff = computeLineDiff(baseline, nextContent);
+        if (diff.changedLines.length > 0 || (diff.diffRows && diff.diffRows.length > 0)) {
+          entries.push({
+            relativePath: rel,
+            changedLines: diff.changedLines,
+            diffRows: diff.diffRows,
+          });
+        }
+      } catch {
+        // Ignore unreadable or deleted files
+      }
+    }
+    if (entries.length > 0) {
+      this.postToWebview({ type: 'live:diffs', payload: entries });
     }
   }
 
@@ -313,13 +424,15 @@ export class DocumentSyncManager implements vscode.Disposable {
     removedLines: number,
     changedLines: ChangedLine[],
     source: 'editor' | 'disk',
-    content: string
+    content: string,
+    diffRows?: DiffRow[]
   ): void {
     const payload: LiveEditPayload = {
       relativePath,
       addedLines,
       removedLines,
       changedLines,
+      diffRows,
       source,
       content,
       timestamp: Date.now(),
@@ -455,7 +568,7 @@ export class DocumentSyncManager implements vscode.Disposable {
         new Promise((resolve) => {
           execFile(
             'git',
-            ['show', `HEAD:${relativePath}`],
+            ['show', `HEAD:./${relativePath}`],
             { cwd: this.rootPath, maxBuffer: 2 * 1024 * 1024 },
             (err, stdout) => {
               if (err) {
@@ -489,10 +602,31 @@ function normalizeLf(text: string): string {
   return text.includes('\r\n') ? text.replace(/\r\n/g, '\n') : text;
 }
 
+function computeInlineSpan(oldText: string, newText: string): { oldSpan?: [number, number]; newSpan?: [number, number] } {
+  const minLen = Math.min(oldText.length, newText.length);
+  let pre = 0;
+  while (pre < minLen && oldText.charCodeAt(pre) === newText.charCodeAt(pre)) {
+    pre++;
+  }
+  let suf = 0;
+  while (
+    suf < minLen - pre &&
+    oldText.charCodeAt(oldText.length - 1 - suf) === newText.charCodeAt(newText.length - 1 - suf)
+  ) {
+    suf++;
+  }
+  const oldEnd = oldText.length - suf;
+  const newEnd = newText.length - suf;
+  return {
+    oldSpan: oldEnd > pre ? [pre, oldEnd] : undefined,
+    newSpan: newEnd > pre ? [pre, newEnd] : undefined,
+  };
+}
+
 export function computeLineDiff(
   prev: string,
   next: string
-): { addedLines: number; removedLines: number; changedLines: ChangedLine[] } {
+): { addedLines: number; removedLines: number; changedLines: ChangedLine[]; diffRows?: DiffRow[] } {
   const a = prev.split('\n');
   const b = next.split('\n');
   const minLen = Math.min(a.length, b.length);
@@ -507,19 +641,178 @@ export function computeLineDiff(
   ) {
     suffix++;
   }
-  const addedLines = Math.max(0, b.length - prefix - suffix);
-  const removedLines = Math.max(0, a.length - prefix - suffix);
 
+  const midA = a.slice(prefix, a.length - suffix);
+  const midB = b.slice(prefix, b.length - suffix);
+  if (midA.length === 0 && midB.length === 0) {
+    return { addedLines: 0, removedLines: 0, changedLines: [] };
+  }
+
+  // Exact LCS diff for normal-sized middle sections
+  if (midA.length * midB.length <= 250_000) {
+    const m = midA.length;
+    const n = midB.length;
+    const dp = new Uint32Array((m + 1) * (n + 1));
+    const stride = n + 1;
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        dp[i * stride + j] =
+          midA[i] === midB[j]
+            ? dp[(i + 1) * stride + (j + 1)] + 1
+            : Math.max(dp[(i + 1) * stride + j], dp[i * stride + (j + 1)]);
+      }
+    }
+
+    const ops: Array<{ kind: 'match' | 'del' | 'add'; oldIdx: number; newIdx: number }> = [];
+    let i = 0;
+    let j = 0;
+    while (i < m || j < n) {
+      if (i < m && j < n && midA[i] === midB[j]) {
+        ops.push({ kind: 'match', oldIdx: i, newIdx: j });
+        i++;
+        j++;
+      } else if (i < m && (j >= n || dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)])) {
+        ops.push({ kind: 'del', oldIdx: i, newIdx: j });
+        i++;
+      } else {
+        ops.push({ kind: 'add', oldIdx: i, newIdx: j });
+        j++;
+      }
+    }
+
+    const changedLines: ChangedLine[] = [];
+    const buildRows = a.length + b.length <= 1200;
+    const diffRows: DiffRow[] = [];
+    if (buildRows) {
+      for (let k = 0; k < prefix; k++) {
+        diffRows.push({ kind: 'context', text: b[k], oldLine: k + 1, newLine: k + 1 });
+      }
+    }
+
+    let addedLines = 0;
+    let removedLines = 0;
+    let p = 0;
+    while (p < ops.length) {
+      if (ops[p].kind === 'match') {
+        if (buildRows) {
+          const oi = prefix + ops[p].oldIdx;
+          const ni = prefix + ops[p].newIdx;
+          diffRows.push({ kind: 'context', text: b[ni], oldLine: oi + 1, newLine: ni + 1 });
+        }
+        p++;
+        continue;
+      }
+      const dels: Array<{ oldIdx: number; newIdx: number }> = [];
+      const adds: number[] = [];
+      while (p < ops.length && ops[p].kind === 'del') {
+        dels.push({ oldIdx: ops[p].oldIdx, newIdx: ops[p].newIdx });
+        p++;
+      }
+      while (p < ops.length && ops[p].kind === 'add') {
+        adds.push(ops[p].newIdx);
+        p++;
+      }
+
+      removedLines += dels.length;
+      addedLines += adds.length;
+
+      if (buildRows) {
+        const pairCount = Math.min(dels.length, adds.length);
+        const delSpans: Array<[number, number] | undefined> = [];
+        const addSpans: Array<[number, number] | undefined> = [];
+        for (let k = 0; k < pairCount; k++) {
+          const sp = computeInlineSpan(midA[dels[k].oldIdx], midB[adds[k]]);
+          delSpans.push(sp.oldSpan);
+          addSpans.push(sp.newSpan);
+        }
+        for (let k = 0; k < dels.length; k++) {
+          const oi = dels[k].oldIdx;
+          diffRows.push({
+            kind: 'del',
+            text: midA[oi],
+            oldLine: prefix + oi + 1,
+            span: delSpans[k],
+          });
+        }
+        for (let k = 0; k < adds.length; k++) {
+          const ni = adds[k];
+          diffRows.push({
+            kind: 'add',
+            text: midB[ni],
+            newLine: prefix + ni + 1,
+            span: addSpans[k],
+          });
+        }
+      }
+
+      if (adds.length === 0 && dels.length > 0) {
+        if (changedLines.length < 120) {
+          const anchorLine = Math.min(
+            Math.max(1, b.length),
+            Math.max(1, prefix + dels[0].newIdx + 1)
+          );
+          if (!changedLines.some((c) => c.line === anchorLine)) {
+            changedLines.push({ line: anchorLine, kind: 'deleted' });
+          }
+        }
+      } else {
+        for (let k = 0; k < adds.length && changedLines.length < 120; k++) {
+          changedLines.push({
+            line: prefix + adds[k] + 1,
+            kind: k < dels.length ? 'modified' : 'added',
+          });
+        }
+        if (dels.length > adds.length && changedLines.length < 120) {
+          const anchorLine = Math.min(
+            Math.max(1, b.length),
+            Math.max(1, prefix + adds[adds.length - 1] + 2)
+          );
+          if (!changedLines.some((c) => c.line === anchorLine)) {
+            changedLines.push({ line: anchorLine, kind: 'deleted' });
+          }
+        }
+      }
+    }
+
+    if (buildRows) {
+      for (let k = 0; k < suffix; k++) {
+        const oi = a.length - suffix + k;
+        const ni = b.length - suffix + k;
+        diffRows.push({ kind: 'context', text: b[ni], oldLine: oi + 1, newLine: ni + 1 });
+      }
+    }
+
+    return {
+      addedLines,
+      removedLines,
+      changedLines,
+      diffRows: buildRows && (addedLines > 0 || removedLines > 0) ? diffRows : undefined,
+    };
+  }
+
+  // Fallback for very large diffs
+  const addedLines = midB.length;
+  const removedLines = midA.length;
   const changedLines: ChangedLine[] = [];
   const endNew = b.length - suffix;
   const oldChangedEnd = a.length - suffix;
-  for (let i = prefix; i < endNew && changedLines.length < 120; i++) {
-    changedLines.push({
-      line: i + 1,
-      kind: i < oldChangedEnd ? 'modified' : 'added',
-    });
+  if (removedLines > 0 && endNew === prefix) {
+    const anchorLine = Math.min(Math.max(1, b.length), Math.max(1, prefix + 1));
+    changedLines.push({ line: anchorLine, kind: 'deleted' });
+  } else {
+    for (let i = prefix; i < endNew && changedLines.length < 120; i++) {
+      changedLines.push({
+        line: i + 1,
+        kind: i < oldChangedEnd ? 'modified' : 'added',
+      });
+    }
+    if (removedLines > addedLines && endNew < oldChangedEnd && changedLines.length < 120) {
+      const anchorLine = Math.min(Math.max(1, b.length), Math.max(1, endNew + 1));
+      if (!changedLines.some((c) => c.line === anchorLine)) {
+        changedLines.push({ line: anchorLine, kind: 'deleted' });
+      }
+    }
   }
-
   return { addedLines, removedLines, changedLines };
 }
 

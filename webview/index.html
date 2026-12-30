@@ -13,6 +13,11 @@
       <div id="loading-text" class="loading-text">Scanning repository…</div>
     </div>
 
+    <div id="live-pill-wrap" class="live-pill-wrap hidden">
+      <button id="live-pill" type="button" class="live-pill" title="Jump to latest change"></button>
+      <button id="live-pill-dismiss" type="button" class="live-pill-dismiss" title="Dismiss" aria-label="Dismiss notification">×</button>
+    </div>
+
     <div id="empty-filter-banner" class="empty-filter-banner hidden">
       <span id="empty-filter-text">No files match the active filter.</span>
       <button id="btn-reset-filters" type="button">Reset filters</button>
@@ -20,17 +25,19 @@
 
     <button id="node-menu-trigger" class="node-menu-trigger hidden" type="button" title="Node actions">⋯</button>
     <div id="node-actions" class="node-actions-menu hidden" role="menu">
+      <button id="na-open" type="button" role="menuitem"><span>Open</span></button>
+      <button id="na-peek" type="button" role="menuitem"><span>Quick peek</span><span class="menu-hint">Space</span></button>
+      <button id="na-split" type="button" role="menuitem"><span>Open in split</span></button>
+      <div class="menu-sep"></div>
       <button id="na-trace" type="button" role="menuitem"><span>Trace flow</span><span class="menu-hint">T</span></button>
       <button id="na-impact" type="button" role="menuitem"><span>Blast radius</span><span class="menu-hint">B</span></button>
-      <div class="menu-sep"></div>
       <button id="na-explode" type="button" role="menuitem"><span>Exports</span><span class="menu-hint">E</span></button>
+      <button id="na-history" type="button" role="menuitem"><span>Git history</span></button>
+      <div class="menu-sep"></div>
       <button id="na-fold" type="button" role="menuitem"><span>Fold card</span><span class="menu-hint">F</span></button>
       <button id="na-focus" type="button" role="menuitem"><span>Focus neighbors</span><span class="menu-hint">N</span></button>
-      <div class="menu-sep"></div>
-      <button id="na-peek" type="button" role="menuitem"><span>Quick peek</span><span class="menu-hint">Space</span></button>
       <button id="na-note" type="button" role="menuitem"><span>Edit note</span></button>
       <button id="na-copy-path" type="button" role="menuitem"><span>Copy path</span></button>
-      <button id="na-split" type="button" role="menuitem"><span>Open in split</span></button>
     </div>
     <aside id="inspector" class="inspector hidden" aria-label="File Inspector">
       <div class="insp-header">
@@ -38,19 +45,10 @@
           <div id="insp-filename" class="insp-filename"></div>
           <div id="insp-path" class="insp-path"></div>
         </div>
-        <button id="insp-close" type="button" class="insp-close" title="Close Inspector (Esc)" aria-label="Close Inspector">×</button>
-      </div>
-      <div class="insp-actions">
-        <button id="insp-open" type="button" class="insp-primary">Open</button>
-        <button id="insp-peek" type="button" title="Quick Peek in canvas (Space)">Peek</button>
-        <button id="insp-split" type="button" title="Open in VS Code split">Split</button>
-        <button id="insp-copy" type="button" title="Copy relative path">Copy</button>
-      </div>
-      <div class="insp-actions">
-        <button id="insp-trace" type="button">Trace flow</button>
-        <button id="insp-blast" type="button">Blast radius</button>
-        <button id="insp-explode" type="button">Exports</button>
-        <button id="insp-history" type="button" title="View file git history and diffs">History</button>
+        <div class="insp-header-btns">
+          <button id="insp-more" type="button" class="insp-close" title="Node actions" aria-label="Node actions">⋯</button>
+          <button id="insp-close" type="button" class="insp-close" title="Close Inspector (Esc)" aria-label="Close Inspector">×</button>
+        </div>
       </div>
       <div id="insp-body" class="insp-body"></div>
     </aside>
@@ -63,11 +61,6 @@
           Blackbox
         </span>
         <select id="root-select" class="root-select hidden" aria-label="Workspace root" title="Switch workspace folder"></select>
-        <span id="health-pills" class="health-pills"></span>
-        <div id="live-pill-wrap" class="live-pill-wrap hidden">
-          <button id="live-pill" type="button" class="live-pill" title="Jump to latest change"></button>
-          <button id="live-pill-dismiss" type="button" class="live-pill-dismiss" title="Dismiss" aria-label="Dismiss notification">×</button>
-        </div>
       </div>
 
       <div class="hud-group hud-right">
@@ -75,14 +68,17 @@
           <input
             id="search-input"
             type="search"
-            placeholder="Search (/)"
+            placeholder="Search"
             autocomplete="off"
             aria-label="Search files or exports"
           />
+          <kbd class="search-kbd" aria-hidden="true">/</kbd>
           <span id="search-count" class="search-count hidden"></span>
           <button id="search-prev" type="button" class="search-nav hidden" title="Previous match (Shift+Enter)" aria-label="Previous match">↑</button>
           <button id="search-next" type="button" class="search-nav hidden" title="Next match (Enter)" aria-label="Next match">↓</button>
         </div>
+
+        <span class="hud-sep" aria-hidden="true"></span>
 
         <div class="layout-switch" role="group" aria-label="Canvas layout mode">
           <button type="button" data-layout="auto" class="active" title="Connected dependency islands">Auto</button>
@@ -90,6 +86,8 @@
           <button type="button" data-layout="groups" title="Grouped by app / folder">Groups</button>
           <button type="button" data-layout="treemap" title="Area-weighted by file size">Map</button>
         </div>
+
+        <span class="hud-sep" aria-hidden="true"></span>
 
         <div class="popover-anchor">
           <button id="btn-view-popover" type="button" class="hud-btn" aria-expanded="false" aria-haspopup="true" title="View, filters, and saved flows">
@@ -142,7 +140,8 @@
 
             <div class="popover-sep"></div>
             <div class="popover-section">
-              <div class="popover-title">Quick Filter</div>
+              <div class="popover-title">Health &amp; Quick Filter</div>
+              <div id="health-pills" class="health-pills health-pills-menu"></div>
               <div class="chip-grid" id="quick-filter-chips">
                 <button type="button" class="chip active" data-filter="none">All</button>
                 <button type="button" class="chip" data-filter="changed">Modified</button>

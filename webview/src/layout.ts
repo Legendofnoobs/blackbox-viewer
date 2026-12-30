@@ -52,6 +52,8 @@ export interface FoldState {
   foldedPaths: Set<string>;
   /** Max visual lines shown per unfolded card, or null/undefined to show all lines. */
   maxPreviewLines?: number | null;
+  /** Extra visual lines added by inline unified diff deletions per file. */
+  extraVisualLinesByPath?: Map<string, number>;
 }
 
 /**
@@ -568,6 +570,12 @@ function measureCardHeight(node: GraphNode, foldState?: FoldState): number {
   } else {
     visualLines = node.file.lineCount || 8;
   }
+  if (!folded) {
+    const extra = foldState?.extraVisualLinesByPath?.get(node.file.relativePath) ?? 0;
+    if (extra > 0) {
+      visualLines = maxLines !== null ? Math.min(maxLines, visualLines + extra) : visualLines + extra;
+    }
+  }
   const lineCount = folded
     ? visualLines
     : maxLines !== null
@@ -844,26 +852,39 @@ function layoutByFlowLayers(
       continue;
     }
 
-    // Small / medium layers: clean single-column stack (or compact grid) preserving barycenter order
+    // Small / medium layers: pack into balanced columns using target aspect ratio so a single layer never becomes a vertical strip
     const heights = group.map((n) => measureCardHeight(n, foldState));
-    let y = 0;
+    const cols =
+      group.length > 1
+        ? chooseCardGridCols(heights, flowCardGapX, flowRowGapY, 1.35, Math.min(8, group.length))
+        : 1;
+    const colHeights = new Array<number>(cols).fill(0);
     const localNodes: LayoutNode[] = [];
     for (let i = 0; i < group.length; i++) {
       const h = heights[i];
+      let col = 0;
+      for (let c = 1; c < cols; c++) {
+        if (colHeights[c] < colHeights[col]) {
+          col = c;
+        }
+      }
       localNodes.push({
         data: group[i],
-        x: flowPadX,
-        y,
+        x: flowPadX + col * (CARD_WIDTH + flowCardGapX),
+        y: colHeights[col],
         width: CARD_WIDTH,
         height: h,
       });
-      y += h + flowRowGapY;
+      colHeights[col] += h + flowRowGapY;
     }
+    const usedCols = Math.min(cols, group.length);
+    const gridW = usedCols * CARD_WIDTH + Math.max(0, usedCols - 1) * flowCardGapX;
+    const gridH = Math.max(0, Math.max(...colHeights) - flowRowGapY);
     flowLayerBoxes.push({
       layer,
       count: group.length,
-      width: CARD_WIDTH + flowPadX * 2,
-      height: Math.max(0, y - flowRowGapY),
+      width: gridW + flowPadX * 2,
+      height: gridH,
       nodes: localNodes,
     });
   }

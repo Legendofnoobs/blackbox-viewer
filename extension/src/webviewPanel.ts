@@ -121,11 +121,18 @@ export class BlackboxWebviewPanel {
 
     this.documentSync = new DocumentSyncManager(
       this.currentRoot,
-      (msg) => this.postMessage(msg),
+      (msg) => {
+        this.postMessage(msg);
+        const t = (msg as { type?: string } | null)?.type;
+        if (t === 'live:edit' || t === 'file:saved') {
+          this.diagnosticsBridge.scheduleProjectCheck();
+        }
+      },
       () => {
         if (this.currentRoot) {
           this.engine.invalidateRepo(this.currentRoot);
         }
+        this.diagnosticsBridge.scheduleProjectCheck();
       }
     );
     this.diagnosticsBridge = new DiagnosticsBridge(this.currentRoot, (msg) =>
@@ -656,6 +663,13 @@ export class BlackboxWebviewPanel {
       }
     }
     this.postMessage({ type: 'repo:graphResult', payload: result });
+    const modifiedFiles = result.nodes
+      .filter((n) => Boolean(n.gitStatus))
+      .map((n) => n.file.relativePath);
+    if (modifiedFiles.length > 0) {
+      void this.documentSync.pushInitialDiffs(modifiedFiles);
+    }
+    this.diagnosticsBridge.warmUpWorkspace(result.nodes.map((n) => n.file.relativePath));
     void writeProjectIndex(this.currentRoot, result).catch((err) => {
       this.output.appendLine(`[Blackbox] Failed to write project-index.json: ${String(err)}`);
     });

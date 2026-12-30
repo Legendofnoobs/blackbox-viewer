@@ -177,7 +177,15 @@ export interface FileContentPayload {
 
 export interface ChangedLine {
   line: number;
-  kind: 'added' | 'modified';
+  kind: 'added' | 'modified' | 'deleted';
+}
+
+export interface DiffRow {
+  kind: 'context' | 'del' | 'add';
+  text: string;
+  oldLine?: number;
+  newLine?: number;
+  span?: [number, number];
 }
 
 export interface LiveEditPayload {
@@ -185,6 +193,7 @@ export interface LiveEditPayload {
   addedLines: number;
   removedLines: number;
   changedLines: ChangedLine[];
+  diffRows?: DiffRow[];
   source: 'editor' | 'disk';
   content: string;
   timestamp: number;
@@ -276,6 +285,7 @@ export type HostMessage =
   | { type: 'repo:graphResult'; payload: GraphResult }
   | { type: 'file:content'; payload: FileContentPayload }
   | { type: 'live:edit'; payload: LiveEditPayload }
+  | { type: 'live:diffs'; payload: { relativePath: string; changedLines: ChangedLine[]; diffRows?: DiffRow[] }[] }
   | { type: 'diagnostics:update'; payload: FileDiagnosticsPayload[] }
   | { type: 'trace:result'; payload: TraceResult }
   | { type: 'blast:result'; payload: BlastRadiusResult }

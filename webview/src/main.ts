@@ -40,6 +40,8 @@ const btnResetFilters = document.getElementById('btn-reset-filters')!;
 
 const nodeMenuTrigger = document.getElementById('node-menu-trigger')!;
 const nodeActions = document.getElementById('node-actions')!;
+const naOpen = document.getElementById('na-open')!;
+const naHistory = document.getElementById('na-history')!;
 const naTrace = document.getElementById('na-trace')!;
 const naImpact = document.getElementById('na-impact')!;
 const naExplode = document.getElementById('na-explode')!;
@@ -53,15 +55,8 @@ const naSplit = document.getElementById('na-split')!;
 const inspector = document.getElementById('inspector')!;
 const inspFilename = document.getElementById('insp-filename')!;
 const inspPath = document.getElementById('insp-path')!;
+const inspMore = document.getElementById('insp-more')!;
 const inspClose = document.getElementById('insp-close')!;
-const inspOpen = document.getElementById('insp-open')!;
-const inspPeek = document.getElementById('insp-peek')!;
-const inspSplit = document.getElementById('insp-split')!;
-const inspCopy = document.getElementById('insp-copy')!;
-const inspTrace = document.getElementById('insp-trace')!;
-const inspBlast = document.getElementById('insp-blast')!;
-const inspExplode = document.getElementById('insp-explode')!;
-const inspHistory = document.getElementById('insp-history')!;
 const inspBody = document.getElementById('insp-body')!;
 
 const engineDot = document.getElementById('engine-dot')!;
@@ -197,8 +192,23 @@ function openQuickPeek(relativePath: string): void {
   vscode.postMessage({ type: 'file:read', relativePath });
 }
 
+function showTracePanel(): void {
+  inspector.classList.add('hidden');
+  traceBar.classList.remove('hidden');
+}
+
+function hideTracePanel(): void {
+  traceBar.classList.add('hidden');
+  if (selectedInspectPath) {
+    renderInspector(selectedInspectPath);
+  }
+}
+
 function renderInspector(relativePath: string | null): void {
   selectedInspectPath = relativePath;
+  if (!traceBar.classList.contains('hidden')) {
+    return;
+  }
   if (!relativePath) {
     inspector.classList.add('hidden');
     return;
@@ -223,85 +233,46 @@ function renderInspector(relativePath: string | null): void {
 
   const metaSec = document.createElement('div');
   metaSec.className = 'insp-section';
-  const metaGrid = document.createElement('div');
-  metaGrid.className = 'insp-meta-grid';
   const sizeLabel =
     node.file.sizeBytes >= 1024
       ? `${(node.file.sizeBytes / 1024).toFixed(1)} KB`
       : `${node.file.sizeBytes} B`;
-  const badges: { text: string; cls?: string }[] = [
-    { text: node.file.language },
-    { text: node.file.category },
-    { text: `${node.file.lineCount}L` },
-    { text: sizeLabel },
-    { text: `${node.symbols.length} symbols` },
-  ];
+  const metaLine = document.createElement('div');
+  metaLine.className = 'insp-meta-line';
+  metaLine.textContent = `${node.file.language} · ${node.file.category} · ${node.file.lineCount}L · ${sizeLabel} · ${node.symbols.length} symbols`;
+  metaSec.appendChild(metaLine);
+
+  const signalBadges: { text: string; cls?: string }[] = [];
   if (node.churnCount > 0) {
-    badges.push({ text: `${node.churnCount} commits (30d)` });
+    signalBadges.push({ text: `${node.churnCount} commits (30d)` });
   }
   if (node.gitStatus) {
-    badges.push({ text: `git: ${node.gitStatus}` });
+    signalBadges.push({ text: `git: ${node.gitStatus}` });
   }
   if (node.inCycle) {
-    badges.push({ text: 'Cycle', cls: 'insp-badge-cycle' });
+    signalBadges.push({ text: 'Cycle', cls: 'insp-badge-cycle' });
   }
   if ((node.backwardsCount ?? 0) > 0) {
-    badges.push({ text: `${node.backwardsCount} reverse`, cls: 'insp-badge-backwards' });
+    signalBadges.push({ text: `${node.backwardsCount} reverse`, cls: 'insp-badge-backwards' });
   }
   if (node.isHub) {
-    badges.push({ text: 'Hub' });
+    signalBadges.push({ text: 'Hub' });
   }
   if (node.isUnreferenced) {
-    badges.push({ text: 'Unused' });
+    signalBadges.push({ text: 'Unused' });
   }
-  for (const b of badges) {
-    const span = document.createElement('span');
-    span.className = b.cls ? `insp-badge ${b.cls}` : 'insp-badge';
-    span.textContent = b.text;
-    metaGrid.appendChild(span);
+  if (signalBadges.length > 0) {
+    const metaGrid = document.createElement('div');
+    metaGrid.className = 'insp-meta-grid';
+    for (const b of signalBadges) {
+      const span = document.createElement('span');
+      span.className = b.cls ? `insp-badge ${b.cls}` : 'insp-badge';
+      span.textContent = b.text;
+      metaGrid.appendChild(span);
+    }
+    metaSec.appendChild(metaGrid);
   }
-  metaSec.appendChild(metaGrid);
   inspBody.appendChild(metaSec);
-
-  // Note section (readable & editable!)
-  const noteSec = document.createElement('div');
-  noteSec.className = 'insp-section';
-  const noteTitle = document.createElement('div');
-  noteTitle.className = 'insp-sec-title';
-  noteTitle.textContent = 'Note';
-  const noteArea = document.createElement('textarea');
-  noteArea.className = 'insp-note-box';
-  noteArea.placeholder = 'Add an architectural note for this file…';
-  noteArea.value = notesMap[relativePath] ?? '';
-  let lastSavedNoteVal = noteArea.value;
-  const noteSave = document.createElement('button');
-  noteSave.type = 'button';
-  noteSave.className = 'insp-note-save';
-  noteSave.textContent = 'Save Note';
-  const commitNote = (showMsg: boolean) => {
-    if (noteArea.value === lastSavedNoteVal && !showMsg) {
-      return;
-    }
-    lastSavedNoteVal = noteArea.value;
-    vscode.postMessage({ type: 'note:set', relativePath, note: noteArea.value });
-    if (showMsg) {
-      showToast('Note saved', 'info', 1600);
-    }
-  };
-  noteSave.addEventListener('click', () => commitNote(true));
-  noteArea.addEventListener('blur', () => {
-    if (noteArea.value !== (notesMap[relativePath] ?? '')) {
-      commitNote(false);
-    }
-  });
-  noteArea.addEventListener('keydown', (e) => {
-    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-      e.preventDefault();
-      commitNote(true);
-    }
-  });
-  noteSec.append(noteTitle, noteArea, noteSave);
-  inspBody.appendChild(noteSec);
 
   // Helper for expandable inspector lists (no silent truncation)
   const appendExpandableList = <T>(
@@ -329,7 +300,7 @@ function renderInspector(relativePath: string | null): void {
     }
   };
 
-  // Diagnostics section
+  // Diagnostics section (pinned near top)
   const diag = canvas.getDiagnosticsForFile(relativePath);
   if (diag && diag.lines.length > 0) {
     const diagSec = document.createElement('div');
@@ -349,7 +320,7 @@ function renderInspector(relativePath: string | null): void {
     inspBody.appendChild(diagSec);
   }
 
-  // Routes section (with framework & handlerName surfaced)
+  // Routes / Endpoints section (pinned near top)
   const routes = canvas.getRoutesForFile(relativePath);
   if (routes.length > 0) {
     const rSec = document.createElement('div');
@@ -377,11 +348,79 @@ function renderInspector(relativePath: string | null): void {
     inspBody.appendChild(rSec);
   }
 
-  // Symbols section (expandable + explicit Refs affordance)
+  // Note section (compact when empty; expands on demand)
+  const noteSec = document.createElement('div');
+  noteSec.className = 'insp-section';
+  const existingNote = (notesMap[relativePath] ?? '').trim();
+  const openNoteEditor = (initial: string) => {
+    noteSec.innerHTML = '';
+    const noteTitle = document.createElement('div');
+    noteTitle.className = 'insp-sec-title';
+    noteTitle.textContent = 'Note';
+    const noteArea = document.createElement('textarea');
+    noteArea.className = 'insp-note-box';
+    noteArea.placeholder = 'Add an architectural note for this file…';
+    noteArea.value = initial;
+    let lastSavedNoteVal = noteArea.value;
+    const noteSave = document.createElement('button');
+    noteSave.type = 'button';
+    noteSave.className = 'insp-note-save';
+    noteSave.textContent = 'Save Note';
+    const commitNote = (showMsg: boolean) => {
+      if (noteArea.value === lastSavedNoteVal && !showMsg) {
+        return;
+      }
+      lastSavedNoteVal = noteArea.value;
+      notesMap[relativePath] = noteArea.value;
+      vscode.postMessage({ type: 'note:set', relativePath, note: noteArea.value });
+      if (showMsg) {
+        showToast('Note saved', 'info', 1600);
+      }
+    };
+    noteSave.addEventListener('click', () => commitNote(true));
+    noteArea.addEventListener('blur', () => {
+      if (noteArea.value !== (notesMap[relativePath] ?? '')) {
+        commitNote(false);
+      }
+    });
+    noteArea.addEventListener('keydown', (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        e.preventDefault();
+        commitNote(true);
+      }
+    });
+    noteSec.append(noteTitle, noteArea, noteSave);
+    noteArea.focus();
+  };
+  if (existingNote) {
+    const noteTitle = document.createElement('div');
+    noteTitle.className = 'insp-sec-title';
+    noteTitle.textContent = 'Note';
+    const noteDisplay = document.createElement('button');
+    noteDisplay.type = 'button';
+    noteDisplay.className = 'insp-row-btn insp-note-preview';
+    noteDisplay.textContent = existingNote;
+    noteDisplay.title = 'Click to edit note';
+    noteDisplay.addEventListener('click', () => openNoteEditor(notesMap[relativePath] ?? ''));
+    noteSec.append(noteTitle, noteDisplay);
+  } else {
+    const addNoteBtn = document.createElement('button');
+    addNoteBtn.type = 'button';
+    addNoteBtn.className = 'insp-more-btn';
+    addNoteBtn.textContent = '+ Add note';
+    addNoteBtn.addEventListener('click', () => openNoteEditor(''));
+    noteSec.appendChild(addNoteBtn);
+  }
+  inspBody.appendChild(noteSec);
+
+  // Symbols section (collapsible + explicit Refs affordance)
   if (node.symbols.length > 0) {
-    const sSec = document.createElement('div');
-    sSec.className = 'insp-section';
-    const t = document.createElement('div');
+    const sSec = document.createElement('details');
+    sSec.className = 'insp-section insp-details';
+    if (node.symbols.length <= 8) {
+      sSec.open = true;
+    }
+    const t = document.createElement('summary');
     t.className = 'insp-sec-title';
     t.textContent = `Symbols (${node.symbols.length})`;
     sSec.appendChild(t);
@@ -411,12 +450,15 @@ function renderInspector(relativePath: string | null): void {
     inspBody.appendChild(sSec);
   }
 
-  // Connected callers / callees
+  // Connected callers / callees (collapsible)
   const conn = canvas.getConnectedFiles(relativePath);
   if (conn.incoming.length > 0 || conn.outgoing.length > 0) {
-    const dSec = document.createElement('div');
-    dSec.className = 'insp-section';
-    const t = document.createElement('div');
+    const dSec = document.createElement('details');
+    dSec.className = 'insp-section insp-details';
+    if (conn.incoming.length + conn.outgoing.length <= 8) {
+      dSec.open = true;
+    }
+    const t = document.createElement('summary');
     t.className = 'insp-sec-title';
     t.textContent = `Dependencies (←${conn.incoming.length} / ${conn.outgoing.length}→)`;
     dSec.appendChild(t);
@@ -486,53 +528,25 @@ function renderInspector(relativePath: string | null): void {
 }
 
 inspClose.addEventListener('click', () => canvas.setSelectedPath(null));
-inspOpen.addEventListener('click', () => {
-  if (selectedInspectPath) {
-    openNodeInNativeEditor(selectedInspectPath);
+inspMore.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (!selectedInspectPath) {
+    return;
   }
-});
-inspPeek.addEventListener('click', () => {
-  if (selectedInspectPath) {
-    openQuickPeek(selectedInspectPath);
-  }
-});
-inspSplit.addEventListener('click', () => {
-  if (selectedInspectPath) {
-    vscode.postMessage({ type: 'file:open', relativePath: selectedInspectPath });
-  }
-});
-inspCopy.addEventListener('click', () => {
-  if (selectedInspectPath) {
-    copyTextWithToast(selectedInspectPath, 'path');
-  }
-});
-inspTrace.addEventListener('click', () => {
-  if (selectedInspectPath) {
-    vscode.postMessage({
-      type: 'trace:request',
-      fromPath: selectedInspectPath,
-      includeHidden: toggleHidden.checked,
-    });
-  }
-});
-inspBlast.addEventListener('click', () => {
-  if (selectedInspectPath) {
-    vscode.postMessage({
-      type: 'blast:request',
-      fromPath: selectedInspectPath,
-      includeHidden: toggleHidden.checked,
-    });
-  }
-});
-inspExplode.addEventListener('click', () => {
-  if (selectedInspectPath) {
-    vscode.postMessage({ type: 'symbol:explode', filePath: selectedInspectPath });
-  }
-});
-inspHistory.addEventListener('click', () => {
-  if (selectedInspectPath) {
-    vscode.postMessage({ type: 'git:commits', relativePath: selectedInspectPath });
-  }
+  closeAllPopovers();
+  hoveredActionPath = selectedInspectPath;
+  naFocus.classList.toggle('active', canvas.isFileFocused(selectedInspectPath));
+  naFold.querySelector('span')!.textContent = canvas.isFileFolded(selectedInspectPath)
+    ? 'Unfold Card'
+    : 'Fold Card';
+  const rect = inspMore.getBoundingClientRect();
+  const menuW = 192;
+  const menuLeft = Math.max(12, Math.min(window.innerWidth - menuW - 12, rect.right - menuW));
+  const menuTop = Math.min(window.innerHeight - 340, rect.bottom + 6);
+  nodeActions.style.left = `${menuLeft}px`;
+  nodeActions.style.top = `${menuTop}px`;
+  nodeActions.classList.remove('hidden');
+  menuOpen = true;
 });
 
 function askInlinePrompt(title: string, initialValue = ''): Promise<string | null> {
@@ -928,17 +942,34 @@ function startGuidedTour(paths: string[]): void {
     const name = p.split('/').pop() ?? p;
     const notePart = note ? ` — "${note}"` : ' (no note saved)';
     traceBar.innerHTML = '';
-    const badge = document.createElement('span');
-    badge.className = 'trace-summary';
-    badge.textContent = `Tour ${idx + 1}/${paths.length}`;
-    const info = document.createElement('span');
-    info.className = 'trace-step';
-    info.textContent = `${name} [${node?.file.category ?? 'source'}]${notePart}`;
-    info.title = p;
+    const header = document.createElement('div');
+    header.className = 'insp-header';
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'insp-title-wrap';
+    const title = document.createElement('div');
+    title.className = 'insp-filename';
+    title.textContent = `Guided Tour · ${idx + 1}/${paths.length}`;
+    const sub = document.createElement('div');
+    sub.className = 'insp-path';
+    sub.textContent = p;
+    titleWrap.append(title, sub);
+    const exit = document.createElement('button');
+    exit.type = 'button';
+    exit.className = 'insp-close';
+    exit.textContent = '×';
+    exit.title = 'Exit tour (Esc)';
+    exit.setAttribute('aria-label', 'Exit tour');
+    exit.addEventListener('click', () => {
+      canvas.clearTrace();
+      hideTracePanel();
+    });
+    header.append(titleWrap, exit);
+
+    const actions = document.createElement('div');
+    actions.className = 'insp-actions';
     const prev = document.createElement('button');
     prev.type = 'button';
-    prev.className = 'trace-close';
-    prev.textContent = '‹';
+    prev.textContent = '‹ Prev';
     prev.title = 'Previous tour step';
     prev.addEventListener('click', () => {
       idx = (idx - 1 + paths.length) % paths.length;
@@ -946,24 +977,23 @@ function startGuidedTour(paths: string[]): void {
     });
     const next = document.createElement('button');
     next.type = 'button';
-    next.className = 'trace-close';
-    next.textContent = '›';
+    next.textContent = 'Next ›';
     next.title = 'Next tour step';
     next.addEventListener('click', () => {
       idx = (idx + 1) % paths.length;
       renderStep();
     });
-    const exit = document.createElement('button');
-    exit.type = 'button';
-    exit.className = 'trace-close';
-    exit.textContent = '×';
-    exit.title = 'Exit tour';
-    exit.addEventListener('click', () => {
-      traceBar.classList.add('hidden');
-      canvas.clearTrace();
-    });
-    traceBar.append(badge, info, prev, next, exit);
-    traceBar.classList.remove('hidden');
+    actions.append(prev, next);
+
+    const body = document.createElement('div');
+    body.className = 'insp-body';
+    const info = document.createElement('div');
+    info.className = 'insp-summary';
+    info.textContent = `${name} [${node?.file.category ?? 'source'}]${notePart}`;
+    body.appendChild(info);
+
+    traceBar.append(header, actions, body);
+    showTracePanel();
     canvas.setSelectedPath(p);
     canvas.focusNode(p);
   };
@@ -1256,7 +1286,7 @@ nodeActions.addEventListener('mouseenter', () => {
 
 window.addEventListener('pointerdown', (e) => {
   const target = e.target as Node;
-  if (menuOpen && !nodeActions.contains(target) && !nodeMenuTrigger.contains(target)) {
+  if (menuOpen && !nodeActions.contains(target) && !nodeMenuTrigger.contains(target) && !inspMore.contains(target)) {
     closeNodeMenu(true);
   }
   const insidePopover = popoverPairs.some(
@@ -1265,6 +1295,25 @@ window.addEventListener('pointerdown', (e) => {
   if (!insidePopover) {
     closeAllPopovers();
   }
+});
+
+naOpen.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (!hoveredActionPath) {
+    return;
+  }
+  const targetPath = hoveredActionPath;
+  closeNodeMenu(true);
+  openNodeInNativeEditor(targetPath);
+});
+
+naHistory.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (!hoveredActionPath) {
+    return;
+  }
+  vscode.postMessage({ type: 'git:commits', relativePath: hoveredActionPath });
+  closeNodeMenu(true);
 });
 
 naTrace.addEventListener('click', (e) => {
@@ -1550,8 +1599,8 @@ function renderTraceBar(trace: TraceResult): void {
   traceBar.innerHTML = '';
   if (trace.steps.length <= 1) {
     lastTracePaths = [];
-    traceBar.classList.add('hidden');
     canvas.clearTrace();
+    hideTracePanel();
     showToast(
       `No outgoing flow found from ${trace.originPath.split('/').pop() ?? trace.originPath}.`,
       'info',
@@ -1567,68 +1616,36 @@ function renderTraceBar(trace: TraceResult): void {
   canvas.setTracedPaths(paths, 'forward');
   canvas.fitPaths(paths);
 
-  if (trace.matchedRoute) {
-    const routeBadge = document.createElement('span');
-    routeBadge.className = 'trace-summary trace-route-badge';
-    routeBadge.textContent = `${trace.matchedRoute.method} ${trace.matchedRoute.rawPath}`;
-    routeBadge.title = `${trace.matchedRoute.framework} · ${trace.matchedRoute.handlerName} (${trace.matchedRoute.filePath}:${trace.matchedRoute.line})`;
-    traceBar.appendChild(routeBadge);
-  }
-
-  trace.steps.forEach((step, idx) => {
-    if (idx > 0) {
-      const arrow = document.createElement('span');
-      arrow.className = 'trace-arrow';
-      arrow.textContent = step.edgeKind === 'routeCall' ? `── ${step.detail} ──▸` : '▸';
-      traceBar.appendChild(arrow);
-    }
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = step.edgeKind === 'routeCall' ? 'trace-step route-step' : 'trace-step';
-    btn.textContent = shortDisambiguatedLabel(step.filePath, paths);
-    btn.title = `${step.filePath} (${step.role}) — click to focus, double-click to open`;
-    btn.addEventListener('click', () => canvas.focusNode(step.filePath));
-    btn.addEventListener('dblclick', () => openNodeInNativeEditor(step.filePath, step.line));
-    traceBar.appendChild(btn);
+  const header = document.createElement('div');
+  header.className = 'insp-header';
+  const titleWrap = document.createElement('div');
+  titleWrap.className = 'insp-title-wrap';
+  const title = document.createElement('div');
+  title.className = 'insp-filename';
+  title.textContent = `Trace Flow · ${trace.steps.length} files`;
+  const sub = document.createElement('div');
+  sub.className = 'insp-path';
+  sub.textContent = trace.truncated && trace.totalReachable
+    ? `${trace.originPath} (${trace.steps.length} of ${trace.totalReachable})`
+    : trace.originPath;
+  titleWrap.append(title, sub);
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'insp-close';
+  closeBtn.textContent = '×';
+  closeBtn.title = 'Clear trace (Esc)';
+  closeBtn.setAttribute('aria-label', 'Clear trace');
+  closeBtn.addEventListener('click', () => {
+    lastTracePaths = [];
+    canvas.clearTrace();
+    hideTracePanel();
   });
+  header.append(titleWrap, closeBtn);
 
-  if (trace.truncated && trace.totalReachable) {
-    const trunc = document.createElement('span');
-    trunc.className = 'trace-trunc';
-    trunc.textContent = `${trace.steps.length} of ${trace.totalReachable}`;
-    trunc.title = 'Trace display capped; showing closest hops';
-    traceBar.appendChild(trunc);
-  }
-
-  if (lastTracePaths.length > 1) {
-    const prevStep = document.createElement('button');
-    prevStep.type = 'button';
-    prevStep.className = 'trace-close';
-    prevStep.textContent = '‹';
-    prevStep.title = 'Previous step ([)';
-    prevStep.addEventListener('click', () => {
-      lastTraceStepIdx = (lastTraceStepIdx - 1 + lastTracePaths.length) % lastTracePaths.length;
-      const p = lastTracePaths[lastTraceStepIdx];
-      canvas.setSelectedPath(p);
-      canvas.focusNode(p);
-    });
-    const nextStep = document.createElement('button');
-    nextStep.type = 'button';
-    nextStep.className = 'trace-close';
-    nextStep.textContent = '›';
-    nextStep.title = 'Next step (])';
-    nextStep.addEventListener('click', () => {
-      lastTraceStepIdx = (lastTraceStepIdx + 1) % lastTracePaths.length;
-      const p = lastTracePaths[lastTraceStepIdx];
-      canvas.setSelectedPath(p);
-      canvas.focusNode(p);
-    });
-    traceBar.append(prevStep, nextStep);
-  }
-
+  const actions = document.createElement('div');
+  actions.className = 'insp-actions trace-actions-wrap';
   const contextBtn = document.createElement('button');
   contextBtn.type = 'button';
-  contextBtn.className = 'trace-save';
   contextBtn.textContent = 'Context';
   contextBtn.title = 'Copy scoped Markdown context bundle for AI';
   contextBtn.addEventListener('click', () => {
@@ -1637,19 +1654,13 @@ function renderTraceBar(trace: TraceResult): void {
       copyTextWithToast(md, 'Scoped AI context');
     }
   });
-  traceBar.appendChild(contextBtn);
-
   const tourBtn = document.createElement('button');
   tourBtn.type = 'button';
-  tourBtn.className = 'trace-save';
   tourBtn.textContent = 'Tour';
   tourBtn.title = 'Start guided onboarding tour with saved notes';
   tourBtn.addEventListener('click', () => startGuidedTour([...lastTracePaths]));
-  traceBar.appendChild(tourBtn);
-
   const mermaidBtn = document.createElement('button');
   mermaidBtn.type = 'button';
-  mermaidBtn.className = 'trace-save';
   mermaidBtn.textContent = 'Mermaid';
   mermaidBtn.title = 'Copy trace as Mermaid flowchart';
   mermaidBtn.addEventListener('click', () => {
@@ -1658,11 +1669,8 @@ function renderTraceBar(trace: TraceResult): void {
       copyTextWithToast(md, 'Mermaid diagram');
     }
   });
-  traceBar.appendChild(mermaidBtn);
-
   const c4Btn = document.createElement('button');
   c4Btn.type = 'button';
-  c4Btn.className = 'trace-save';
   c4Btn.textContent = 'C4';
   c4Btn.title = 'Copy Structurizr DSL (C4) diagram';
   c4Btn.addEventListener('click', () => {
@@ -1671,11 +1679,8 @@ function renderTraceBar(trace: TraceResult): void {
       copyTextWithToast(dsl, 'Structurizr DSL (C4)');
     }
   });
-  traceBar.appendChild(c4Btn);
-
   const saveFlowBtn = document.createElement('button');
   saveFlowBtn.type = 'button';
-  saveFlowBtn.className = 'trace-save';
   saveFlowBtn.textContent = 'Save';
   saveFlowBtn.addEventListener('click', () => {
     const def = trace.originPath.split('/').pop() ?? 'Flow';
@@ -1690,28 +1695,92 @@ function renderTraceBar(trace: TraceResult): void {
       }
     });
   });
-  traceBar.appendChild(saveFlowBtn);
+  actions.append(contextBtn, tourBtn, mermaidBtn, c4Btn, saveFlowBtn);
 
-  const closeBtn = document.createElement('button');
-  closeBtn.type = 'button';
-  closeBtn.className = 'trace-close';
-  closeBtn.textContent = '×';
-  closeBtn.title = 'Clear trace spotlight (Esc)';
-  closeBtn.addEventListener('click', () => {
-    lastTracePaths = [];
-    traceBar.classList.add('hidden');
-    canvas.clearTrace();
+  const navActions = document.createElement('div');
+  navActions.className = 'insp-actions';
+  const prevStep = document.createElement('button');
+  prevStep.type = 'button';
+  prevStep.textContent = '‹ Prev';
+  prevStep.title = 'Previous step ([)';
+  const nextStep = document.createElement('button');
+  nextStep.type = 'button';
+  nextStep.textContent = 'Next ›';
+  nextStep.title = 'Next step (])';
+  const fitBtn = document.createElement('button');
+  fitBtn.type = 'button';
+  fitBtn.textContent = 'Fit';
+  fitBtn.title = 'Fit trace in view';
+  fitBtn.addEventListener('click', () => canvas.fitPaths(paths));
+  navActions.append(prevStep, nextStep, fitBtn);
+
+  const body = document.createElement('div');
+  body.className = 'insp-body trace-steps';
+
+  if (trace.matchedRoute) {
+    const routeBadge = document.createElement('div');
+    routeBadge.className = 'trace-summary trace-route-badge';
+    routeBadge.textContent = `${trace.matchedRoute.method} ${trace.matchedRoute.rawPath}`;
+    routeBadge.title = `${trace.matchedRoute.framework} · ${trace.matchedRoute.handlerName} (${trace.matchedRoute.filePath}:${trace.matchedRoute.line})`;
+    body.appendChild(routeBadge);
+  }
+
+  const stepButtons: HTMLButtonElement[] = [];
+  const selectStep = (idx: number) => {
+    lastTraceStepIdx = idx;
+    stepButtons.forEach((b, i) => b.classList.toggle('active', i === idx));
+    const p = lastTracePaths[idx];
+    canvas.setSelectedPath(p);
+    canvas.focusNode(p);
+  };
+  prevStep.addEventListener('click', () => {
+    selectStep((lastTraceStepIdx - 1 + lastTracePaths.length) % lastTracePaths.length);
   });
-  traceBar.appendChild(closeBtn);
-  traceBar.classList.remove('hidden');
+  nextStep.addEventListener('click', () => {
+    selectStep((lastTraceStepIdx + 1) % lastTracePaths.length);
+  });
+
+  trace.steps.forEach((step, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className =
+      step.edgeKind === 'routeCall' ? 'trace-step-row route-step' : 'trace-step-row';
+    if (idx === 0) {
+      btn.classList.add('active');
+    }
+    const idxEl = document.createElement('span');
+    idxEl.className = 'trace-step-index';
+    idxEl.textContent = String(idx + 1);
+    const mainEl = document.createElement('span');
+    mainEl.className = 'trace-step-main';
+    const nameEl = document.createElement('span');
+    nameEl.className = 'trace-step-name';
+    nameEl.textContent = shortDisambiguatedLabel(step.filePath, paths);
+    const metaEl = document.createElement('span');
+    metaEl.className = 'trace-step-meta';
+    metaEl.textContent =
+      step.edgeKind === 'routeCall' && step.detail
+        ? `${step.role} · ${step.detail}`
+        : step.role;
+    mainEl.append(nameEl, metaEl);
+    btn.append(idxEl, mainEl);
+    btn.title = `${step.filePath} (${step.role}) — click to focus, double-click to open`;
+    btn.addEventListener('click', () => selectStep(idx));
+    btn.addEventListener('dblclick', () => openNodeInNativeEditor(step.filePath, step.line));
+    stepButtons.push(btn);
+    body.appendChild(btn);
+  });
+
+  traceBar.append(header, actions, navActions, body);
+  showTracePanel();
 }
 
 function renderBlastBar(blast: BlastRadiusResult): void {
   traceBar.innerHTML = '';
   if (blast.steps.length <= 1) {
     lastTracePaths = [];
-    traceBar.classList.add('hidden');
     canvas.clearTrace();
+    hideTracePanel();
     showToast(
       `No upstream callers found for ${blast.targetPath.split('/').pop() ?? blast.targetPath}.`,
       'info',
@@ -1727,60 +1796,38 @@ function renderBlastBar(blast: BlastRadiusResult): void {
   canvas.setTracedPaths(paths, 'blast');
   canvas.fitPaths(paths);
 
-  const summary = document.createElement('span');
-  summary.className = 'trace-summary';
+  const header = document.createElement('div');
+  header.className = 'insp-header';
+  const titleWrap = document.createElement('div');
+  titleWrap.className = 'insp-title-wrap';
+  const title = document.createElement('div');
+  title.className = 'insp-filename';
+  title.textContent = `Blast Radius · ${blast.summary.totalFiles} files`;
+  const sub = document.createElement('div');
+  sub.className = 'insp-path';
   const shownCallers = Math.max(0, blast.steps.length - 1);
-  summary.textContent = blast.truncated && blast.totalReachable
-    ? `Impact: ${blast.summary.totalFiles} files (${shownCallers} shown) · ${blast.summary.routes} routes · ${blast.summary.uiComponents} UI`
-    : `Impact: ${blast.summary.totalFiles} files · ${blast.summary.routes} routes · ${blast.summary.uiComponents} UI`;
-  traceBar.appendChild(summary);
-
-  blast.steps.forEach((step, idx) => {
-    if (idx > 0) {
-      const arrow = document.createElement('span');
-      arrow.className = 'trace-arrow';
-      arrow.textContent = '◂';
-      traceBar.appendChild(arrow);
-    }
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'trace-step impact-step';
-    btn.textContent = shortDisambiguatedLabel(step.filePath, paths);
-    btn.title = `${step.filePath} (${step.role}) — click to focus, double-click to open`;
-    btn.addEventListener('click', () => canvas.focusNode(step.filePath));
-    btn.addEventListener('dblclick', () => openNodeInNativeEditor(step.filePath, step.line));
-    traceBar.appendChild(btn);
+  sub.textContent =
+    blast.truncated && blast.totalReachable
+      ? `${shownCallers} shown · ${blast.summary.routes} routes · ${blast.summary.uiComponents} UI`
+      : `${blast.summary.routes} routes · ${blast.summary.uiComponents} UI`;
+  titleWrap.append(title, sub);
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'insp-close';
+  closeBtn.textContent = '×';
+  closeBtn.title = 'Clear blast radius (Esc)';
+  closeBtn.setAttribute('aria-label', 'Clear blast radius');
+  closeBtn.addEventListener('click', () => {
+    lastTracePaths = [];
+    canvas.clearTrace();
+    hideTracePanel();
   });
+  header.append(titleWrap, closeBtn);
 
-  if (lastTracePaths.length > 1) {
-    const prevStep = document.createElement('button');
-    prevStep.type = 'button';
-    prevStep.className = 'trace-close';
-    prevStep.textContent = '‹';
-    prevStep.title = 'Previous step ([)';
-    prevStep.addEventListener('click', () => {
-      lastTraceStepIdx = (lastTraceStepIdx - 1 + lastTracePaths.length) % lastTracePaths.length;
-      const p = lastTracePaths[lastTraceStepIdx];
-      canvas.setSelectedPath(p);
-      canvas.focusNode(p);
-    });
-    const nextStep = document.createElement('button');
-    nextStep.type = 'button';
-    nextStep.className = 'trace-close';
-    nextStep.textContent = '›';
-    nextStep.title = 'Next step (])';
-    nextStep.addEventListener('click', () => {
-      lastTraceStepIdx = (lastTraceStepIdx + 1) % lastTracePaths.length;
-      const p = lastTracePaths[lastTraceStepIdx];
-      canvas.setSelectedPath(p);
-      canvas.focusNode(p);
-    });
-    traceBar.append(prevStep, nextStep);
-  }
-
+  const actions = document.createElement('div');
+  actions.className = 'insp-actions trace-actions-wrap';
   const contextBtn = document.createElement('button');
   contextBtn.type = 'button';
-  contextBtn.className = 'trace-save';
   contextBtn.textContent = 'Context';
   contextBtn.title = 'Copy scoped Markdown context bundle for AI';
   contextBtn.addEventListener('click', () => {
@@ -1789,11 +1836,8 @@ function renderBlastBar(blast: BlastRadiusResult): void {
       copyTextWithToast(md, 'Scoped AI context');
     }
   });
-  traceBar.appendChild(contextBtn);
-
   const mermaidBtn = document.createElement('button');
   mermaidBtn.type = 'button';
-  mermaidBtn.className = 'trace-save';
   mermaidBtn.textContent = 'Mermaid';
   mermaidBtn.title = 'Copy blast radius as Mermaid flowchart';
   mermaidBtn.addEventListener('click', () => {
@@ -1802,11 +1846,8 @@ function renderBlastBar(blast: BlastRadiusResult): void {
       copyTextWithToast(md, 'Mermaid diagram');
     }
   });
-  traceBar.appendChild(mermaidBtn);
-
   const saveBlastBtn = document.createElement('button');
   saveBlastBtn.type = 'button';
-  saveBlastBtn.className = 'trace-save';
   saveBlastBtn.textContent = 'Save';
   saveBlastBtn.addEventListener('click', () => {
     const def = blast.targetPath.split('/').pop() ?? 'Impact';
@@ -1821,81 +1862,547 @@ function renderBlastBar(blast: BlastRadiusResult): void {
       }
     });
   });
-  traceBar.appendChild(saveBlastBtn);
+  actions.append(contextBtn, mermaidBtn, saveBlastBtn);
 
-  const closeBtn = document.createElement('button');
-  closeBtn.type = 'button';
-  closeBtn.className = 'trace-close';
-  closeBtn.textContent = '×';
-  closeBtn.title = 'Clear blast radius (Esc)';
-  closeBtn.addEventListener('click', () => {
-    lastTracePaths = [];
-    traceBar.classList.add('hidden');
-    canvas.clearTrace();
+  const navActions = document.createElement('div');
+  navActions.className = 'insp-actions';
+  const prevStep = document.createElement('button');
+  prevStep.type = 'button';
+  prevStep.textContent = '‹ Prev';
+  prevStep.title = 'Previous step ([)';
+  const nextStep = document.createElement('button');
+  nextStep.type = 'button';
+  nextStep.textContent = 'Next ›';
+  nextStep.title = 'Next step (])';
+  const fitBtn = document.createElement('button');
+  fitBtn.type = 'button';
+  fitBtn.textContent = 'Fit';
+  fitBtn.title = 'Fit blast radius in view';
+  fitBtn.addEventListener('click', () => canvas.fitPaths(paths));
+  navActions.append(prevStep, nextStep, fitBtn);
+
+  const body = document.createElement('div');
+  body.className = 'insp-body trace-steps';
+  const stepButtons: HTMLButtonElement[] = [];
+  const selectStep = (idx: number) => {
+    lastTraceStepIdx = idx;
+    stepButtons.forEach((b, i) => b.classList.toggle('active', i === idx));
+    const p = lastTracePaths[idx];
+    canvas.setSelectedPath(p);
+    canvas.focusNode(p);
+  };
+  prevStep.addEventListener('click', () => {
+    selectStep((lastTraceStepIdx - 1 + lastTracePaths.length) % lastTracePaths.length);
   });
-  traceBar.appendChild(closeBtn);
-  traceBar.classList.remove('hidden');
+  nextStep.addEventListener('click', () => {
+    selectStep((lastTraceStepIdx + 1) % lastTracePaths.length);
+  });
+
+  blast.steps.forEach((step, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'trace-step-row impact-step';
+    if (idx === 0) {
+      btn.classList.add('active');
+    }
+    const idxEl = document.createElement('span');
+    idxEl.className = 'trace-step-index';
+    idxEl.textContent = String(idx + 1);
+    const mainEl = document.createElement('span');
+    mainEl.className = 'trace-step-main';
+    const nameEl = document.createElement('span');
+    nameEl.className = 'trace-step-name';
+    nameEl.textContent = shortDisambiguatedLabel(step.filePath, paths);
+    const metaEl = document.createElement('span');
+    metaEl.className = 'trace-step-meta';
+    metaEl.textContent = step.role;
+    mainEl.append(nameEl, metaEl);
+    btn.append(idxEl, mainEl);
+    btn.title = `${step.filePath} (${step.role}) — click to focus, double-click to open`;
+    btn.addEventListener('click', () => selectStep(idx));
+    btn.addEventListener('dblclick', () => openNodeInNativeEditor(step.filePath, step.line));
+    stepButtons.push(btn);
+    body.appendChild(btn);
+  });
+
+  traceBar.append(header, actions, navActions, body);
+  showTracePanel();
 }
+
+let explodeKeyController: ((e: KeyboardEvent) => void) | null = null;
 
 function renderExplodeModal(res: ExplodeResult): void {
   explodeModal.innerHTML = '';
+
+  const outgoingByKey = new Map<string, string[]>();
+  const incomingByName = new Map<string, string[]>();
+  const symKey = (s: { name: string; startLine: number }) => `${s.name}:${s.startLine}`;
+
+  for (const sym of res.symbols) {
+    const outs = Array.from(
+      new Set(
+        res.edges
+          .filter((e) =>
+            e.fromLine && e.fromLine > 0
+              ? e.fromLine === sym.startLine
+              : e.fromSymbol === sym.name
+          )
+          .map((e) => e.toSymbol)
+          .filter((name) => name !== sym.name)
+      )
+    );
+    outgoingByKey.set(symKey(sym), outs);
+    for (const callee of outs) {
+      const list = incomingByName.get(callee);
+      if (list) {
+        if (!list.includes(sym.name)) {
+          list.push(sym.name);
+        }
+      } else {
+        incomingByName.set(callee, [sym.name]);
+      }
+    }
+  }
+
+  const getCallsOut = (sym: (typeof res.symbols)[number]) => outgoingByKey.get(symKey(sym)) ?? [];
+  const getCallersIn = (sym: (typeof res.symbols)[number]) => incomingByName.get(sym.name) ?? [];
+  const degree = (sym: (typeof res.symbols)[number]) =>
+    getCallsOut(sym).length + getCallersIn(sym).length;
+
+  const groupBucket = (kind: string): string => {
+    const k = kind.toLowerCase();
+    if (k === 'function' || k === 'method' || k === 'arrow' || k === 'fn') {
+      return 'Functions';
+    }
+    if (k === 'interface' || k === 'type' || k === 'enum' || k === 'struct' || k === 'trait') {
+      return 'Types & Interfaces';
+    }
+    if (k === 'class') {
+      return 'Classes';
+    }
+    if (k === 'const' || k === 'variable' || k === 'let' || k === 'var' || k === 'static') {
+      return 'Values & Constants';
+    }
+    return 'Other';
+  };
+
+  const bucketOrder = [
+    'Functions',
+    'Classes',
+    'Types & Interfaces',
+    'Values & Constants',
+    'Other',
+  ];
+
+  // Modal state
+  let query = '';
+  let activeBucket = 'All';
+  let exportedOnly = false;
+  let viewMode: 'list' | 'calls' = 'list';
+  let sortMode: 'line' | 'name' | 'degree' = 'line';
+  let activeRowIdx = -1;
+  const expandedCallers = new Set<string>();
+  let rowElements: HTMLButtonElement[] = [];
+
+  // Header
   const header = document.createElement('div');
   header.className = 'ex-header';
 
   const title = document.createElement('span');
   title.className = 'ex-title';
-  title.textContent = `${res.filePath} · ${res.symbols.length} symbols · ${res.edges.length} internal calls`;
+  const fileBase = res.filePath.split('/').pop() ?? res.filePath;
+  title.textContent = `${fileBase} · ${res.symbols.length} symbols · ${res.edges.length} internal calls`;
+  title.title = res.filePath;
+
+  const headerActions = document.createElement('div');
+  headerActions.className = 'ex-header-actions';
+
+  const exportedNames = res.symbols.filter((s) => s.exported).map((s) => s.name);
+  if (exportedNames.length > 0) {
+    const copyExportsBtn = document.createElement('button');
+    copyExportsBtn.type = 'button';
+    copyExportsBtn.className = 'ex-btn';
+    copyExportsBtn.textContent = `Copy exports (${exportedNames.length})`;
+    copyExportsBtn.title = 'Copy all exported symbol names';
+    copyExportsBtn.addEventListener('click', () => {
+      copyTextWithToast(exportedNames.join('\n'), `${exportedNames.length} exports`);
+    });
+    headerActions.appendChild(copyExportsBtn);
+  }
 
   const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'ex-btn';
   closeBtn.textContent = 'Close ×';
-  closeBtn.addEventListener('click', () => explodeModal.classList.add('hidden'));
-  header.append(title, closeBtn);
+  const closeModal = () => {
+    explodeModal.classList.add('hidden');
+  };
+  closeBtn.addEventListener('click', closeModal);
+  headerActions.appendChild(closeBtn);
+  header.append(title, headerActions);
 
+  // Toolbar: Search, view toggle, sort, exported toggle, kind chips
+  const toolbar = document.createElement('div');
+  toolbar.className = 'ex-toolbar';
+
+  const topRow = document.createElement('div');
+  topRow.className = 'ex-toolbar-row';
+
+  const searchInputEx = document.createElement('input');
+  searchInputEx.type = 'search';
+  searchInputEx.className = 'ex-search';
+  searchInputEx.placeholder = 'Search symbols (/)';
+  searchInputEx.autocomplete = 'off';
+  searchInputEx.addEventListener('input', () => {
+    query = searchInputEx.value.trim().toLowerCase();
+    activeRowIdx = -1;
+    renderRows();
+  });
+
+  const viewToggle = document.createElement('div');
+  viewToggle.className = 'ex-seg';
+  const listBtn = document.createElement('button');
+  listBtn.type = 'button';
+  listBtn.className = 'active';
+  listBtn.textContent = 'List';
+  const callsBtn = document.createElement('button');
+  callsBtn.type = 'button';
+  callsBtn.textContent = 'Calls';
+  const setView = (mode: 'list' | 'calls') => {
+    viewMode = mode;
+    listBtn.classList.toggle('active', mode === 'list');
+    callsBtn.classList.toggle('active', mode === 'calls');
+    activeRowIdx = -1;
+    renderRows();
+  };
+  listBtn.addEventListener('click', () => setView('list'));
+  callsBtn.addEventListener('click', () => setView('calls'));
+  viewToggle.append(listBtn, callsBtn);
+
+  const sortSelect = document.createElement('select');
+  sortSelect.className = 'ex-sort';
+  sortSelect.setAttribute('aria-label', 'Sort symbols');
+  for (const opt of [
+    { value: 'line', label: 'Sort: Line' },
+    { value: 'name', label: 'Sort: Name' },
+    { value: 'degree', label: 'Sort: Most connected' },
+  ] as const) {
+    const o = document.createElement('option');
+    o.value = opt.value;
+    o.textContent = opt.label;
+    sortSelect.appendChild(o);
+  }
+  sortSelect.addEventListener('change', () => {
+    sortMode = sortSelect.value as 'line' | 'name' | 'degree';
+    activeRowIdx = -1;
+    renderRows();
+  });
+
+  const exportedToggle = document.createElement('button');
+  exportedToggle.type = 'button';
+  exportedToggle.className = 'ex-chip';
+  exportedToggle.textContent = 'Exported only';
+  exportedToggle.addEventListener('click', () => {
+    exportedOnly = !exportedOnly;
+    exportedToggle.classList.toggle('active', exportedOnly);
+    activeRowIdx = -1;
+    renderRows();
+  });
+
+  topRow.append(searchInputEx, viewToggle, sortSelect, exportedToggle);
+
+  const chipsRow = document.createElement('div');
+  chipsRow.className = 'ex-chips';
+  const bucketCounts = new Map<string, number>();
+  for (const sym of res.symbols) {
+    const b = groupBucket(sym.kind);
+    bucketCounts.set(b, (bucketCounts.get(b) ?? 0) + 1);
+  }
+  const availableBuckets = ['All', ...bucketOrder.filter((b) => (bucketCounts.get(b) ?? 0) > 0)];
+  const chipBtns: HTMLButtonElement[] = [];
+  for (const bucket of availableBuckets) {
+    const count = bucket === 'All' ? res.symbols.length : (bucketCounts.get(bucket) ?? 0);
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = bucket === 'All' ? 'ex-chip active' : 'ex-chip';
+    chip.textContent = `${bucket} ${count}`;
+    chip.addEventListener('click', () => {
+      activeBucket = bucket;
+      chipBtns.forEach((b) => b.classList.remove('active'));
+      chip.classList.add('active');
+      activeRowIdx = -1;
+      renderRows();
+    });
+    chipBtns.push(chip);
+    chipsRow.appendChild(chip);
+  }
+
+  toolbar.append(topRow, chipsRow);
+
+  // Body
   const body = document.createElement('div');
   body.className = 'ex-body';
 
-  if (res.symbols.length === 0) {
-    const empty = document.createElement('div');
-    empty.style.color = 'var(--text-muted)';
-    empty.style.fontSize = '12.5px';
-    empty.textContent = 'No exports extracted for this file.';
-    body.appendChild(empty);
-  } else {
-    for (const sym of res.symbols) {
-      const card = document.createElement('button');
-      card.type = 'button';
-      card.className = 'ex-sym-card';
-      card.style.textAlign = 'left';
-      const callsOut = res.edges
-        .filter((e) =>
-          e.fromLine && e.fromLine > 0
-            ? e.fromLine === sym.startLine
-            : e.fromSymbol === sym.name
-        )
-        .map((e) => e.toSymbol);
-
-      const kind = document.createElement('div');
-      kind.className = 'ex-sym-kind';
-      kind.textContent = `${sym.kind}${sym.exported ? ' · export' : ''} · L${sym.startLine}`;
-
-      const name = document.createElement('div');
-      name.className = 'ex-sym-name';
-      name.textContent = sym.name;
-
-      const meta = document.createElement('div');
-      meta.className = 'ex-sym-meta';
-      meta.textContent = callsOut.length > 0 ? `Calls ${callsOut.join(', ')}` : 'No outgoing calls';
-
-      card.append(kind, name, meta);
-      card.addEventListener('click', () => {
-        explodeModal.classList.add('hidden');
-        openNodeInNativeEditor(res.filePath, sym.startLine);
-      });
-      body.appendChild(card);
+  const jumpToSymbol = (name: string) => {
+    const targetRow = rowElements.find((r) => r.dataset.symName === name);
+    if (!targetRow) {
+      // Clear restrictive filters so the target becomes visible
+      query = '';
+      searchInputEx.value = '';
+      activeBucket = 'All';
+      exportedOnly = false;
+      viewMode = 'list';
+      listBtn.classList.add('active');
+      callsBtn.classList.remove('active');
+      exportedToggle.classList.remove('active');
+      chipBtns.forEach((b, i) => b.classList.toggle('active', i === 0));
+      renderRows();
     }
-  }
+    const found = rowElements.find((r) => r.dataset.symName === name);
+    if (found) {
+      found.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      found.classList.remove('ex-flash');
+      void found.offsetWidth;
+      found.classList.add('ex-flash');
+      activeRowIdx = rowElements.indexOf(found);
+      rowElements.forEach((r, i) => r.classList.toggle('active', i === activeRowIdx));
+    }
+  };
 
-  explodeModal.append(header, body);
+  const sortSymbols = (list: typeof res.symbols) => {
+    const copy = [...list];
+    if (sortMode === 'name') {
+      copy.sort((a, b) => a.name.localeCompare(b.name));
+    } else if (sortMode === 'degree') {
+      copy.sort((a, b) => degree(b) - degree(a) || a.startLine - b.startLine);
+    } else {
+      copy.sort((a, b) => a.startLine - b.startLine);
+    }
+    return copy;
+  };
+
+  const renderRows = () => {
+    body.innerHTML = '';
+    rowElements = [];
+
+    const filtered = res.symbols.filter((sym) => {
+      if (exportedOnly && !sym.exported) {
+        return false;
+      }
+      if (activeBucket !== 'All' && groupBucket(sym.kind) !== activeBucket) {
+        return false;
+      }
+      if (viewMode === 'calls' && degree(sym) === 0) {
+        return false;
+      }
+      if (query) {
+        const hay = `${sym.name} ${sym.kind} ${getCallsOut(sym).join(' ')} ${getCallersIn(sym).join(' ')}`.toLowerCase();
+        if (!hay.includes(query)) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    if (filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'ex-empty';
+      empty.textContent =
+        res.symbols.length === 0
+          ? 'No exports extracted for this file.'
+          : viewMode === 'calls'
+            ? 'No internal call relationships match the current filter.'
+            : 'No symbols match the current filter.';
+      body.appendChild(empty);
+      return;
+    }
+
+    const groups: Array<{ label: string; items: typeof res.symbols }> = [];
+    if (sortMode === 'degree' || activeBucket !== 'All') {
+      groups.push({
+        label: activeBucket !== 'All' ? activeBucket : 'Most connected',
+        items: sortSymbols(filtered),
+      });
+    } else {
+      for (const bucket of bucketOrder) {
+        const items = filtered.filter((s) => groupBucket(s.kind) === bucket);
+        if (items.length > 0) {
+          groups.push({ label: bucket, items: sortSymbols(items) });
+        }
+      }
+    }
+
+    for (const grp of groups) {
+      const sec = document.createElement('div');
+      sec.className = 'ex-group';
+
+      const secHeader = document.createElement('div');
+      secHeader.className = 'ex-group-title';
+      secHeader.textContent = `${grp.label} (${grp.items.length})`;
+      sec.appendChild(secHeader);
+
+      for (const sym of grp.items) {
+        const key = symKey(sym);
+        const outs = getCallsOut(sym);
+        const ins = getCallersIn(sym);
+
+        const rowWrap = document.createElement('div');
+        rowWrap.className = 'ex-row-wrap';
+
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'ex-row';
+        row.dataset.symName = sym.name;
+        row.dataset.line = String(sym.startLine);
+
+        const vis = document.createElement('span');
+        vis.className = sym.exported ? 'ex-vis is-export' : 'ex-vis';
+        vis.textContent = sym.exported ? 'export' : '';
+
+        const nameEl = document.createElement('span');
+        nameEl.className = 'ex-name';
+        nameEl.textContent = sym.name;
+        nameEl.title = `${sym.kind} ${sym.name} (L${sym.startLine})`;
+
+        const lineEl = document.createElement('span');
+        lineEl.className = 'ex-line';
+        lineEl.textContent = `L${sym.startLine}`;
+
+        const callsEl = document.createElement('span');
+        callsEl.className = 'ex-calls';
+
+        if (ins.length > 0) {
+          const inBtn = document.createElement('button');
+          inBtn.type = 'button';
+          inBtn.className = expandedCallers.has(key)
+            ? 'ex-call-chip is-in active'
+            : 'ex-call-chip is-in';
+          inBtn.textContent = `← ${ins.length} ${ins.length === 1 ? 'caller' : 'callers'}`;
+          inBtn.title = `Click to ${expandedCallers.has(key) ? 'hide' : 'show'} callers`;
+          inBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (expandedCallers.has(key)) {
+              expandedCallers.delete(key);
+            } else {
+              expandedCallers.add(key);
+            }
+            renderRows();
+          });
+          callsEl.appendChild(inBtn);
+        }
+
+        for (const callee of outs.slice(0, 3)) {
+          const outBtn = document.createElement('button');
+          outBtn.type = 'button';
+          outBtn.className = 'ex-call-chip is-out';
+          outBtn.textContent = `→ ${callee}`;
+          outBtn.title = `Jump to ${callee}`;
+          outBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            jumpToSymbol(callee);
+          });
+          callsEl.appendChild(outBtn);
+        }
+        if (outs.length > 3) {
+          const more = document.createElement('span');
+          more.className = 'ex-call-more';
+          more.textContent = `+${outs.length - 3}`;
+          more.title = outs.join(', ');
+          callsEl.appendChild(more);
+        }
+
+        const refsBtn = document.createElement('button');
+        refsBtn.type = 'button';
+        refsBtn.className = 'ex-refs-btn';
+        refsBtn.textContent = 'Refs';
+        refsBtn.title = 'Show cross-file LSP references on canvas';
+        refsBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          closeModal();
+          vscode.postMessage({
+            type: 'lsp:symbolLinks',
+            relativePath: res.filePath,
+            line: sym.startLine,
+            symbolName: sym.name,
+          });
+        });
+
+        row.append(vis, nameEl, lineEl, callsEl, refsBtn);
+        row.addEventListener('click', () => {
+          closeModal();
+          openNodeInNativeEditor(res.filePath, sym.startLine);
+        });
+
+        const rowIndex = rowElements.length;
+        rowElements.push(row);
+        if (rowIndex === activeRowIdx) {
+          row.classList.add('active');
+        }
+        rowWrap.appendChild(row);
+
+        // Expandable callers drawer
+        if (expandedCallers.has(key) && ins.length > 0) {
+          const drawer = document.createElement('div');
+          drawer.className = 'ex-callers-drawer';
+          const lbl = document.createElement('span');
+          lbl.className = 'ex-callers-lbl';
+          lbl.textContent = 'Called by:';
+          drawer.appendChild(lbl);
+          for (const caller of ins) {
+            const cBtn = document.createElement('button');
+            cBtn.type = 'button';
+            cBtn.className = 'ex-call-chip is-in';
+            cBtn.textContent = caller;
+            cBtn.addEventListener('click', (e) => {
+              e.stopPropagation();
+              jumpToSymbol(caller);
+            });
+            drawer.appendChild(cBtn);
+          }
+          rowWrap.appendChild(drawer);
+        }
+
+        sec.appendChild(rowWrap);
+      }
+
+      body.appendChild(sec);
+    }
+  };
+
+  explodeKeyController = (e: KeyboardEvent) => {
+    if (explodeModal.classList.contains('hidden')) {
+      return;
+    }
+    if (e.key === '/' && document.activeElement !== searchInputEx) {
+      e.preventDefault();
+      searchInputEx.focus();
+      searchInputEx.select();
+      return;
+    }
+    if (e.key === 'ArrowDown' && rowElements.length > 0) {
+      e.preventDefault();
+      activeRowIdx = (activeRowIdx + 1) % rowElements.length;
+      rowElements.forEach((r, i) => r.classList.toggle('active', i === activeRowIdx));
+      rowElements[activeRowIdx].scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    if (e.key === 'ArrowUp' && rowElements.length > 0) {
+      e.preventDefault();
+      activeRowIdx = (activeRowIdx - 1 + rowElements.length) % rowElements.length;
+      rowElements.forEach((r, i) => r.classList.toggle('active', i === activeRowIdx));
+      rowElements[activeRowIdx].scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    if (e.key === 'Enter' && activeRowIdx >= 0 && rowElements[activeRowIdx]) {
+      e.preventDefault();
+      const line = Number(rowElements[activeRowIdx].dataset.line || '1');
+      closeModal();
+      openNodeInNativeEditor(res.filePath, line);
+    }
+  };
+
+  renderRows();
+  explodeModal.append(header, toolbar, body);
   explodeModal.classList.remove('hidden');
 }
 
@@ -1948,62 +2455,360 @@ function renderSavedFlows(flows: SavedFlow[]): void {
   }
 }
 
+let diffKeyController: ((e: KeyboardEvent) => void) | null = null;
+
+function parseCommitType(subject: string): { type: string; scope: string; rest: string } | null {
+  const m = subject.match(/^([a-zA-Z]+)(?:\(([^)]+)\))?!?:\s*(.+)$/);
+  if (!m) {
+    return null;
+  }
+  return { type: m[1].toLowerCase(), scope: m[2] ?? '', rest: m[3] };
+}
+
+function relativeDateBucket(rel: string): string {
+  const s = rel.toLowerCase();
+  if (
+    s.includes('second') ||
+    s.includes('minute') ||
+    s.includes('hour') ||
+    s.includes('today') ||
+    s === '1 day ago' ||
+    s.includes('yesterday')
+  ) {
+    return 'Recent';
+  }
+  if (s.includes('day')) {
+    return 'This week';
+  }
+  if (s.includes('week')) {
+    return 'Earlier this month';
+  }
+  if (s.includes('month')) {
+    return 'Last months';
+  }
+  return 'Older';
+}
+
 function renderCommitsModal(relativePath: string | null, commits: GitCommitSummary[]): void {
   lastCommitsContext = { relativePath, commits };
   diffModal.innerHTML = '';
+
+  const authors = Array.from(new Set(commits.map((c) => c.author))).sort();
+  const typeCounts = new Map<string, number>();
+  for (const c of commits) {
+    const parsed = parseCommitType(c.subject);
+    const key = parsed ? parsed.type : 'other';
+    typeCounts.set(key, (typeCounts.get(key) ?? 0) + 1);
+  }
+  const availableTypes = ['all', ...Array.from(typeCounts.keys()).sort()];
+
+  let query = '';
+  let activeType = 'all';
+  let activeAuthor = 'all';
+  let activeRowIdx = -1;
+  let visibleCommits: GitCommitSummary[] = [];
+  let rowElements: HTMLButtonElement[] = [];
+
+  // Header
   const header = document.createElement('div');
   header.className = 'ex-header';
+
   const title = document.createElement('span');
   title.className = 'ex-title';
-  title.textContent = relativePath ? `History · ${relativePath}` : 'Recent commits';
-  const closeBtn = document.createElement('button');
-  closeBtn.textContent = 'Close';
-  closeBtn.addEventListener('click', () => diffModal.classList.add('hidden'));
-  header.append(title, closeBtn);
-
-  const list = document.createElement('div');
-  list.className = 'commit-list';
-  if (commits.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'palette-meta';
-    empty.textContent = 'No git commits found';
-    list.appendChild(empty);
-  } else {
-    for (const c of commits) {
-      const row = document.createElement('button');
-      row.type = 'button';
-      row.className = 'commit-row';
-      const subj = document.createElement('span');
-      subj.className = 'commit-subject';
-      subj.textContent = c.subject;
-      const meta = document.createElement('span');
-      meta.className = 'commit-meta';
-      meta.textContent = `${c.shortHash} · ${c.author} · ${c.relativeDate}`;
-      row.append(subj, meta);
-      row.addEventListener('click', () => {
-        vscode.postMessage({
-          type: 'git:diff',
-          ref: c.hash,
-          relativePath: relativePath ?? undefined,
-        });
-      });
-      list.appendChild(row);
-    }
+  const baseName = relativePath ? (relativePath.split('/').pop() ?? relativePath) : 'Recent commits';
+  title.textContent = `History · ${baseName} · ${commits.length} ${commits.length === 1 ? 'commit' : 'commits'}`;
+  if (relativePath) {
+    title.title = relativePath;
   }
-  diffModal.append(header, list);
+
+  const headerActions = document.createElement('div');
+  headerActions.className = 'ex-header-actions';
+
+  if (commits.length > 0) {
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'ex-btn';
+    copyBtn.textContent = 'Copy changelog';
+    copyBtn.title = 'Copy visible commits as Markdown bullet list';
+    copyBtn.addEventListener('click', () => {
+      const md = visibleCommits
+        .map((c) => `- \`${c.shortHash}\` ${c.subject} (${c.author}, ${c.relativeDate})`)
+        .join('\n');
+      if (md) {
+        copyTextWithToast(md, `${visibleCommits.length} commits`);
+      }
+    });
+    headerActions.appendChild(copyBtn);
+  }
+
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'ex-btn';
+  closeBtn.textContent = 'Close ×';
+  closeBtn.addEventListener('click', () => diffModal.classList.add('hidden'));
+  headerActions.appendChild(closeBtn);
+  header.append(title, headerActions);
+
+  // Toolbar
+  const toolbar = document.createElement('div');
+  toolbar.className = 'ex-toolbar';
+
+  const topRow = document.createElement('div');
+  topRow.className = 'ex-toolbar-row';
+
+  const searchInputHist = document.createElement('input');
+  searchInputHist.type = 'search';
+  searchInputHist.className = 'ex-search';
+  searchInputHist.placeholder = 'Search commits, author, hash (/)';
+  searchInputHist.autocomplete = 'off';
+  searchInputHist.addEventListener('input', () => {
+    query = searchInputHist.value.trim().toLowerCase();
+    activeRowIdx = -1;
+    renderList();
+  });
+  topRow.appendChild(searchInputHist);
+
+  if (authors.length > 1) {
+    const authorSel = document.createElement('select');
+    authorSel.className = 'ex-sort';
+    authorSel.setAttribute('aria-label', 'Filter by author');
+    const allOpt = document.createElement('option');
+    allOpt.value = 'all';
+    allOpt.textContent = `All authors (${authors.length})`;
+    authorSel.appendChild(allOpt);
+    for (const a of authors) {
+      const o = document.createElement('option');
+      o.value = a;
+      o.textContent = a;
+      authorSel.appendChild(o);
+    }
+    authorSel.addEventListener('change', () => {
+      activeAuthor = authorSel.value;
+      activeRowIdx = -1;
+      renderList();
+    });
+    topRow.appendChild(authorSel);
+  }
+
+  toolbar.appendChild(topRow);
+
+  if (availableTypes.length > 2) {
+    const chipsRow = document.createElement('div');
+    chipsRow.className = 'ex-chips';
+    const chipBtns: HTMLButtonElement[] = [];
+    for (const t of availableTypes) {
+      const count = t === 'all' ? commits.length : (typeCounts.get(t) ?? 0);
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = t === 'all' ? 'ex-chip active' : 'ex-chip';
+      chip.textContent = t === 'all' ? `All ${count}` : `${t} ${count}`;
+      chip.addEventListener('click', () => {
+        activeType = t;
+        chipBtns.forEach((b) => b.classList.remove('active'));
+        chip.classList.add('active');
+        activeRowIdx = -1;
+        renderList();
+      });
+      chipBtns.push(chip);
+      chipsRow.appendChild(chip);
+    }
+    toolbar.appendChild(chipsRow);
+  }
+
+  // Body
+  const list = document.createElement('div');
+  list.className = 'ex-body';
+
+  const openDiff = (hash: string, scopeToFile: boolean) => {
+    vscode.postMessage({
+      type: 'git:diff',
+      ref: hash,
+      relativePath: scopeToFile ? (relativePath ?? undefined) : undefined,
+    });
+  };
+
+  const bucketOrder = ['Recent', 'This week', 'Earlier this month', 'Last months', 'Older'];
+
+  const renderList = () => {
+    list.innerHTML = '';
+    rowElements = [];
+
+    visibleCommits = commits.filter((c) => {
+      if (activeAuthor !== 'all' && c.author !== activeAuthor) {
+        return false;
+      }
+      if (activeType !== 'all') {
+        const parsed = parseCommitType(c.subject);
+        const key = parsed ? parsed.type : 'other';
+        if (key !== activeType) {
+          return false;
+        }
+      }
+      if (query) {
+        const hay = `${c.subject} ${c.author} ${c.shortHash} ${c.hash}`.toLowerCase();
+        if (!hay.includes(query)) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    if (visibleCommits.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'ex-empty';
+      empty.textContent =
+        commits.length === 0
+          ? 'No git commits found.'
+          : 'No commits match the current filter.';
+      list.appendChild(empty);
+      return;
+    }
+
+    const grouped = new Map<string, GitCommitSummary[]>();
+    for (const c of visibleCommits) {
+      const b = relativeDateBucket(c.relativeDate);
+      const arr = grouped.get(b);
+      if (arr) {
+        arr.push(c);
+      } else {
+        grouped.set(b, [c]);
+      }
+    }
+
+    for (const bucket of bucketOrder) {
+      const items = grouped.get(bucket);
+      if (!items || items.length === 0) {
+        continue;
+      }
+
+      const sec = document.createElement('div');
+      sec.className = 'ex-group';
+      const secTitle = document.createElement('div');
+      secTitle.className = 'ex-group-title';
+      secTitle.textContent = `${bucket} (${items.length})`;
+      sec.appendChild(secTitle);
+
+      for (const c of items) {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'commit-row';
+        row.dataset.hash = c.hash;
+
+        const left = document.createElement('div');
+        left.className = 'commit-left';
+
+        const parsed = parseCommitType(c.subject);
+        if (parsed) {
+          const badge = document.createElement('span');
+          badge.className = `commit-type-badge type-${parsed.type}`;
+          badge.textContent = parsed.scope ? `${parsed.type}(${parsed.scope})` : parsed.type;
+          left.appendChild(badge);
+          const subj = document.createElement('span');
+          subj.className = 'commit-subject';
+          subj.textContent = parsed.rest;
+          left.appendChild(subj);
+        } else {
+          const subj = document.createElement('span');
+          subj.className = 'commit-subject';
+          subj.textContent = c.subject;
+          left.appendChild(subj);
+        }
+
+        const right = document.createElement('div');
+        right.className = 'commit-right';
+
+        const rowActions = document.createElement('span');
+        rowActions.className = 'commit-hover-actions';
+
+        if (relativePath) {
+          const fullBtn = document.createElement('button');
+          fullBtn.type = 'button';
+          fullBtn.className = 'ex-call-chip';
+          fullBtn.textContent = 'Full commit';
+          fullBtn.title = 'View all files changed in this commit';
+          fullBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            openDiff(c.hash, false);
+          });
+          rowActions.appendChild(fullBtn);
+        }
+
+        const copyHashBtn = document.createElement('button');
+        copyHashBtn.type = 'button';
+        copyHashBtn.className = 'ex-call-chip';
+        copyHashBtn.textContent = 'Copy';
+        copyHashBtn.title = `Copy hash ${c.shortHash}`;
+        copyHashBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          copyTextWithToast(c.shortHash, 'commit hash');
+        });
+        rowActions.appendChild(copyHashBtn);
+
+        const meta = document.createElement('span');
+        meta.className = 'commit-meta';
+        meta.textContent = `${c.shortHash} · ${c.author} · ${c.relativeDate}`;
+
+        right.append(rowActions, meta);
+        row.append(left, right);
+        row.addEventListener('click', () => openDiff(c.hash, true));
+
+        rowElements.push(row);
+        sec.appendChild(row);
+      }
+
+      list.appendChild(sec);
+    }
+  };
+
+  diffKeyController = (e: KeyboardEvent) => {
+    if (diffModal.classList.contains('hidden')) {
+      return;
+    }
+    if (e.key === '/' && document.activeElement !== searchInputHist) {
+      e.preventDefault();
+      searchInputHist.focus();
+      searchInputHist.select();
+      return;
+    }
+    if (e.key === 'ArrowDown' && rowElements.length > 0) {
+      e.preventDefault();
+      activeRowIdx = (activeRowIdx + 1) % rowElements.length;
+      rowElements.forEach((r, i) => r.classList.toggle('active', i === activeRowIdx));
+      rowElements[activeRowIdx].scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    if (e.key === 'ArrowUp' && rowElements.length > 0) {
+      e.preventDefault();
+      activeRowIdx = (activeRowIdx - 1 + rowElements.length) % rowElements.length;
+      rowElements.forEach((r, i) => r.classList.toggle('active', i === activeRowIdx));
+      rowElements[activeRowIdx].scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    if (e.key === 'Enter' && activeRowIdx >= 0 && rowElements[activeRowIdx]) {
+      e.preventDefault();
+      const hash = rowElements[activeRowIdx].dataset.hash;
+      if (hash) {
+        openDiff(hash, true);
+      }
+    }
+  };
+
+  renderList();
+  diffModal.append(header, toolbar, list);
   diffModal.classList.remove('hidden');
 }
 
 function renderDiffModal(res: GitDiffResult): void {
+  diffKeyController = null;
   diffModal.innerHTML = '';
   const header = document.createElement('div');
   header.className = 'ex-header';
   const left = document.createElement('div');
-  left.style.display = 'flex';
-  left.style.alignItems = 'center';
-  left.style.gap = '8px';
+  left.className = 'ex-header-actions';
   if (lastCommitsContext) {
     const backBtn = document.createElement('button');
+    backBtn.type = 'button';
+    backBtn.className = 'ex-btn';
     backBtn.textContent = '← Commits';
     backBtn.addEventListener('click', () => {
       if (lastCommitsContext) {
@@ -2012,18 +2817,32 @@ function renderDiffModal(res: GitDiffResult): void {
     });
     left.appendChild(backBtn);
   }
+
+  let adds = 0;
+  let dels = 0;
+  const diffLines = res.diffText ? res.diffText.split('\n').slice(0, 1200) : [];
+  for (const line of diffLines) {
+    if (line.startsWith('+') && !line.startsWith('+++')) {
+      adds++;
+    } else if (line.startsWith('-') && !line.startsWith('---')) {
+      dels++;
+    }
+  }
+
   const title = document.createElement('span');
   title.className = 'ex-title';
+  const statText = adds > 0 || dels > 0 ? ` · +${adds} / -${dels}` : '';
   title.textContent = res.truncated
-    ? `${res.label} · ${res.files.length} files (truncated at 1200/${res.totalLines ?? 0} lines)`
-    : `${res.label} · ${res.files.length} files`;
+    ? `${res.label} · ${res.files.length} files${statText} (truncated at 1200/${res.totalLines ?? 0} lines)`
+    : `${res.label} · ${res.files.length} files${statText}`;
   left.appendChild(title);
 
   const actions = document.createElement('div');
-  actions.style.display = 'flex';
-  actions.style.gap = '6px';
+  actions.className = 'ex-header-actions';
   if (res.files.length > 0) {
     const spotBtn = document.createElement('button');
+    spotBtn.type = 'button';
+    spotBtn.className = 'ex-btn';
     spotBtn.textContent = 'Highlight on Canvas';
     spotBtn.addEventListener('click', () => {
       diffModal.classList.add('hidden');
@@ -2038,7 +2857,9 @@ function renderDiffModal(res: GitDiffResult): void {
     actions.appendChild(spotBtn);
   }
   const closeBtn = document.createElement('button');
-  closeBtn.textContent = 'Close';
+  closeBtn.type = 'button';
+  closeBtn.className = 'ex-btn';
+  closeBtn.textContent = 'Close ×';
   closeBtn.addEventListener('click', () => diffModal.classList.add('hidden'));
   actions.appendChild(closeBtn);
   header.append(left, actions);
@@ -2127,11 +2948,15 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       editors.openExpanded(msg.payload);
       break;
     }
+    case 'live:diffs': {
+      canvas.setChangedLinesBatch(msg.payload);
+      break;
+    }
     case 'live:edit': {
-      const { relativePath, addedLines, removedLines, source, content, changedLines } = msg.payload;
+      const { relativePath, addedLines, removedLines, source, content, changedLines, diffRows } = msg.payload;
       pushReplayEntry({ label: `${source === 'disk' ? 'AI edit' : 'Edit'} ${relativePath.split('/').pop() ?? relativePath}`, filePath: relativePath });
       livePillTargetPath = relativePath;
-      canvas.markLiveEdit(relativePath, addedLines, removedLines, content, changedLines);
+      canvas.markLiveEdit(relativePath, addedLines, removedLines, content, changedLines, diffRows);
       editors.applyLiveEdit(msg.payload);
       const name = relativePath.split('/').pop() ?? relativePath;
       const tag = source === 'disk' ? 'AI' : 'LIVE';
@@ -2712,8 +3537,8 @@ window.addEventListener('keydown', (e) => {
       canvas.clearLspLinks();
     } else if (canvas.hasTrace() || !traceBar.classList.contains('hidden')) {
       lastTracePaths = [];
-      traceBar.classList.add('hidden');
       canvas.clearTrace();
+      hideTracePanel();
     } else if (canvas.hasFocusedNeighbors()) {
       canvas.clearFocusedNeighbors();
     } else if (searchInput.value) {
@@ -2736,6 +3561,34 @@ window.addEventListener('keydown', (e) => {
     !promptBackdrop.classList.contains('hidden') ||
     !diffModal.classList.contains('hidden') ||
     !explodeModal.classList.contains('hidden');
+
+  if (
+    !diffModal.classList.contains('hidden') &&
+    diffKeyController &&
+    paletteBackdrop.classList.contains('hidden') &&
+    helpBackdrop.classList.contains('hidden') &&
+    settingsBackdrop.classList.contains('hidden') &&
+    promptBackdrop.classList.contains('hidden')
+  ) {
+    diffKeyController(e);
+    if (e.defaultPrevented) {
+      return;
+    }
+  }
+
+  if (
+    !explodeModal.classList.contains('hidden') &&
+    explodeKeyController &&
+    paletteBackdrop.classList.contains('hidden') &&
+    helpBackdrop.classList.contains('hidden') &&
+    settingsBackdrop.classList.contains('hidden') &&
+    promptBackdrop.classList.contains('hidden')
+  ) {
+    explodeKeyController(e);
+    if (e.defaultPrevented) {
+      return;
+    }
+  }
 
   if (isTyping || editors.isOpen() || anyModalOpen) {
     return;

@@ -20,6 +20,7 @@ import { getCanvasPalette, getRoleAccent, hexNumToCss, type ThemeMode } from './
 import type { MinimapState } from './minimap';
 import type {
   ChangedLine,
+  DiffRow,
   FileCategory,
   FileDiagnosticsPayload,
   GraphEdge,
@@ -87,6 +88,9 @@ interface NodeView {
 
 interface SectionView {
   container: Container;
+  label: BitmapText;
+  style: 'column' | 'zone';
+  depth: number;
   x: number;
   y: number;
   width: number;
@@ -136,6 +140,7 @@ export class BlackboxCanvas {
   private app = new Application();
   private world = new Container();
   private sectionLayer = new Container();
+  private sectionLabelLayer = new Container();
   private shadowLayer = new Graphics();
   private edgeLayer = new Graphics();
   private activeEdgeLayer = new Graphics();
@@ -152,6 +157,7 @@ export class BlackboxCanvas {
   private notesByFile = new Map<string, string>();
   private diagnosticsByFile = new Map<string, FileDiagnosticsPayload>();
   private changedLinesByFile = new Map<string, ChangedLine[]>();
+  private diffRowsByFile = new Map<string, DiffRow[]>();
   private changedLineTimers = new Map<string, number>();
   private foldedPaths = new Set<string>();
   private collapsedFolders = new Set<string>();
@@ -236,6 +242,7 @@ export class BlackboxCanvas {
   private crispTimer: number | null = null;
   private cameraAnimId: number | null = null;
   private savedCamera: { x: number; y: number; zoom: number } | null = null;
+  private savedCameraBeforeTrace: { x: number; y: number; zoom: number } | null = null;
 
   constructor(
     private readonly host: HTMLElement,
@@ -264,6 +271,7 @@ export class BlackboxCanvas {
       this.shadowLayer,
       this.edgeLayer,
       this.nodeLayer,
+      this.sectionLabelLayer,
       this.hoverLineLayer,
       this.activeEdgeLayer,
       this.lspEdgeLayer,
@@ -318,10 +326,30 @@ export class BlackboxCanvas {
   }
 
   private currentFoldState(): FoldState {
+    let extraVisualLinesByPath: Map<string, number> | undefined;
+    if (this.diffRowsByFile.size > 0) {
+      extraVisualLinesByPath = new Map();
+      const wrapChars = Math.max(
+        24,
+        Math.min(CARD_WRAP_CHARS, Math.floor((468 - (GUTTER_X + 10) - 14) / 6.2))
+      );
+      for (const [rel, rows] of this.diffRowsByFile.entries()) {
+        let extra = 0;
+        for (const dr of rows) {
+          if (dr.kind === 'del') {
+            extra += wrapCodeLine(dr.text, wrapChars).length;
+          }
+        }
+        if (extra > 0) {
+          extraVisualLinesByPath.set(rel, extra);
+        }
+      }
+    }
     return {
       globalFold: this.globalFold,
       foldedPaths: this.foldedPaths,
       maxPreviewLines: this.maxCardLines,
+      extraVisualLinesByPath,
     };
   }
 
@@ -396,10 +424,12 @@ export class BlackboxCanvas {
     this.lspEdgeLayer.clear();
     this.focusedNeighborPath = null;
     this.tracedPaths.clear();
+    this.savedCameraBeforeTrace = null;
     this.hoverLineLayer.clear();
     this.hoveredPath = null;
     this.hoveredLine = null;
     this.changedLinesByFile.clear();
+    this.diffRowsByFile.clear();
     for (const timer of this.changedLineTimers.values()) {
       window.clearTimeout(timer);
     }
@@ -603,6 +633,7 @@ export class BlackboxCanvas {
 
   private renderSections(): void {
     this.sectionLayer.removeChildren().forEach((c) => c.destroy({ children: true }));
+    this.sectionLabelLayer.removeChildren().forEach((c) => c.destroy({ children: true }));
     this.sectionViews = [];
     if (!this.layout) {
       return;
@@ -639,7 +670,7 @@ export class BlackboxCanvas {
         style: labelStyle,
       });
       label.position.set(s.style === 'zone' ? s.x + 18 : s.x + 28, s.y + 11);
-      sectionContainer.addChild(label);
+      this.sectionLabelLayer.addChild(label);
 
       // Interactive collapse toggle button on Groups folder headers
       if (s.style === 'zone' && s.folderPath) {
@@ -667,6 +698,9 @@ export class BlackboxCanvas {
       this.sectionLayer.addChild(sectionContainer);
       this.sectionViews.push({
         container: sectionContainer,
+        label,
+        style: s.style,
+        depth: s.depth ?? 0,
         x: s.x,
         y: s.y,
         width: s.width,
@@ -982,10 +1016,21 @@ export class BlackboxCanvas {
   }
 
   public setTracedPaths(paths: string[], mode: 'forward' | 'blast' = 'forward'): void {
+    const enteringTrace = this.tracedPaths.size === 0 && paths.length > 0;
+    if (enteringTrace) {
+      this.savedCameraBeforeTrace = {
+        x: this.world.position.x,
+        y: this.world.position.y,
+        zoom: this.zoom,
+      };
+    }
     this.tracedPaths = new Set(paths);
     this.traceMode = mode;
     this.focusedNeighborPath = null;
-    this.applyHighlightState();
+    this.hoverLineLayer.clear();
+    this.hoveredPath = null;
+    this.hoveredLine = null;
+    this.reflowPreservingTextures();
     this.redrawEdges();
     this.emitMinimap();
   }
@@ -1244,23 +1289,42 @@ export class BlackboxCanvas {
   }
 
   public clearTrace(): void {
+    if (this.tracedPaths.size === 0) {
+      return;
+    }
     this.tracedPaths.clear();
-    this.applyHighlightState();
+    this.reflowPreservingTextures();
     this.redrawEdges();
+    if (this.savedCameraBeforeTrace) {
+      const cam = this.savedCameraBeforeTrace;
+      this.savedCameraBeforeTrace = null;
+      this.animateCameraTo(cam.x, cam.y, cam.zoom, 180);
+    }
     this.emitMinimap();
   }
 
-  private reflowPreservingTextures(): void {
-    if (this.rawNodes.length === 0) {
-      return;
+  private computeCurrentLayout(): CanvasLayout {
+    if (this.tracedPaths.size > 0) {
+      const nodes = this.rawNodes.filter((n) => this.tracedPaths.has(n.file.relativePath));
+      const edges = this.rawEdges.filter(
+        (e) => this.tracedPaths.has(e.source) && this.tracedPaths.has(e.target)
+      );
+      return computeGraphLayout(nodes, edges, 'flow', this.collapsedFolders, this.currentFoldState());
     }
-    this.layout = computeGraphLayout(
+    return computeGraphLayout(
       this.rawNodes,
       this.rawEdges,
       this.layoutMode,
       this.collapsedFolders,
       this.currentFoldState()
     );
+  }
+
+  private reflowPreservingTextures(): void {
+    if (this.rawNodes.length === 0) {
+      return;
+    }
+    this.layout = this.computeCurrentLayout();
     this.renderSections();
     for (const nv of this.nodeViews) {
       const updated = this.layout.nodeByPath.get(nv.node.data.file.relativePath);
@@ -1269,6 +1333,9 @@ export class BlackboxCanvas {
         nv.container.position.set(updated.x, updated.y);
         nv.macroSprite.width = updated.width;
         nv.macroSprite.height = updated.height;
+        nv.container.visible = true;
+      } else {
+        nv.container.visible = false;
       }
     }
     this.applyHighlightState();
@@ -1358,12 +1425,73 @@ export class BlackboxCanvas {
     return this.focusedNeighborPath === relativePath;
   }
 
+  public setChangedLinesBatch(
+    entries: { relativePath: string; changedLines: ChangedLine[]; diffRows?: DiffRow[] }[]
+  ): void {
+    let needsReflow = false;
+    for (const entry of entries) {
+      if (entry.changedLines.length > 0) {
+        this.changedLinesByFile.set(entry.relativePath, entry.changedLines);
+      } else {
+        this.changedLinesByFile.delete(entry.relativePath);
+      }
+      if (entry.diffRows && entry.diffRows.length > 0) {
+        this.diffRowsByFile.set(entry.relativePath, entry.diffRows);
+      } else {
+        this.diffRowsByFile.delete(entry.relativePath);
+      }
+      const nv = this.nodeViewByPath.get(entry.relativePath);
+      if (nv && !nv.node.isFolder && !this.isNodeFolded(entry.relativePath)) {
+        const nextH = this.measureNodeHeightWithDiff(nv.node.data, entry.relativePath);
+        if (Math.abs(nextH - nv.node.height) > 1) {
+          needsReflow = true;
+        }
+      }
+    }
+    if (needsReflow && this.layoutMode !== 'treemap') {
+      this.reflowPreservingTextures();
+    }
+    for (const entry of entries) {
+      this.rebakeSingleNode(entry.relativePath);
+    }
+    if (needsReflow) {
+      this.redrawEdges();
+      this.emitMinimap();
+    }
+  }
+
+  private measureNodeHeightWithDiff(data: GraphNode, relativePath: string): number {
+    const baseH = measureCardHeight(data, this.currentFoldState());
+    const diffRows = this.diffRowsByFile.get(relativePath);
+    if (!diffRows || diffRows.length === 0 || this.isNodeFolded(relativePath)) {
+      return baseH;
+    }
+    const maxLines = this.maxCardLines;
+    const wrapChars = Math.max(
+      24,
+      Math.min(CARD_WRAP_CHARS, Math.floor((468 - (GUTTER_X + 10) - 14) / 6.2))
+    );
+    let visualLines = 0;
+    for (const dr of diffRows) {
+      visualLines += wrapCodeLine(dr.text, wrapChars).length;
+      if (maxLines !== null && visualLines >= maxLines) {
+        visualLines = maxLines;
+        break;
+      }
+    }
+    const count = maxLines !== null ? Math.max(4, Math.min(maxLines, visualLines)) : Math.max(4, visualLines);
+    return Math.round(
+      CARD_HEADER_HEIGHT + CARD_PAD_Y * 2 + count * CARD_LINE_HEIGHT + CARD_FOOTER_HEIGHT
+    );
+  }
+
   public markLiveEdit(
     relativePath: string,
     addedLines: number,
     removedLines: number,
     content?: string,
-    changedLines: ChangedLine[] = []
+    changedLines: ChangedLine[] = [],
+    diffRows?: DiffRow[]
   ): void {
     this.activePulses.set(relativePath, {
       kind: 'edit',
@@ -1373,20 +1501,20 @@ export class BlackboxCanvas {
       pulseDurationMs: PULSE_DURATION_MS,
     });
 
+    const prevTimer = this.changedLineTimers.get(relativePath);
+    if (prevTimer !== undefined) {
+      window.clearTimeout(prevTimer);
+      this.changedLineTimers.delete(relativePath);
+    }
     if (changedLines.length > 0) {
       this.changedLinesByFile.set(relativePath, changedLines);
-      const prevTimer = this.changedLineTimers.get(relativePath);
-      if (prevTimer !== undefined) {
-        window.clearTimeout(prevTimer);
-      }
-      this.changedLineTimers.set(
-        relativePath,
-        window.setTimeout(() => {
-          this.changedLinesByFile.delete(relativePath);
-          this.changedLineTimers.delete(relativePath);
-          this.rebakeSingleNode(relativePath);
-        }, 15000)
-      );
+    } else if (addedLines === 0 && removedLines === 0) {
+      this.changedLinesByFile.delete(relativePath);
+    }
+    if (diffRows && diffRows.length > 0) {
+      this.diffRowsByFile.set(relativePath, diffRows);
+    } else if (addedLines === 0 && removedLines === 0) {
+      this.diffRowsByFile.delete(relativePath);
     }
 
     if (content !== undefined) {
@@ -1398,9 +1526,10 @@ export class BlackboxCanvas {
           const expanded = l.replace(/\t/g, '  ');
           return expanded.length > 140 ? expanded.slice(0, 140) : expanded;
         });
-        const newH = measureCardHeight(nv.node.data, this.currentFoldState());
+        const newH = this.measureNodeHeightWithDiff(nv.node.data, relativePath);
         if (Math.abs(newH - nv.node.height) > 1 && this.layoutMode !== 'treemap') {
           this.reflowPreservingTextures();
+          this.redrawEdges();
         }
         this.rebakeSingleNode(relativePath);
       }
@@ -1939,16 +2068,92 @@ export class BlackboxCanvas {
     const useMacro = this.currentTier === 'MACRO';
     const isTreemap = this.layoutMode === 'treemap';
 
-    // Explicit viewport culling for folder/section containers
+    // Explicit viewport culling + Figma-style zoom-invariant container labels with screen-space collision culling
+    const labelScale = Math.max(0.35, Math.min(200, 1 / Math.max(0.005, this.zoom)));
+    const labelLiftAbove = this.zoom < 0.65;
+    const labelCullPad = 28 * labelScale;
+    const labelCandidates: Array<{
+      sv: SectionView;
+      lx: number;
+      ly: number;
+      area: number;
+      screenW: number;
+    }> = [];
     for (const sv of this.sectionViews) {
-      sv.container.visible =
-        sv.x + sv.width >= minX && sv.x <= maxX && sv.y + sv.height >= minY && sv.y <= maxY;
+      const visible =
+        sv.x + sv.width >= minX &&
+        sv.x <= maxX &&
+        sv.y + sv.height >= minY &&
+        sv.y - labelCullPad <= maxY;
+      sv.container.visible = visible;
+      sv.label.visible = false;
+      if (!visible) {
+        continue;
+      }
+
+      const screenW = sv.width * this.zoom;
+      if (sv.style === 'zone' && screenW < (sv.depth === 0 ? 18 : 36)) {
+        continue;
+      }
+
+      const lx =
+        sv.style === 'zone'
+          ? labelLiftAbove
+            ? sv.x
+            : sv.x + 18
+          : sv.x + 28;
+      const ly = labelLiftAbove ? sv.y - 18 * labelScale : sv.y + 11;
+      labelCandidates.push({ sv, lx, ly, area: sv.width * sv.height, screenW });
+    }
+
+    // Prioritize column headers, then shallower depth, then larger sections
+    labelCandidates.sort((a, b) => {
+      if (a.sv.style !== b.sv.style) {
+        return a.sv.style === 'column' ? -1 : 1;
+      }
+      if (a.sv.depth !== b.sv.depth) {
+        return a.sv.depth - b.sv.depth;
+      }
+      return b.area - a.area;
+    });
+
+    const placedLabelRects: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+    const wx = this.world.position.x;
+    const wy = this.world.position.y;
+    for (const { sv, lx, ly } of labelCandidates) {
+      sv.label.scale.set(labelScale);
+      sv.label.position.set(lx, ly);
+
+      // Keep column labels readable when columns are narrower than their text by culling collisions
+      const sx1 = lx * this.zoom + wx - 6;
+      const sy1 = ly * this.zoom + wy - 2;
+      const sx2 = sx1 + sv.label.width * this.zoom + 12;
+      const sy2 = sy1 + sv.label.height * this.zoom + 4;
+
+      let collides = false;
+      for (const r of placedLabelRects) {
+        if (sx1 < r.x2 && sx2 > r.x1 && sy1 < r.y2 && sy2 > r.y1) {
+          collides = true;
+          break;
+        }
+      }
+      if (collides) {
+        continue;
+      }
+
+      sv.label.visible = true;
+      placedLabelRects.push({ x1: sx1, y1: sy1, x2: sx2, y2: sy2 });
     }
 
     let cachedDetailCards = 0;
+    const hasTraceIsolate = this.tracedPaths.size > 0;
     this.shadowLayer.clear();
     for (const nv of this.nodeViews) {
       const n = nv.node;
+      if (hasTraceIsolate && !this.tracedPaths.has(n.data.file.relativePath)) {
+        nv.container.visible = false;
+        continue;
+      }
       const visible =
         n.x + n.width >= minX && n.x <= maxX && n.y + n.height >= minY && n.y <= maxY;
       nv.container.visible = visible;
@@ -2136,12 +2341,16 @@ export class BlackboxCanvas {
 
     // Also show grab cursor when hovering over card headers (draggable area)
     container.on('pointermove', (e) => {
+      if (!this.isCanvasTarget(e.nativeEvent)) {
+        this.clearHover();
+        return;
+      }
       const local = e.getLocalPosition(container);
       container.cursor = !node.isFolder && local.y <= CARD_HEADER_HEIGHT ? 'grab' : 'pointer';
     });
 
-    container.on('pointerover', () => {
-      if (node.isFolder) {
+    container.on('pointerover', (e) => {
+      if (node.isFolder || !this.isCanvasTarget(e.nativeEvent)) {
         return;
       }
       this.hoveredPath = data.file.relativePath;
@@ -2153,7 +2362,7 @@ export class BlackboxCanvas {
       this.redrawEdges();
     });
     container.on('pointermove', (e) => {
-      if (this.isDragging || this.hoveredPath !== data.file.relativePath) {
+      if (this.isDragging || !this.isCanvasTarget(e.nativeEvent) || this.hoveredPath !== data.file.relativePath) {
         return;
       }
       const local = e.getLocalPosition(container);
@@ -2178,13 +2387,7 @@ export class BlackboxCanvas {
     });
     container.on('pointerout', () => {
       if (this.hoveredPath === data.file.relativePath) {
-        this.hoveredPath = null;
-        this.hoveredLine = null;
-        this.hoverLineLayer.clear();
-        this.callbacks.onHoverLeave?.();
-        this.callbacks.onEdgePill?.(null);
-        this.applyHighlightState();
-        this.redrawEdges();
+        this.clearHover();
       }
     });
     container.on('pointerdown', (e) => {
@@ -2767,7 +2970,7 @@ export class BlackboxCanvas {
         }
       }
     }
-    const changedByLine = new Map<number, 'added' | 'modified'>();
+    const changedByLine = new Map<number, 'added' | 'modified' | 'deleted'>();
     for (const cl of this.changedLinesByFile.get(data.file.relativePath) ?? []) {
       changedByLine.set(cl.line, cl.kind);
     }
@@ -2782,7 +2985,13 @@ export class BlackboxCanvas {
     // Precompute visible row model once across all vertical tiles
     let totalVisualRows = 0;
     let offset = 0;
-    let visualRows: { lineNo: number; text: string; isFirst: boolean }[] = [];
+    let visualRows: {
+      lineNo: number;
+      text: string;
+      isFirst: boolean;
+      diffKind?: 'context' | 'del' | 'add';
+      span?: [number, number];
+    }[] = [];
     const foldedRows: {
       row: number;
       isImports: boolean;
@@ -2810,12 +3019,51 @@ export class BlackboxCanvas {
         row++;
       }
     } else {
-      const allWrappedRows: { lineNo: number; text: string; isFirst: boolean }[] = [];
-      for (let i = 0; i < data.previewLines.length; i++) {
-        const lineNo = i + 1;
-        const wrapped = wrapCodeLine(data.previewLines[i], wrapChars);
-        for (let w = 0; w < wrapped.length; w++) {
-          allWrappedRows.push({ lineNo, text: wrapped[w], isFirst: w === 0 });
+      const diffRows = this.diffRowsByFile.get(data.file.relativePath);
+      const allWrappedRows: {
+        lineNo: number;
+        text: string;
+        isFirst: boolean;
+        diffKind?: 'context' | 'del' | 'add';
+        span?: [number, number];
+      }[] = [];
+      if (diffRows && diffRows.length > 0) {
+        for (const dr of diffRows) {
+          const displayLine = dr.kind === 'del' ? (dr.oldLine ?? 1) : (dr.newLine ?? 1);
+          const wrapped = wrapCodeLine(dr.text, wrapChars);
+          let cursor = 0;
+          for (let w = 0; w < wrapped.length; w++) {
+            const chunk = wrapped[w];
+            // Map the character span of the original line onto this wrapped chunk
+            let chunkSpan: [number, number] | undefined;
+            if (dr.span) {
+              const trimChunk = w === 0 ? chunk : chunk.trimStart();
+              const leadSpaces = chunk.length - trimChunk.length;
+              const srcStart = dr.text.indexOf(trimChunk, cursor);
+              const matchStart = srcStart >= 0 ? srcStart : cursor;
+              const s0 = Math.max(dr.span[0], matchStart);
+              const s1 = Math.min(dr.span[1], matchStart + trimChunk.length);
+              if (s1 > s0) {
+                chunkSpan = [leadSpaces + (s0 - matchStart), leadSpaces + (s1 - matchStart)];
+              }
+              cursor = matchStart + trimChunk.length;
+            }
+            allWrappedRows.push({
+              lineNo: displayLine,
+              text: chunk,
+              isFirst: w === 0,
+              diffKind: dr.kind,
+              span: chunkSpan,
+            });
+          }
+        }
+      } else {
+        for (let i = 0; i < data.previewLines.length; i++) {
+          const lineNo = i + 1;
+          const wrapped = wrapCodeLine(data.previewLines[i], wrapChars);
+          for (let w = 0; w < wrapped.length; w++) {
+            allWrappedRows.push({ lineNo, text: wrapped[w], isFirst: w === 0 });
+          }
         }
       }
       totalVisualRows = allWrappedRows.length;
@@ -2829,7 +3077,7 @@ export class BlackboxCanvas {
       visualRows = allWrappedRows.slice(offset, offset + maxVisibleRows);
       for (let r = 0; r < visualRows.length; r++) {
         const vr = visualRows[r];
-        if (vr.isFirst && !sourceLineToVisualRow.has(vr.lineNo)) {
+        if (vr.diffKind !== 'del' && vr.isFirst && !sourceLineToVisualRow.has(vr.lineNo)) {
           sourceLineToVisualRow.set(vr.lineNo, r);
         }
         visualRowLines.push(vr.lineNo);
@@ -3026,14 +3274,45 @@ export class BlackboxCanvas {
           const vr = visualRows[r];
           const lineNo = vr.lineNo;
           const y = codeTop + CARD_PAD_Y + r * CARD_LINE_HEIGHT;
-          const diagSev = diagByLine.get(lineNo);
-          const changedKind = changedByLine.get(lineNo);
+          const diagSev = vr.diffKind === 'del' ? undefined : diagByLine.get(lineNo);
+          const changedKind = vr.diffKind ? undefined : changedByLine.get(lineNo);
 
-          if (diagSev === 'error') {
+          if (vr.diffKind === 'del') {
+            // VS Code–style unified deleted line (red tint + bright red token span)
+            ctx.fillStyle = 'rgba(248, 81, 73, 0.14)';
+            ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
+            ctx.fillStyle = pal.negative;
+            ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
+            if (vr.span) {
+              const sx = codeStartX + ctx.measureText(vr.text.slice(0, vr.span[0])).width;
+              const sw = Math.max(3, ctx.measureText(vr.text.slice(vr.span[0], vr.span[1])).width);
+              ctx.fillStyle = 'rgba(248, 81, 73, 0.34)';
+              ctx.fillRect(sx, y - 1.5, sw, CARD_LINE_HEIGHT);
+            }
+          } else if (vr.diffKind === 'add') {
+            // VS Code–style unified added/modified line (green tint + bright green token span)
+            ctx.fillStyle = 'rgba(63, 185, 80, 0.14)';
+            ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
+            ctx.fillStyle = pal.positive;
+            ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
+            if (vr.span) {
+              const sx = codeStartX + ctx.measureText(vr.text.slice(0, vr.span[0])).width;
+              const sw = Math.max(3, ctx.measureText(vr.text.slice(vr.span[0], vr.span[1])).width);
+              ctx.fillStyle = 'rgba(63, 185, 80, 0.32)';
+              ctx.fillRect(sx, y - 1.5, sw, CARD_LINE_HEIGHT);
+            }
+          } else if (diagSev === 'error') {
             ctx.fillStyle = pal.negativeSoft;
             ctx.fillRect(0, y - 1.5, width, CARD_LINE_HEIGHT);
             ctx.fillStyle = pal.negative;
             ctx.fillRect(0, y - 1.5, 2.5, CARD_LINE_HEIGHT);
+          } else if (changedKind === 'deleted') {
+            // Draw the deletion divider only once above the first visual row of the anchor line
+            if (vr.isFirst) {
+              ctx.fillStyle = pal.negative;
+              ctx.fillRect(0, y - 2, width, 2);
+              ctx.fillRect(0, y - 4, 6, 6);
+            }
           } else if (changedKind) {
             ctx.fillStyle =
               changedKind === 'added' ? pal.positiveSoft : pal.accentSoft;
@@ -3057,19 +3336,23 @@ export class BlackboxCanvas {
 
           if (vr.isFirst) {
             ctx.fillStyle =
-              diagSev === 'error'
+              vr.diffKind === 'del'
                 ? pal.negativeText
-                : changedKind === 'added'
+                : vr.diffKind === 'add'
                   ? pal.positive
-                  : changedKind === 'modified'
-                    ? pal.accent
-                    : diagSev === 'warning'
-                      ? pal.warningText
-                      : routeLineSet.has(lineNo)
-                        ? pal.routeText
-                        : pal.textGutter;
+                  : diagSev === 'error'
+                    ? pal.negativeText
+                    : changedKind === 'added'
+                      ? pal.positive
+                      : changedKind === 'modified'
+                        ? pal.accent
+                        : diagSev === 'warning'
+                          ? pal.warningText
+                          : routeLineSet.has(lineNo)
+                            ? pal.routeText
+                            : pal.textGutter;
             ctx.textAlign = 'right';
-            ctx.fillText(String(lineNo), GUTTER_X - 8, y);
+            ctx.fillText(vr.diffKind === 'del' ? `-${lineNo}` : String(lineNo), GUTTER_X - 8, y);
           }
 
           if (this.showLenses) {
@@ -3273,8 +3556,9 @@ export class BlackboxCanvas {
 
     this.setCardCache(view, false);
     border.clear();
-    // Prominent role-colored top accent bar (yields to status color when selected/traced/errored)
-    border.roundRect(0, 0, node.width, 3.5, 2);
+    // Prominent role-colored top accent bar inset inside the rounded card corners
+    const barInset = CARD_RADIUS - 2;
+    border.roundRect(barInset, 0, Math.max(0, node.width - barInset * 2), 3, 1.5);
     border.fill({
       color: statusColor ?? accent,
       alpha: dimmed ? 0.18 : statusColor && isSelected ? 0.98 : 0.88,
@@ -3503,7 +3787,7 @@ export class BlackboxCanvas {
             alpha = 0.95;
             width = isRoute ? 2.4 : 1.9;
           } else {
-            alpha = 0.12;
+            continue;
           }
         } else if (isolateSingleLine) {
           if (lineMatch) {
@@ -3869,6 +4153,9 @@ export class BlackboxCanvas {
         return;
       }
       if (!pointerDown) {
+        if (this.hoveredPath !== null && e.target !== canvas) {
+          this.clearHover();
+        }
         return;
       }
       const dx = e.clientX - this.dragStartX;
@@ -3952,6 +4239,23 @@ export class BlackboxCanvas {
     window.addEventListener('blur', onBlur);
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+  }
+
+  private isCanvasTarget(nativeEvent: { target?: EventTarget | null } | undefined): boolean {
+    return nativeEvent?.target === this.app.canvas;
+  }
+
+  private clearHover(): void {
+    if (this.hoveredPath === null && this.hoveredLine === null) {
+      return;
+    }
+    this.hoveredPath = null;
+    this.hoveredLine = null;
+    this.hoverLineLayer.clear();
+    this.callbacks.onHoverLeave?.();
+    this.callbacks.onEdgePill?.(null);
+    this.applyHighlightState();
+    this.redrawEdges();
   }
 }
 
