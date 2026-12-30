@@ -101,8 +101,10 @@ export class ErdView {
   private compactMode = false;
   private showEnums = false;
   private focusDepth: 'all' | '1' | '2' = 'all';
+  private edgeMode: 'always' | 'focus' | 'off' = 'always';
   private activeFilter: DbFilterKind = 'all';
   private activeViewName: string | null = null;
+  private filtersOpen = false;
 
   private dbNotes: Record<string, string> = {};
   private dbViews: SavedDbView[] = [];
@@ -466,7 +468,63 @@ export class ErdView {
     btnDraft.title = 'Visual schema scratchpad — add tables/columns and generate migration SQL';
     btnDraft.addEventListener('click', () => this.toggleDraftMode());
 
-    this.toolbar.append(btnCompact, depthSel.el, filterSel.el, btnEnums, diffSel.el, viewSel.el, btnSaveView, expSel.el, btnLive, btnDraft);
+    // Filters popover button (matching Code View)
+    const filtersWrap = document.createElement('div');
+    filtersWrap.className = 'popover-anchor';
+    const hasActiveDbFilter = this.focusDepth !== 'all' || this.activeFilter !== 'all';
+    const btnFilters = document.createElement('button');
+    btnFilters.type = 'button';
+    btnFilters.className = 'erd-tool-btn';
+    btnFilters.setAttribute('aria-expanded', String(this.filtersOpen));
+    btnFilters.innerHTML = `Filters${hasActiveDbFilter ? ' <span class="filter-dot"></span>' : ''}`;
+    btnFilters.title = 'Filter tables and focus depth';
+    btnFilters.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.filtersOpen = !this.filtersOpen;
+      this.buildToolbar();
+    });
+    filtersWrap.appendChild(btnFilters);
+
+    if (this.filtersOpen) {
+      const pop = document.createElement('div');
+      pop.className = 'popover-panel popover-left';
+      const sec = document.createElement('div');
+      sec.className = 'popover-section';
+      const t0 = document.createElement('div');
+      t0.className = 'popover-title';
+      t0.textContent = 'Relation Edges';
+      const eSeg = document.createElement('div');
+      eSeg.className = 'seg-control';
+      for (const [m, lbl] of [
+        ['always', 'Always'],
+        ['focus', 'Focus'],
+        ['off', 'Off'],
+      ] as const) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = lbl;
+        b.classList.toggle('active', this.edgeMode === m);
+        b.addEventListener('click', () => {
+          this.edgeMode = m;
+          this.buildToolbar();
+          this.applyHighlight();
+        });
+        eSeg.appendChild(b);
+      }
+      const t1 = document.createElement('div');
+      t1.className = 'popover-title';
+      t1.style.marginTop = '10px';
+      t1.textContent = 'Focus Depth';
+      const t2 = document.createElement('div');
+      t2.className = 'popover-title';
+      t2.style.marginTop = '10px';
+      t2.textContent = 'Table Filter';
+      sec.append(t0, eSeg, t1, depthSel.el, t2, filterSel.el);
+      pop.appendChild(sec);
+      filtersWrap.appendChild(pop);
+    }
+
+    this.toolbar.append(filtersWrap, btnCompact, btnEnums, diffSel.el, viewSel.el, btnSaveView, expSel.el, btnLive, btnDraft);
 
     if (this.draftMode) {
       const btnAddTable = document.createElement('button');
@@ -1650,9 +1708,21 @@ export class ErdView {
       path.classList.toggle('active', active);
       path.classList.toggle('blast', isBlastEdge);
       path.classList.toggle('join-path', isJoinEdge);
-      path.classList.toggle('dimmed', dimmed);
-      marker.classList.toggle('active', active);
-      marker.classList.toggle('dimmed', dimmed);
+      if (this.edgeMode === 'off') {
+        path.style.display = 'none';
+        marker.style.display = 'none';
+      } else if (this.edgeMode === 'focus') {
+        const show = active && focus !== null;
+        path.style.display = show ? '' : 'none';
+        marker.style.display = show ? '' : 'none';
+        path.classList.remove('dimmed');
+        marker.classList.remove('dimmed');
+      } else {
+        path.style.display = '';
+        marker.style.display = '';
+        path.classList.toggle('dimmed', dimmed);
+        marker.classList.toggle('dimmed', dimmed);
+      }
     }
   }
 
