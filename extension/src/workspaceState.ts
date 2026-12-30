@@ -13,12 +13,19 @@ export interface SavedDbView {
   positions?: Record<string, { x: number; y: number }>;
 }
 
+export interface SavedApiView {
+  name: string;
+  endpointIds: string[];
+}
+
 export interface WorkspaceMetadata {
   schemaVersion: number;
   savedFlows: SavedFlow[];
   notes: Record<string, string>;
   dbNotes: Record<string, string>;
   dbViews: SavedDbView[];
+  apiNotes: Record<string, string>;
+  apiViews: SavedApiView[];
 }
 
 const CURRENT_SCHEMA_VERSION = 1;
@@ -45,7 +52,15 @@ export class WorkspaceMetadataStore {
 
   public load(): WorkspaceMetadata {
     if (!this.rootPath) {
-      return { schemaVersion: CURRENT_SCHEMA_VERSION, savedFlows: [], notes: {}, dbNotes: {}, dbViews: [] };
+      return {
+        schemaVersion: CURRENT_SCHEMA_VERSION,
+        savedFlows: [],
+        notes: {},
+        dbNotes: {},
+        dbViews: [],
+        apiNotes: {},
+        apiViews: [],
+      };
     }
     try {
       const raw = fs.readFileSync(this.filePath(), 'utf8');
@@ -66,15 +81,33 @@ export class WorkspaceMetadataStore {
           }
         }
       }
+      const apiNotes: Record<string, string> = {};
+      if (parsed.apiNotes && typeof parsed.apiNotes === 'object' && !Array.isArray(parsed.apiNotes)) {
+        for (const [k, v] of Object.entries(parsed.apiNotes)) {
+          if (k && !FORBIDDEN_KEYS.has(k) && typeof v === 'string') {
+            apiNotes[k] = v;
+          }
+        }
+      }
       return {
         schemaVersion: CURRENT_SCHEMA_VERSION,
         savedFlows: Array.isArray(parsed.savedFlows) ? parsed.savedFlows : [],
         notes,
         dbNotes,
         dbViews: Array.isArray(parsed.dbViews) ? parsed.dbViews : [],
+        apiNotes,
+        apiViews: Array.isArray(parsed.apiViews) ? parsed.apiViews : [],
       };
     } catch {
-      return { schemaVersion: CURRENT_SCHEMA_VERSION, savedFlows: [], notes: {}, dbNotes: {}, dbViews: [] };
+      return {
+        schemaVersion: CURRENT_SCHEMA_VERSION,
+        savedFlows: [],
+        notes: {},
+        dbNotes: {},
+        dbViews: [],
+        apiNotes: {},
+        apiViews: [],
+      };
     }
   }
 
@@ -171,6 +204,24 @@ export class WorkspaceMetadataStore {
     return this.runSerialized(() => {
       const data = this.load();
       data.dbViews = data.dbViews.filter((v) => v.name !== name);
+      this.save(data);
+      return data;
+    });
+  }
+
+  public setApiNote(endpointId: string, note: string): WorkspaceMetadata {
+    return this.runSerialized(() => {
+      const data = this.load();
+      const key = endpointId.trim();
+      if (!key || FORBIDDEN_KEYS.has(key)) {
+        return data;
+      }
+      const trimmed = note.trim();
+      if (trimmed) {
+        data.apiNotes[key] = trimmed;
+      } else {
+        delete data.apiNotes[key];
+      }
       this.save(data);
       return data;
     });

@@ -243,3 +243,197 @@ export interface JsonRpcResponse<T = unknown> {
     data?: unknown;
   };
 }
+
+export type ApiProtocol =
+  | 'rest'
+  | 'graphql'
+  | 'trpc'
+  | 'grpc'
+  | 'serverAction'
+  | 'websocket'
+  | 'sse'
+  | 'webhook'
+  | 'asyncQueue';
+
+export type ApiAuthLevel =
+  | 'public'
+  | 'authenticated'
+  | 'roleRestricted'
+  | 'apiKey'
+  | 'webhookSigned'
+  | 'unknown';
+
+export interface ApiAuthInfo {
+  level: ApiAuthLevel;
+  roles: string[];
+  middlewares: string[];
+  validated: boolean;
+  rateLimited: boolean;
+}
+
+export interface ApiSchemaField {
+  name: string;
+  fieldType: string;
+  required: boolean;
+  nullable: boolean;
+  nested: ApiSchemaField[];
+  sourceRef?: { filePath: string; line: number };
+}
+
+export interface ApiSchemaShape {
+  name?: string;
+  source: string;
+  fields: ApiSchemaField[];
+}
+
+export interface ApiResponseShape {
+  status: number;
+  schema?: ApiSchemaShape;
+}
+
+export interface ApiStatusEmit {
+  status: number;
+  filePath: string;
+  line: number;
+  detail?: string;
+}
+
+export interface ApiContract {
+  pathParams: ApiSchemaField[];
+  queryParams: ApiSchemaField[];
+  headers: ApiSchemaField[];
+  requestBody?: ApiSchemaShape;
+  responses: ApiResponseShape[];
+  statusCodes: ApiStatusEmit[];
+  openApiRef?: string;
+}
+
+export interface ApiCallerRef {
+  filePath: string;
+  line: number;
+  method: RouteMethod;
+  handlesErrors: boolean;
+  accessedFields: string[];
+}
+
+export interface ApiTableAccess {
+  table: string;
+  operation: string;
+  hasPii: boolean;
+  piiColumns: string[];
+  filePath: string;
+  line: number;
+}
+
+export interface ApiHop {
+  from: string;
+  to: string;
+  kind: string;
+  sourcePath?: string;
+  line?: number;
+}
+
+export interface ApiEndpoint {
+  id: string;
+  method: RouteMethod;
+  rawPath: string;
+  normalizedPath: string;
+  filePath: string;
+  line: number;
+  handlerName: string;
+  framework: string;
+  protocol: ApiProtocol;
+  version?: string;
+  deprecated: boolean;
+  serviceScope: string;
+  auth: ApiAuthInfo;
+  contract: ApiContract;
+  callers: ApiCallerRef[];
+  touchedTables: ApiTableAccess[];
+  outboundDeps: string[];
+  hopChain: ApiHop[];
+}
+
+export interface UnmatchedClientCall {
+  method: RouteMethod;
+  rawPath: string;
+  normalizedPath: string;
+  filePath: string;
+  line: number;
+  reason?: string;
+  suggestion?: string;
+}
+
+export interface OutboundApiDep {
+  id: string;
+  provider: string;
+  baseUrl: string;
+  method: RouteMethod;
+  path: string;
+  filePath: string;
+  line: number;
+  hasTimeout: boolean;
+  hasRetry: boolean;
+  hasErrorHandling: boolean;
+  calledByEndpoints: string[];
+}
+
+export interface ApiAsyncFlow {
+  id: string;
+  key: string;
+  kind: string;
+  producerFile: string;
+  producerLine: number;
+  consumerFile?: string;
+  consumerLine?: number;
+  touchedTables: string[];
+}
+
+export interface ApiVersionSummary {
+  version: string;
+  endpointCount: number;
+  deprecatedCount: number;
+  callerCount: number;
+}
+
+export interface ApiHealthPenalty {
+  kind: string;
+  label: string;
+  count: number;
+  penalty: number;
+  cap: number;
+}
+
+export interface ApiDiagnostic {
+  id: string;
+  kind: string;
+  severity: 'error' | 'warning' | 'info';
+  endpointId?: string;
+  filePath: string;
+  line: number;
+  message: string;
+  suggestion?: string;
+  relatedTable?: string;
+}
+
+export interface ApiCatalogResult {
+  rootPath: string;
+  endpoints: ApiEndpoint[];
+  unmatchedCalls: UnmatchedClientCall[];
+  outboundDeps: OutboundApiDep[];
+  asyncFlows: ApiAsyncFlow[];
+  versions: ApiVersionSummary[];
+  healthScore: number;
+  healthBreakdown: ApiHealthPenalty[];
+  diagnostics: ApiDiagnostic[];
+  openApiFiles: string[];
+  scanDurationMs: number;
+}
+
+export interface ApiBlastRadiusResult {
+  endpointId: string;
+  upstreamCallers: ApiCallerRef[];
+  downstreamServices: string[];
+  touchedTables: ApiTableAccess[];
+  affectedUiComponents: string[];
+}
