@@ -18,6 +18,25 @@ export interface AgentActivityEvent {
   timestamp: number;
 }
 
+export interface DbQueryEvent {
+  table: string;
+  operation: 'SELECT' | 'INSERT' | 'UPDATE' | 'DELETE' | 'OTHER';
+  durationMs: number;
+  statement?: string;
+  traceId?: string;
+  route?: string;
+  timestamp: number;
+}
+
+export interface DbNPlusOneAlert {
+  table: string;
+  count: number;
+  totalMs: number;
+  traceId?: string;
+  route?: string;
+  timestamp: number;
+}
+
 const MAX_REPLAY_BUFFER = 200;
 const RULE_FILE_RE = /(?:^|\/)(?:agents\.md|claude\.md|\.cursorrules|\.blackboxrc\.json)$/i;
 
@@ -50,11 +69,41 @@ export class RuntimeTelemetryServer implements vscode.Disposable {
   private pendingEvents: RuntimeRequestEvent[] = [];
   private replayBuffer: (RuntimeRequestEvent | AgentActivityEvent)[] = [];
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
+  private queryWindows = new Map<string, { count: number; totalMs: number; started: number; lastAlertAt: number }>();
 
   constructor(
     private readonly onEvent: (event: RuntimeRequestEvent) => void,
-    private readonly onAgentEvent?: (event: AgentActivityEvent) => void
+    private readonly onAgentEvent?: (event: AgentActivityEvent) => void,
+    private readonly onDbQuery?: (event: DbQueryEvent) => void,
+    private readonly onDbNPlusOne?: (alert: DbNPlusOneAlert) => void
   ) {}
+
+  private handleDbQueryEvent(ev: DbQueryEvent): void {
+    this.onDbQuery?.(ev);
+    if (ev.operation !== 'SELECT') {
+      return;
+    }
+    const bucketKey = `${ev.traceId ?? ev.route ?? 'global'}::${ev.table.toLowerCase()}`;
+    const now = ev.timestamp;
+    const prev = this.queryWindows.get(bucketKey);
+    if (!prev || now - prev.started > 1500) {
+      this.queryWindows.set(bucketKey, { count: 1, totalMs: ev.durationMs, started: now, lastAlertAt: 0 });
+      return;
+    }
+    prev.count++;
+    prev.totalMs += ev.durationMs;
+    if (prev.count >= 8 && now - prev.lastAlertAt > 2000) {
+      prev.lastAlertAt = now;
+      this.onDbNPlusOne?.({
+        table: ev.table,
+        count: prev.count,
+        totalMs: prev.totalMs,
+        traceId: ev.traceId,
+        route: ev.route,
+        timestamp: now,
+      });
+    }
+  }
 
   public getReplayBuffer(): readonly (RuntimeRequestEvent | AgentActivityEvent)[] {
     return this.replayBuffer;
@@ -180,6 +229,15 @@ export class RuntimeTelemetryServer implements vscode.Disposable {
                 for (const aev of agentEvents) {
                   this.pushReplay(aev);
                   this.onAgentEvent?.(aev);
+                }
+                const dbEvents = parseOtlpDbQueries(parsed);
+                for (const dev of dbEvents) {
+                  this.handleDbQueryEvent(dev);
+                }
+              } else if (urlPath.startsWith('/db-event')) {
+                const dev = parseSimpleDbQuery(parsed);
+                if (dev) {
+                  this.handleDbQueryEvent(dev);
                 }
               } else {
                 const ev = parseSimpleEvent(parsed);
@@ -322,6 +380,84 @@ export function parseOtlpTraces(obj: Record<string, unknown>): RuntimeRequestEve
           normalizedPath: normalizePath(pathStr),
           status: finiteNumber(attrs.get('http.status_code') ?? attrs.get('http.response.status_code'), 200),
           durationMs,
+          timestamp: Date.now(),
+        });
+      }
+    }
+  }
+  return results;
+}
+
+function classifySqlOperation(opOrStmt: string): DbQueryEvent['operation'] {
+  const s = opOrStmt.trim().toUpperCase();
+  if (s.startsWith('SELECT') || s.startsWith('WITH')) return 'SELECT';
+  if (s.startsWith('INSERT')) return 'INSERT';
+  if (s.startsWith('UPDATE')) return 'UPDATE';
+  if (s.startsWith('DELETE')) return 'DELETE';
+  return 'OTHER';
+}
+
+export function extractSqlTable(statement: string): string | null {
+  const m = statement.match(/\b(?:FROM|INTO|UPDATE|DELETE\s+FROM)\s+["'`\[]?(?:\w+\.)?([a-zA-Z_][\w]*)/i);
+  return m?.[1] ?? null;
+}
+
+function parseSimpleDbQuery(obj: Record<string, unknown>): DbQueryEvent | null {
+  const statement = typeof obj.statement === 'string' ? obj.statement : undefined;
+  const table =
+    (typeof obj.table === 'string' && obj.table.trim()) ||
+    (statement ? extractSqlTable(statement) : null);
+  if (!table) {
+    return null;
+  }
+  const op = classifySqlOperation(String(obj.operation ?? statement ?? 'SELECT'));
+  return {
+    table,
+    operation: op,
+    durationMs: finiteNumber(obj.durationMs, 0),
+    statement,
+    traceId: typeof obj.traceId === 'string' ? obj.traceId : undefined,
+    route: typeof obj.route === 'string' ? obj.route : undefined,
+    timestamp: Date.now(),
+  };
+}
+
+export function parseOtlpDbQueries(obj: Record<string, unknown>): DbQueryEvent[] {
+  const results: DbQueryEvent[] = [];
+  const resourceSpans = Array.isArray(obj.resourceSpans) ? obj.resourceSpans : [];
+  for (const rs of resourceSpans) {
+    const scopeSpans = Array.isArray(rs?.scopeSpans) ? rs.scopeSpans : [];
+    for (const ss of scopeSpans) {
+      const spans = Array.isArray(ss?.spans) ? ss.spans : [];
+      for (const span of spans) {
+        const attrs = new Map<string, string>();
+        if (Array.isArray(span?.attributes)) {
+          for (const attr of span.attributes) {
+            const val =
+              attr?.value?.stringValue ??
+              attr?.value?.intValue ??
+              attr?.value?.doubleValue;
+            if (attr?.key && val !== undefined) {
+              attrs.set(String(attr.key), String(val));
+            }
+          }
+        }
+        const statement = attrs.get('db.statement') ?? attrs.get('db.query.text');
+        const table = attrs.get('db.sql.table') ?? attrs.get('db.collection.name') ?? (statement ? extractSqlTable(statement) : null);
+        if (!table || (!attrs.has('db.system') && !statement)) {
+          continue;
+        }
+        const startNs = finiteNumber(span?.startTimeUnixNano, 0);
+        const endNs = finiteNumber(span?.endTimeUnixNano, 0);
+        const durationMs = endNs > startNs ? Math.round((endNs - startNs) / 1e6) : 0;
+        const operation = classifySqlOperation(attrs.get('db.operation') ?? statement ?? 'SELECT');
+        results.push({
+          table,
+          operation,
+          durationMs,
+          statement,
+          traceId: typeof span?.traceId === 'string' ? span.traceId : undefined,
+          route: attrs.get('http.route'),
           timestamp: Date.now(),
         });
       }

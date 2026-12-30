@@ -4,6 +4,8 @@ import * as vscode from 'vscode';
 import type { EngineClient } from './engineClient';
 import { isNoisePath, toRelativePosix } from './pathUtils';
 import type { WorkspaceMetadataStore } from './workspaceState';
+import { scanDbSchema } from './dbSchema';
+import { computeDbBlastRadius } from './dbCodeBridge';
 
 const DEFAULT_MCP_PORT = 4320;
 const FALLBACK_START_PORT = 4340;
@@ -12,6 +14,7 @@ const MAX_BODY_BYTES = 512 * 1024;
 export interface McpServerHooks {
   getRootPath: () => string;
   onFocusFile: (relativePath: string) => void;
+  onFocusDbTable?: (tableName: string) => void;
   onMetadataChanged: () => void;
   onTraceResult: (result: unknown) => void;
   onBlastResult: (result: unknown) => void;
@@ -82,6 +85,37 @@ const TOOL_DEFINITIONS = [
     inputSchema: {
       type: 'object',
       properties: {},
+    },
+  },
+  {
+    name: 'blackbox_db_schema',
+    description: 'Return parsed database schema (tables, columns, PK/FK relations, enums, dialect, health score, and diagnostics).',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    name: 'blackbox_db_blast_radius',
+    description: 'Compute cascading database tables and affected code files for a table or column change.',
+    inputSchema: {
+      type: 'object',
+      required: ['table'],
+      properties: {
+        table: { type: 'string', description: 'Table or model name.' },
+        column: { type: 'string', description: 'Optional column name.' },
+      },
+    },
+  },
+  {
+    name: 'blackbox_db_focus_table',
+    description: 'Switch the open Blackbox panel to DB mode and focus a specific table on the ERD.',
+    inputSchema: {
+      type: 'object',
+      required: ['table'],
+      properties: {
+        table: { type: 'string', description: 'Table or model name.' },
+      },
     },
   },
 ];
@@ -363,6 +397,41 @@ export class BlackboxMcpServer implements vscode.Disposable {
     }
 
     switch (name) {
+      case 'blackbox_db_schema': {
+        try {
+          return await this.engine.getDbSchema(rootPath);
+        } catch {
+          return scanDbSchema(rootPath);
+        }
+      }
+      case 'blackbox_db_blast_radius': {
+        const table = String(args.table ?? '').trim();
+        if (!table) {
+          throw new Error('table is required.');
+        }
+        const column = typeof args.column === 'string' && args.column.trim() ? args.column.trim() : undefined;
+        try {
+          return await this.engine.getDbBlastRadius(rootPath, table, column);
+        } catch {
+          const schema = scanDbSchema(rootPath);
+          const graph = await this.engine.getGraph({ rootPath, includeHidden: true });
+          return computeDbBlastRadius(
+            rootPath,
+            schema,
+            table,
+            graph.nodes.map((n) => n.file.relativePath),
+            column
+          );
+        }
+      }
+      case 'blackbox_db_focus_table': {
+        const table = String(args.table ?? '').trim();
+        if (!table) {
+          throw new Error('table is required.');
+        }
+        this.hooks.onFocusDbTable?.(table);
+        return { focused: table };
+      }
       case 'blackbox_get_graph': {
         const res = await this.engine.getGraph({
           rootPath,
@@ -374,6 +443,7 @@ export class BlackboxMcpServer implements vscode.Disposable {
           .map((e) => `${e.source} -> ${e.target}`);
         return {
           stats: res.stats,
+          frameworks: res.frameworks ?? [],
           routeCount: res.routes.length,
           routes: res.routes.map((r) => `${r.method} ${r.rawPath} (${r.filePath}:${r.line})`),
           cycles,

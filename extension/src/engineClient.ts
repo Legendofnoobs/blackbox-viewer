@@ -305,6 +305,34 @@ export class EngineClient {
     return this.request<GraphResult>('repo/removeFile', params);
   }
 
+  public getDbSchema<T = unknown>(rootPath: string): Promise<T> {
+    return this.request<T>('db/getSchema', { rootPath });
+  }
+
+  public getDbTimeline<T = unknown>(rootPath: string): Promise<T> {
+    return this.request<T>('db/getTimeline', { rootPath });
+  }
+
+  public getDbCodeUsages<T = unknown>(rootPath: string, table: string): Promise<T> {
+    return this.request<T>('db/codeUsages', { rootPath, table });
+  }
+
+  public getDbBlastRadius<T = unknown>(rootPath: string, table: string, column?: string): Promise<T> {
+    return this.request<T>('db/blastRadius', { rootPath, table, column });
+  }
+
+  public diffDbSchema<T = unknown>(rootPath: string, baseRef = 'HEAD'): Promise<T> {
+    return this.request<T>('db/diff', { rootPath, baseRef });
+  }
+
+  public getDbTimelineStep<T = unknown>(rootPath: string, index: number): Promise<T> {
+    return this.request<T>('db/getTimelineStep', { rootPath, index });
+  }
+
+  public exportDbSchema<T = unknown>(rootPath: string, format: 'mermaid' | 'dbml' | 'sql'): Promise<T> {
+    return this.request<T>('db/export', { rootPath, format });
+  }
+
   public dispose(): void {
     this.disposed = true;
     this.cleanupPending(new Error('Engine disposed'));

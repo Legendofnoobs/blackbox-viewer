@@ -7,10 +7,18 @@ export interface SavedFlow {
   mode: 'forward' | 'blast';
 }
 
+export interface SavedDbView {
+  name: string;
+  tables: string[];
+  positions?: Record<string, { x: number; y: number }>;
+}
+
 export interface WorkspaceMetadata {
   schemaVersion: number;
   savedFlows: SavedFlow[];
   notes: Record<string, string>;
+  dbNotes: Record<string, string>;
+  dbViews: SavedDbView[];
 }
 
 const CURRENT_SCHEMA_VERSION = 1;
@@ -37,7 +45,7 @@ export class WorkspaceMetadataStore {
 
   public load(): WorkspaceMetadata {
     if (!this.rootPath) {
-      return { schemaVersion: CURRENT_SCHEMA_VERSION, savedFlows: [], notes: {} };
+      return { schemaVersion: CURRENT_SCHEMA_VERSION, savedFlows: [], notes: {}, dbNotes: {}, dbViews: [] };
     }
     try {
       const raw = fs.readFileSync(this.filePath(), 'utf8');
@@ -50,13 +58,23 @@ export class WorkspaceMetadataStore {
           }
         }
       }
+      const dbNotes: Record<string, string> = {};
+      if (parsed.dbNotes && typeof parsed.dbNotes === 'object' && !Array.isArray(parsed.dbNotes)) {
+        for (const [k, v] of Object.entries(parsed.dbNotes)) {
+          if (k && !FORBIDDEN_KEYS.has(k) && typeof v === 'string') {
+            dbNotes[k] = v;
+          }
+        }
+      }
       return {
         schemaVersion: CURRENT_SCHEMA_VERSION,
         savedFlows: Array.isArray(parsed.savedFlows) ? parsed.savedFlows : [],
         notes,
+        dbNotes,
+        dbViews: Array.isArray(parsed.dbViews) ? parsed.dbViews : [],
       };
     } catch {
-      return { schemaVersion: CURRENT_SCHEMA_VERSION, savedFlows: [], notes: {} };
+      return { schemaVersion: CURRENT_SCHEMA_VERSION, savedFlows: [], notes: {}, dbNotes: {}, dbViews: [] };
     }
   }
 
@@ -112,6 +130,47 @@ export class WorkspaceMetadataStore {
       } else {
         delete data.notes[key];
       }
+      this.save(data);
+      return data;
+    });
+  }
+
+  public setDbNote(tableName: string, note: string): WorkspaceMetadata {
+    return this.runSerialized(() => {
+      const data = this.load();
+      const key = tableName.trim();
+      if (!key || FORBIDDEN_KEYS.has(key)) {
+        return data;
+      }
+      const trimmed = note.trim();
+      if (trimmed) {
+        data.dbNotes[key] = trimmed;
+      } else {
+        delete data.dbNotes[key];
+      }
+      this.save(data);
+      return data;
+    });
+  }
+
+  public upsertDbView(view: SavedDbView): WorkspaceMetadata {
+    return this.runSerialized(() => {
+      const data = this.load();
+      const idx = data.dbViews.findIndex((v) => v.name === view.name);
+      if (idx >= 0) {
+        data.dbViews[idx] = view;
+      } else {
+        data.dbViews.push(view);
+      }
+      this.save(data);
+      return data;
+    });
+  }
+
+  public deleteDbView(name: string): WorkspaceMetadata {
+    return this.runSerialized(() => {
+      const data = this.load();
+      data.dbViews = data.dbViews.filter((v) => v.name !== name);
       this.save(data);
       return data;
     });
