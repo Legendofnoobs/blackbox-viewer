@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -5,6 +6,10 @@ use std::path::Path;
 use bb_protocol::{Language, SymbolInfo, SymbolKind};
 use thiserror::Error;
 use tree_sitter::{Node, Parser};
+
+thread_local! {
+    static TLS_PARSER: RefCell<Parser> = RefCell::new(Parser::new());
+}
 
 pub const MAX_PARSE_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -96,14 +101,15 @@ pub fn parse_source(source: &str, language: Language, label: &str) -> Result<Par
         _ => return Ok(ParsedFile::default()),
     };
 
-    let mut parser = Parser::new();
-    parser
-        .set_language(&ts_lang)
-        .map_err(|e| ParseError::Language(e.to_string()))?;
-
-    let tree = parser
-        .parse(source, None)
-        .ok_or_else(|| ParseError::ParseFailed(label.to_string()))?;
+    let tree = TLS_PARSER.with(|cell| {
+        let mut parser = cell.borrow_mut();
+        parser
+            .set_language(&ts_lang)
+            .map_err(|e| ParseError::Language(e.to_string()))?;
+        parser
+            .parse(source, None)
+            .ok_or_else(|| ParseError::ParseFailed(label.to_string()))
+    })?;
 
     let bytes = source.as_bytes();
     let root = tree.root_node();
@@ -132,6 +138,56 @@ pub fn parse_source(source: &str, language: Language, label: &str) -> Result<Par
     Ok(parsed)
 }
 
+/// Parses a file once and extracts both AST symbols/imports and intra-file call sites.
+pub fn parse_source_with_call_sites(
+    source: &str,
+    language: Language,
+    label: &str,
+) -> Result<(ParsedFile, Vec<(String, u32)>), ParseError> {
+    let source = source.strip_prefix('\u{FEFF}').unwrap_or(source);
+    let ts_lang = match language {
+        Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+        Language::JavaScript | Language::Jsx => tree_sitter_javascript::LANGUAGE.into(),
+        Language::Python => tree_sitter_python::LANGUAGE.into(),
+        Language::Rust => tree_sitter_rust::LANGUAGE.into(),
+        _ => return Ok((parse_source(source, language, label)?, Vec::new())),
+    };
+
+    let tree = TLS_PARSER.with(|cell| {
+        let mut parser = cell.borrow_mut();
+        parser
+            .set_language(&ts_lang)
+            .map_err(|e| ParseError::Language(e.to_string()))?;
+        parser
+            .parse(source, None)
+            .ok_or_else(|| ParseError::ParseFailed(label.to_string()))
+    })?;
+
+    let bytes = source.as_bytes();
+    let root = tree.root_node();
+    let mut parsed = ParsedFile::default();
+    match language {
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
+            let mut exported_names = HashSet::new();
+            extract_js_ts(root, bytes, &mut parsed, false, &mut exported_names);
+            extract_js_ts_dynamic_imports(root, bytes, &mut parsed);
+            for sym in &mut parsed.symbols {
+                if exported_names.contains(&sym.name) {
+                    sym.exported = true;
+                }
+            }
+        }
+        Language::Python => extract_python(root, bytes, &mut parsed),
+        Language::Rust => extract_rust(root, bytes, &mut parsed),
+        _ => {}
+    }
+
+    let mut sites = Vec::new();
+    collect_call_sites(root, bytes, language, &mut sites);
+    Ok((parsed, sites))
+}
+
 /// Extracts intra-file call targets (identifier, member, or JSX tag) using Tree-sitter AST nodes
 /// so comments and string literals never produce false edges.
 pub fn extract_call_sites(source: &str, language: Language) -> Vec<(String, u32)> {
@@ -145,11 +201,13 @@ pub fn extract_call_sites(source: &str, language: Language) -> Vec<(String, u32)
         _ => return Vec::new(),
     };
 
-    let mut parser = Parser::new();
-    if parser.set_language(&ts_lang).is_err() {
-        return Vec::new();
-    }
-    let Some(tree) = parser.parse(source, None) else {
+    let Some(tree) = TLS_PARSER.with(|cell| {
+        let mut parser = cell.borrow_mut();
+        if parser.set_language(&ts_lang).is_err() {
+            return None;
+        }
+        parser.parse(source, None)
+    }) else {
         return Vec::new();
     };
     let mut sites = Vec::new();

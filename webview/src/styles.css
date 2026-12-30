@@ -52,10 +52,11 @@
   --text-muted: #71717a;
 }
 
+/* Minimal solid background — dot grid is rendered in WebGL for zero DOM repaints */
 :root[data-theme="light"] html,
 :root[data-theme="light"] body,
 :root[data-theme="light"] #canvas-root {
-  background-image: radial-gradient(rgba(24, 24, 27, 0.08) 1px, transparent 1px);
+  background-color: var(--bg-deep);
 }
 
 :root[data-theme="light"] .insp-actions .insp-primary:hover,
@@ -114,8 +115,6 @@ body,
   height: 100%;
   overflow: hidden;
   background-color: var(--bg-deep);
-  background-image: radial-gradient(rgba(237, 237, 237, 0.06) 1px, transparent 1px);
-  background-size: 24px 24px;
   color: var(--text-primary);
   font-family: var(--font-sans);
   font-size: 13px;
@@ -180,14 +179,15 @@ textarea:focus-visible {
 /* Top bar */
 #hud-top {
   position: fixed;
-  top: 12px;
-  left: 12px;
-  right: 12px;
+  top: 0;
+  left: 0;
+  right: 0;
   min-height: 44px;
-  padding: 4px 8px;
-  border-radius: var(--r-lg);
+  padding: 4px 12px;
+  border-radius: 0;
   background: var(--bg-page);
-  border: 1px solid var(--hairline);
+  border: none;
+  border-bottom: 1px solid var(--hairline);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2356,6 +2356,63 @@ body.minimap-collapsed .trace-bar {
   white-space: nowrap;
 }
 
+/* Compact Git History inside right-side panel (#trace-bar) */
+.hist-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 16px 8px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.hist-search,
+.hist-author {
+  width: 100%;
+  flex: 0 0 auto;
+}
+
+.hist-body {
+  gap: 10px;
+  padding: 12px 12px 16px;
+}
+
+.hist-commit-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  padding: 8px 10px;
+  background: var(--bg-card);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-sm);
+}
+
+.hist-commit-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.hist-commit-subject {
+  font-size: 12px;
+  line-height: 16px;
+  flex: 1;
+}
+
+.hist-commit-bottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.hist-commit-meta {
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .root-select {
   height: 28px;
   max-width: 160px;
@@ -2370,6 +2427,22 @@ body.minimap-collapsed .trace-bar {
 .guide-highlight {
   outline: 2px solid var(--accent) !important;
   outline-offset: 2px;
+}
+
+.perf-hud {
+  position: fixed;
+  left: 12px;
+  bottom: 52px;
+  padding: 4px 8px;
+  border-radius: var(--r-sm);
+  background: var(--bg-page);
+  border: 1px solid var(--hairline-strong);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  pointer-events: none;
+  z-index: 15;
+  white-space: nowrap;
 }
 
 /* Narrow split-pane responsiveness (400–640px side splits) */

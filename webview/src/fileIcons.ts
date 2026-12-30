@@ -39,7 +39,7 @@ const RAW_ICONS: Record<string, string> = {
 
 const ICON_IMAGES_LIGHT = new Map<string, HTMLImageElement>();
 const ICON_IMAGES_DARK = new Map<string, HTMLImageElement>();
-let preloadPromise: Promise<void> | null = null;
+const preloadPromises = new Map<ThemeMode, Promise<void>>();
 
 function adjustSvgForDark(svg: string): string {
   return svg
@@ -62,27 +62,24 @@ function loadSvgImage(svg: string, target: Map<string, HTMLImageElement>, key: s
 
 /**
  * Preloads the bundled MIT-licensed Symbols VS Code icon theme SVGs
- * (github.com/miguelsolorio/vscode-symbols) as crisp Image bitmaps for HiDPI canvas rendering,
- * with lifted dark-mode contrast for dark-blue and muted-slate glyphs.
+ * (github.com/miguelsolorio/vscode-symbols) lazily per theme so startup only
+ * decodes the active theme's 16 SVG bitmaps.
  */
-export function preloadSymbolIcons(): Promise<void> {
-  if (preloadPromise) {
-    return preloadPromise;
+export function preloadSymbolIcons(theme: ThemeMode = 'dark'): Promise<void> {
+  const existing = preloadPromises.get(theme);
+  if (existing) {
+    return existing;
   }
 
+  const target = theme === 'light' ? ICON_IMAGES_LIGHT : ICON_IMAGES_DARK;
   const tasks: Promise<void>[] = [];
   for (const [key, svg] of Object.entries(RAW_ICONS)) {
-    tasks.push(loadSvgImage(svg, ICON_IMAGES_LIGHT, key));
-    const darkSvg = adjustSvgForDark(svg);
-    if (darkSvg !== svg) {
-      tasks.push(loadSvgImage(darkSvg, ICON_IMAGES_DARK, key));
-    } else {
-      tasks.push(loadSvgImage(svg, ICON_IMAGES_DARK, key));
-    }
+    tasks.push(loadSvgImage(theme === 'light' ? svg : adjustSvgForDark(svg), target, key));
   }
 
-  preloadPromise = Promise.all(tasks).then(() => undefined);
-  return preloadPromise;
+  const promise = Promise.all(tasks).then(() => undefined);
+  preloadPromises.set(theme, promise);
+  return promise;
 }
 
 function resolveIconKey(language: Language): string {
@@ -135,6 +132,9 @@ export function drawLanguageIcon(
   theme: ThemeMode = 'dark'
 ): void {
   const map = theme === 'light' ? ICON_IMAGES_LIGHT : ICON_IMAGES_DARK;
+  if (map.size === 0) {
+    void preloadSymbolIcons(theme);
+  }
   const img = map.get(resolveIconKey(language)) ?? map.get('document');
   if (img && img.complete && img.naturalWidth > 0) {
     ctx.drawImage(img, x, y, size, size);

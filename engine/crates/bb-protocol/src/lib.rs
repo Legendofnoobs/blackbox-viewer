@@ -162,6 +162,14 @@ pub enum EdgeKind {
     DbAccess,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 /// Directed edge between two file nodes in the code graph.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -174,17 +182,17 @@ pub struct GraphEdge {
     pub kind: EdgeKind,
     pub label: String,
     pub line: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_line: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub is_type_only: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub is_cycle_edge: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub is_backwards_edge: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub is_rule_violation: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_violation: Option<String>,
 }
 
@@ -199,25 +207,25 @@ pub struct GraphNode {
     pub preview_lines: Vec<String>,
     pub outgoing_count: u32,
     pub incoming_count: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub in_cycle: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub backwards_count: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub rule_violation_count: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub cochange_count: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub hotspot_score: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub is_hub: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub is_unreferenced: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub churn_count: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_status: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
 }
 

@@ -124,7 +124,7 @@ export class BlackboxWebviewPanel {
       (msg) => {
         this.postMessage(msg);
         const t = (msg as { type?: string } | null)?.type;
-        if (t === 'live:edit' || t === 'file:saved') {
+        if (t === 'file:saved') {
           this.diagnosticsBridge.scheduleProjectCheck();
         }
       },
@@ -205,6 +205,10 @@ export class BlackboxWebviewPanel {
     );
     this.panel.onDidChangeViewState(
       (e) => {
+        this.postMessage({
+          type: 'canvas:visibility',
+          payload: { visible: e.webviewPanel.visible },
+        });
         if (e.webviewPanel.visible) {
           this.postMessage({ type: 'canvas:restoreCamera' });
         }
@@ -716,6 +720,9 @@ export class BlackboxWebviewPanel {
     }
     this.disposed = true;
     BlackboxWebviewPanel.current = undefined;
+    if (this.currentRoot) {
+      this.engine.invalidateRepo(this.currentRoot);
+    }
     while (this.disposables.length) {
       this.disposables.pop()?.dispose();
     }

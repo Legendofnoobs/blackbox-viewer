@@ -72,6 +72,21 @@ export function toRelativePosix(rootPath: string, fsPath: string): string | null
   return rel.split(path.sep).join('/');
 }
 
+const realRootCache = new Map<string, string>();
+
+function getRealRoot(resolvedRoot: string): string {
+  const cached = realRootCache.get(resolvedRoot);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const real = fs.realpathSync(resolvedRoot);
+  if (realRootCache.size > 16) {
+    realRootCache.clear();
+  }
+  realRootCache.set(resolvedRoot, real);
+  return real;
+}
+
 /**
  * Resolves a workspace-relative path safely within `rootPath`.
  * Rejects absolute paths, null bytes, empty strings, `..` traversal, and symlinks escaping root.
@@ -90,7 +105,7 @@ export function resolveWithinRoot(rootPath: string, relativePath: string): strin
     return null;
   }
   try {
-    const realRoot = fs.realpathSync(resolvedRoot);
+    const realRoot = getRealRoot(resolvedRoot);
     const realTarget = fs.realpathSync(resolvedTarget);
     const realRel = path.relative(realRoot, realTarget);
     if (!realRel || realRel === '..' || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel)) {

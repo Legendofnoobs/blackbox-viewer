@@ -22,9 +22,54 @@ const METHOD_NOT_FOUND: i32 = -32601;
 const INVALID_PARAMS: i32 = -32602;
 const INTERNAL_ERROR: i32 = -32603;
 
-const MAX_CACHE_ENTRIES: usize = 4;
+const MAX_CACHE_ENTRIES: usize = 2;
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HEAVY_WORKERS: usize = 2;
+
+#[derive(serde::Serialize)]
+struct StreamOkResponse<'a, T: serde::Serialize> {
+    jsonrpc: &'static str,
+    id: &'a serde_json::Value,
+    result: &'a T,
+}
+
+fn write_stream_ok<T: serde::Serialize>(
+    writer: &Arc<Mutex<io::BufWriter<io::Stdout>>>,
+    id: &serde_json::Value,
+    result: &T,
+) -> bool {
+    let Ok(mut out) = writer.lock() else {
+        return false;
+    };
+    let envelope = StreamOkResponse {
+        jsonrpc: "2.0",
+        id,
+        result,
+    };
+    if let Err(err) = serde_json::to_writer(&mut *out, &envelope) {
+        if err.io_error_kind() == Some(io::ErrorKind::BrokenPipe) {
+            return false;
+        }
+        eprintln!("[blackbox-engine] stdout serialize error: {err}");
+        return false;
+    }
+    if let Err(err) = out.write_all(b"\n").and_then(|_| out.flush()) {
+        if err.kind() == io::ErrorKind::BrokenPipe {
+            return false;
+        }
+        eprintln!("[blackbox-engine] stdout write error: {err}");
+        return false;
+    }
+    true
+}
+
+/// Drops `preview_lines` from cached graphs since trace/blast/mutation queries never read them.
+fn strip_preview_lines(graph: &mut GraphResult) {
+    for node in &mut graph.nodes {
+        node.preview_lines.clear();
+        node.preview_lines.shrink_to_fit();
+    }
+}
 
 fn normalize_root_key(root_path: &str) -> String {
     let canon = fs::canonicalize(root_path)
@@ -82,7 +127,8 @@ impl GraphCache {
         }
     }
 
-    fn insert(&mut self, key: (String, bool), value: GraphResult) {
+    fn insert(&mut self, key: (String, bool), mut value: GraphResult) {
+        strip_preview_lines(&mut value);
         self.order.retain(|k| k != &key);
         self.order.push_back(key.clone());
         self.entries.insert(key, value);
@@ -404,9 +450,7 @@ fn main() -> anyhow::Result<()> {
             let stdout_ref = Arc::clone(&stdout);
             let cache_ref = Arc::clone(&cache);
             pool.submit(Box::new(move || {
-                if let Some(resp) = handle_line_with_cache(&raw, &cache_ref) {
-                    let _ = write_response(&stdout_ref, &resp);
-                }
+                handle_heavy_streaming(&raw, &cache_ref, &stdout_ref);
             }));
         } else if let Some(resp) = handle_line_with_cache(&raw, &cache) {
             if !write_response(&stdout, &resp) {
@@ -417,6 +461,119 @@ fn main() -> anyhow::Result<()> {
 
     pool.shutdown();
     Ok(())
+}
+
+fn handle_heavy_streaming(
+    raw: &str,
+    cache: &Arc<Mutex<GraphCache>>,
+    stdout: &Arc<Mutex<io::BufWriter<io::Stdout>>>,
+) {
+    let raw_val: serde_json::Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = write_response(
+                stdout,
+                &JsonRpcResponse::err(serde_json::Value::Null, PARSE_ERROR, format!("Invalid JSON: {err}")),
+            );
+            return;
+        }
+    };
+    let req: JsonRpcRequest = match serde_json::from_value(raw_val) {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = write_response(
+                stdout,
+                &JsonRpcResponse::err(serde_json::Value::Null, INVALID_REQUEST, format!("Invalid JSON-RPC request: {err}")),
+            );
+            return;
+        }
+    };
+    let is_notification = req.id.is_none();
+    let id = req.id.unwrap_or(serde_json::Value::Null);
+    if req.jsonrpc != "2.0" {
+        if !is_notification {
+            let _ = write_response(
+                stdout,
+                &JsonRpcResponse::err(id, INVALID_REQUEST, "Expected jsonrpc version \"2.0\""),
+            );
+        }
+        return;
+    }
+
+    match req.method.as_str() {
+        "repo/graph" => {
+            let params: ScanParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    if !is_notification {
+                        let _ = write_response(
+                            stdout,
+                            &JsonRpcResponse::err(id, INVALID_PARAMS, format!("Invalid repo/graph params: {err}")),
+                        );
+                    }
+                    return;
+                }
+            };
+            let req_gen = cache
+                .lock()
+                .map(|mut c| c.bump_generation(&params.root_path))
+                .unwrap_or(0);
+            match build_repository_graph(Path::new(&params.root_path), params.include_hidden) {
+                Ok(result) => {
+                    // Stream straight to stdout without building a serde_json::Value DOM tree
+                    if !is_notification {
+                        let _ = write_stream_ok(stdout, &id, &result);
+                    }
+                    let key = GraphCache::canonical_key(&params.root_path, params.include_hidden);
+                    if let Ok(mut c) = cache.lock() {
+                        if c.is_latest_generation(&params.root_path, req_gen) {
+                            c.invalidate_root(&params.root_path);
+                            c.insert(key, result);
+                        }
+                    }
+                }
+                Err(err) => {
+                    if !is_notification {
+                        let _ = write_response(stdout, &JsonRpcResponse::err(id, INTERNAL_ERROR, err.to_string()));
+                    }
+                }
+            }
+        }
+        "repo/scan" => {
+            let params: ScanParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    if !is_notification {
+                        let _ = write_response(
+                            stdout,
+                            &JsonRpcResponse::err(id, INVALID_PARAMS, format!("Invalid repo/scan params: {err}")),
+                        );
+                    }
+                    return;
+                }
+            };
+            match scan_repository(Path::new(&params.root_path), params.include_hidden) {
+                Ok(result) => {
+                    if let Ok(mut c) = cache.lock() {
+                        c.invalidate_root(&params.root_path);
+                    }
+                    if !is_notification {
+                        let _ = write_stream_ok(stdout, &id, &result);
+                    }
+                }
+                Err(err) => {
+                    if !is_notification {
+                        let _ = write_response(stdout, &JsonRpcResponse::err(id, INTERNAL_ERROR, err.to_string()));
+                    }
+                }
+            }
+        }
+        _ => {
+            if let Some(resp) = handle_line_with_cache(raw, cache) {
+                let _ = write_response(stdout, &resp);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

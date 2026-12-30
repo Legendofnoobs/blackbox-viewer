@@ -123,7 +123,7 @@ export class DiagnosticsBridge implements vscode.Disposable {
     this.tscTimer = setTimeout(() => {
       this.tscTimer = undefined;
       void this.runTscCheck(tscBin);
-    }, 300);
+    }, 1000);
   }
 
   private async runTscCheck(tscBin: string): Promise<void> {

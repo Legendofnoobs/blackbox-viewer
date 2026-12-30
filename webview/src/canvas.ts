@@ -1,4 +1,4 @@
-import { Application, BitmapText, Container, Graphics, Sprite, Text, TextStyle, Texture } from 'pixi.js';
+import { Application, BitmapText, Container, Graphics, Rectangle, Sprite, Text, TextStyle, Texture, TilingSprite } from 'pixi.js';
 import {
   CARD_FOOTER_HEIGHT,
   CARD_HEADER_HEIGHT,
@@ -71,19 +71,35 @@ interface NodeView {
   node: LayoutNode;
   container: Container;
   macroSprite: Sprite;
-  macroLabel: BitmapText | null;
   detailContainer: Container;
   detailSprites: Sprite[];
   detailTextures: Texture[];
+  detailCanvases: HTMLCanvasElement[];
+  detailTileKeys: Set<string>;
+  detailBytes: number;
+  lastDetailUsedAt: number;
   border: Graphics;
   macroTexture: Texture;
+  macroCanvas: HTMLCanvasElement | null;
+  macroReady: boolean;
   rasterScale: number;
   detailDirty: boolean;
   showingMacro: boolean;
-  isCached: boolean;
   codeTop: number;
   visualRowLines: number[];
   sourceLineToVisualRow: Map<number, number>;
+  cachedTotalVisualRows: number | null;
+  cachedTotalVisualWrapChars: number;
+  cachedTotalVisualDiffRef: DiffRow[] | undefined;
+}
+
+export interface CanvasPerfStats {
+  fps: number;
+  frameMs: number;
+  visibleCards: number;
+  totalCards: number;
+  detailTextures: number;
+  estimatedVramMb: number;
 }
 
 interface SectionView {
@@ -111,13 +127,16 @@ const MIN_ZOOM = 0.08;
 const ABS_MIN_ZOOM = 0.005;
 const MAX_ZOOM = 3.5;
 const MAX_TILE_PIXELS = 2048;
-const MAX_CACHED_DETAIL_CARDS = 48;
+const MAX_DETAIL_VRAM_BYTES = 64 * 1024 * 1024;
+const SPATIAL_CELL_SIZE = 1024;
 const MACRO_THRESHOLD = 0.42;
 const MICRO_THRESHOLD = 0.9;
 const PULSE_DURATION_MS = 4500;
 const CARD_RADIUS = 10;
 const GUTTER_X = 38;
 const CODE_FONT = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+
+const PLACEHOLDER_MACRO_TEXTURE = Texture.WHITE;
 
 const ROLE_LABELS: Record<FileCategory, string> = {
   uiComponent: 'UI',
@@ -138,6 +157,9 @@ const ROLE_LABELS: Record<FileCategory, string> = {
 
 export class BlackboxCanvas {
   private app = new Application();
+  private dotGrid: TilingSprite | null = null;
+  private dotGridTexture: Texture | null = null;
+  private dotGridCanvas: HTMLCanvasElement | null = null;
   private world = new Container();
   private sectionLayer = new Container();
   private sectionLabelLayer = new Container();
@@ -153,7 +175,30 @@ export class BlackboxCanvas {
   private rawEdges: GraphEdge[] = [];
   private layoutMode: LayoutMode = 'auto';
   private routesByFile = new Map<string, HttpEndpoint[]>();
+  private routeCallTargets = new Set<string>();
   private neighborsByPath = new Map<string, Set<string>>();
+  private edgesByPath = new Map<string, GraphEdge[]>();
+  private spatialGrid = new Map<string, NodeView[]>();
+  private visibleNodeViews: NodeView[] = [];
+  private lastHighlightedPaths = new Set<string>();
+  private totalDetailVramBytes = 0;
+  private activeDetailTextureCount = 0;
+  private hostVisible = true;
+  private renderScheduled = false;
+  private tickerRunning = false;
+  private lastFrameMs = 0;
+  private smoothedFps = 0;
+  private lastFrameTs = 0;
+  private staticEdgesDirty = true;
+  private staticShadowsDirty = true;
+  private wheelGestureUntil = 0;
+  private wheelGestureIsTrackpad = false;
+  private wheelZoomRafId: number | null = null;
+  private wheelZoomTarget: { cursorX: number; cursorY: number; zoom: number } | null = null;
+  private panRafId: number | null = null;
+  private pendingPanWorld: { x: number; y: number } | null = null;
+  private pendingNodeDragPos: { x: number; y: number } | null = null;
+  private bakeClock = 0;
   private notesByFile = new Map<string, string>();
   private diagnosticsByFile = new Map<string, FileDiagnosticsPayload>();
   private changedLinesByFile = new Map<string, ChangedLine[]>();
@@ -258,14 +303,21 @@ export class BlackboxCanvas {
       preloadSymbolIcons(),
       this.app.init({
         resizeTo: this.host,
-        backgroundAlpha: 0,
+        autoStart: false,
+        backgroundAlpha: 1,
+        backgroundColor: getCanvasPalette(this.theme).bgDeepNum,
         antialias: true,
+        powerPreference: 'low-power',
         autoDensity: true,
         resolution: Math.min(window.devicePixelRatio || 1, 2),
       }),
     ]);
 
     this.host.appendChild(this.app.canvas);
+    this.buildDotGrid();
+    if (this.dotGrid) {
+      this.app.stage.addChild(this.dotGrid);
+    }
     this.world.addChild(
       this.sectionLayer,
       this.shadowLayer,
@@ -280,6 +332,10 @@ export class BlackboxCanvas {
     this.app.stage.addChild(this.world);
 
     this.resizeObserver = new ResizeObserver(() => {
+      if (this.dotGrid) {
+        this.dotGrid.width = this.host.clientWidth || 800;
+        this.dotGrid.height = this.host.clientHeight || 600;
+      }
       this.scheduleCull();
     });
     this.resizeObserver.observe(this.host);
@@ -290,6 +346,7 @@ export class BlackboxCanvas {
       this.reducedMotionQuery = mq;
       this.onReducedMotionChange = (e) => {
         this.prefersReducedMotion = e.matches;
+        this.updateTickerState();
       };
       mq.addEventListener?.('change', this.onReducedMotionChange);
     }
@@ -300,14 +357,18 @@ export class BlackboxCanvas {
     };
     this.onContextRestored = () => {
       this.contextLost = false;
+      this.buildDotGrid();
       this.renderScene();
     };
     this.app.canvas.addEventListener('webglcontextlost', this.onContextLost, false);
     this.app.canvas.addEventListener('webglcontextrestored', this.onContextRestored, false);
 
     this.app.ticker.add(() => this.tickPulses());
+    this.app.ticker.stop();
+    this.tickerRunning = false;
     this.bindInteractions();
     this.mounted = true;
+    this.requestRender();
   }
 
   private getMinZoom(): number {
@@ -353,28 +414,237 @@ export class BlackboxCanvas {
     };
   }
 
+  private requestRender(): void {
+    if (!this.mounted || !this.hostVisible || this.contextLost || this.renderScheduled) {
+      return;
+    }
+    this.renderScheduled = true;
+    requestAnimationFrame(() => {
+      this.renderScheduled = false;
+      if (!this.mounted || !this.hostVisible || this.contextLost) {
+        return;
+      }
+      const t0 = performance.now();
+      this.app.renderer.render(this.app.stage);
+      const t1 = performance.now();
+      this.lastFrameMs = t1 - t0;
+      if (this.lastFrameTs > 0) {
+        const dt = t1 - this.lastFrameTs;
+        if (dt > 0 && dt < 1000) {
+          const instFps = 1000 / dt;
+          this.smoothedFps = this.smoothedFps === 0 ? instFps : this.smoothedFps * 0.85 + instFps * 0.15;
+        }
+      }
+      this.lastFrameTs = t1;
+    });
+  }
+
+  private updateTickerState(): void {
+    const needsAnim =
+      this.hostVisible &&
+      (this.activePulses.size > 0 ||
+        (this.tracedPaths.size > 0 && this.showEdges && !this.prefersReducedMotion));
+    if (needsAnim && !this.tickerRunning && this.mounted) {
+      this.tickerRunning = true;
+      this.app.ticker.start();
+    } else if (!needsAnim && this.tickerRunning && this.mounted) {
+      this.tickerRunning = false;
+      this.app.ticker.stop();
+      if (this.pulseLayerDirty) {
+        this.pulseLayer.clear();
+        this.pulseLayerDirty = false;
+        this.requestRender();
+      }
+    }
+  }
+
+  public setHostVisible(visible: boolean): void {
+    if (this.hostVisible === visible) {
+      return;
+    }
+    this.hostVisible = visible;
+    if (!visible) {
+      this.updateTickerState();
+      if (this.bakeRafId !== null) {
+        cancelAnimationFrame(this.bakeRafId);
+        this.bakeRafId = null;
+      }
+      for (const nv of this.nodeViews) {
+        if (nv.detailTextures.length > 0) {
+          this.destroyDetailTextures(nv);
+          if (nv.macroReady) {
+            nv.macroSprite.visible = true;
+          }
+          nv.detailContainer.visible = false;
+        }
+      }
+    } else {
+      this.updateTickerState();
+      this.scheduleCull();
+      this.scheduleCrispRerender();
+    }
+  }
+
+  public getPerfStats(): CanvasPerfStats {
+    return {
+      fps: Math.round(this.smoothedFps),
+      frameMs: Math.round(this.lastFrameMs * 10) / 10,
+      visibleCards: this.visibleNodeViews.length,
+      totalCards: this.nodeViews.length,
+      detailTextures: this.activeDetailTextureCount,
+      estimatedVramMb: Math.round((this.totalDetailVramBytes / (1024 * 1024)) * 10) / 10,
+    };
+  }
+
+  private buildDotGrid(): void {
+    if (!this.app.stage) {
+      return;
+    }
+    const pal = getCanvasPalette(this.theme);
+    const tileSize = 24;
+    const canvas = this.dotGridCanvas ?? document.createElement('canvas');
+    canvas.width = tileSize;
+    canvas.height = tileSize;
+    const ctx = canvas.getContext('2d')!;
+    ctx.clearRect(0, 0, tileSize, tileSize);
+    ctx.fillStyle = this.theme === 'light' ? 'rgba(24, 24, 27, 0.12)' : 'rgba(237, 237, 237, 0.08)';
+    ctx.beginPath();
+    ctx.arc(1, 1, 1, 0, Math.PI * 2);
+    ctx.fill();
+    this.dotGridCanvas = canvas;
+
+    if (this.dotGridTexture) {
+      this.dotGridTexture.destroy(true);
+    }
+    this.dotGridTexture = Texture.from(canvas);
+    this.app.renderer.background.color = pal.bgDeepNum;
+    this.app.renderer.background.alpha = 1;
+
+    const w = this.host.clientWidth || 800;
+    const h = this.host.clientHeight || 600;
+    if (!this.dotGrid) {
+      this.dotGrid = new TilingSprite({ texture: this.dotGridTexture, width: w, height: h });
+      this.dotGrid.eventMode = 'none';
+      this.app.stage.addChildAt(this.dotGrid, 0);
+    } else {
+      this.dotGrid.texture = this.dotGridTexture;
+      this.dotGrid.width = w;
+      this.dotGrid.height = h;
+    }
+    this.updateDotGrid();
+  }
+
+  private updateDotGrid(): void {
+    if (!this.dotGrid) {
+      return;
+    }
+    const gridStep = Math.max(12, Math.min(48, 24 * this.zoom));
+    const scale = gridStep / 24;
+    this.dotGrid.tileScale.set(scale, scale);
+    this.dotGrid.tilePosition.set(this.world.position.x, this.world.position.y);
+  }
+
+  private zeroCanvas(c: HTMLCanvasElement | null | undefined): void {
+    if (!c) {
+      return;
+    }
+    c.width = 0;
+    c.height = 0;
+  }
+
   private destroyDetailTextures(nv: NodeView): void {
+    if (nv.detailBytes > 0) {
+      this.totalDetailVramBytes = Math.max(0, this.totalDetailVramBytes - nv.detailBytes);
+      nv.detailBytes = 0;
+    }
+    this.activeDetailTextureCount = Math.max(
+      0,
+      this.activeDetailTextureCount - nv.detailTextures.length
+    );
     for (const tex of nv.detailTextures) {
       tex.destroy(true);
     }
+    for (const c of nv.detailCanvases) {
+      this.zeroCanvas(c);
+    }
     nv.detailContainer.removeChildren().forEach((c) => c.destroy());
     nv.detailTextures = [];
+    nv.detailCanvases = [];
     nv.detailSprites = [];
+    nv.detailTileKeys.clear();
     nv.detailDirty = true;
+    nv.visualRowLines = [];
+    nv.sourceLineToVisualRow.clear();
   }
 
-  private setCardCache(nv: NodeView, enable: boolean): void {
-    if (nv.isCached === enable) {
+  private destroyMacroTexture(nv: NodeView): void {
+    if (nv.macroTexture && nv.macroTexture !== PLACEHOLDER_MACRO_TEXTURE) {
+      nv.macroTexture.destroy(true);
+    }
+    this.zeroCanvas(nv.macroCanvas);
+    nv.macroCanvas = null;
+    nv.macroTexture = PLACEHOLDER_MACRO_TEXTURE;
+    nv.macroReady = false;
+  }
+
+  private evictDetailVramIfNeeded(): void {
+    if (this.totalDetailVramBytes <= MAX_DETAIL_VRAM_BYTES) {
       return;
     }
-    nv.isCached = enable;
-    nv.container.cacheAsTexture(enable);
+    const candidates = this.nodeViews
+      .filter((nv) => nv.detailBytes > 0 && !nv.container.visible)
+      .sort((a, b) => a.lastDetailUsedAt - b.lastDetailUsedAt);
+    for (const nv of candidates) {
+      if (this.totalDetailVramBytes <= MAX_DETAIL_VRAM_BYTES) {
+        break;
+      }
+      this.destroyDetailTextures(nv);
+      if (nv.macroReady) {
+        nv.macroSprite.visible = true;
+      }
+      nv.detailContainer.visible = false;
+    }
+    if (this.totalDetailVramBytes > MAX_DETAIL_VRAM_BYTES && this.currentTier === 'MACRO') {
+      for (const nv of this.nodeViews) {
+        if (this.totalDetailVramBytes <= MAX_DETAIL_VRAM_BYTES) {
+          break;
+        }
+        if (nv.detailBytes > 0) {
+          this.destroyDetailTextures(nv);
+          if (nv.macroReady) {
+            nv.macroSprite.visible = true;
+          }
+          nv.detailContainer.visible = false;
+        }
+      }
+    }
   }
 
   private destroyNodeViewTextures(nv: NodeView): void {
-    this.setCardCache(nv, false);
     this.destroyDetailTextures(nv);
-    nv.macroTexture.destroy(true);
+    this.destroyMacroTexture(nv);
+  }
+
+  private rebuildSpatialGrid(): void {
+    this.spatialGrid.clear();
+    for (const nv of this.nodeViews) {
+      const n = nv.node;
+      const x0 = Math.floor(n.x / SPATIAL_CELL_SIZE);
+      const y0 = Math.floor(n.y / SPATIAL_CELL_SIZE);
+      const x1 = Math.floor((n.x + n.width) / SPATIAL_CELL_SIZE);
+      const y1 = Math.floor((n.y + n.height) / SPATIAL_CELL_SIZE);
+      for (let gx = x0; gx <= x1; gx++) {
+        for (let gy = y0; gy <= y1; gy++) {
+          const key = `${gx},${gy}`;
+          let bucket = this.spatialGrid.get(key);
+          if (!bucket) {
+            bucket = [];
+            this.spatialGrid.set(key, bucket);
+          }
+          bucket.push(nv);
+        }
+      }
+    }
   }
 
   public hasSavedCamera(): boolean {
@@ -404,12 +674,20 @@ export class BlackboxCanvas {
       return;
     }
     this.theme = mode;
+    this.buildDotGrid();
     this.renderSections();
     for (const nv of this.nodeViews) {
-      this.rebakeSingleNode(nv.node.data.file.relativePath);
+      this.destroyMacroTexture(nv);
+      this.destroyDetailTextures(nv);
+      if (nv.container.visible) {
+        this.ensureMacroTexture(nv);
+      }
     }
-    this.applyHighlightState();
+    this.staticEdgesDirty = true;
+    this.staticShadowsDirty = true;
+    this.applyHighlightState(true);
     this.cullViewport();
+    this.scheduleCrispRerender();
   }
 
   public resetWorkspaceState(): void {
@@ -453,6 +731,20 @@ export class BlackboxCanvas {
       cancelAnimationFrame(this.bakeRafId);
       this.bakeRafId = null;
     }
+    if (this.wheelZoomRafId !== null) {
+      cancelAnimationFrame(this.wheelZoomRafId);
+      this.wheelZoomRafId = null;
+    }
+    if (this.panRafId !== null) {
+      cancelAnimationFrame(this.panRafId);
+      this.panRafId = null;
+    }
+    if (this.dotGridTexture) {
+      this.dotGridTexture.destroy(true);
+      this.dotGridTexture = null;
+    }
+    this.zeroCanvas(this.dotGridCanvas);
+    this.dotGridCanvas = null;
     if (this.reducedMotionQuery && this.onReducedMotionChange) {
       this.reducedMotionQuery.removeEventListener?.('change', this.onReducedMotionChange);
     }
@@ -503,6 +795,8 @@ export class BlackboxCanvas {
     this.rawNodes = nodes;
     this.rawEdges = edges;
     this.neighborsByPath.clear();
+    this.edgesByPath.clear();
+    this.routeCallTargets.clear();
     for (const e of edges) {
       let srcSet = this.neighborsByPath.get(e.source);
       if (!srcSet) {
@@ -516,6 +810,23 @@ export class BlackboxCanvas {
         this.neighborsByPath.set(e.target, dstSet);
       }
       dstSet.add(e.source);
+      let srcEdges = this.edgesByPath.get(e.source);
+      if (!srcEdges) {
+        srcEdges = [];
+        this.edgesByPath.set(e.source, srcEdges);
+      }
+      srcEdges.push(e);
+      if (e.target !== e.source) {
+        let dstEdges = this.edgesByPath.get(e.target);
+        if (!dstEdges) {
+          dstEdges = [];
+          this.edgesByPath.set(e.target, dstEdges);
+        }
+        dstEdges.push(e);
+      }
+      if (e.kind === 'routeCall') {
+        this.routeCallTargets.add(e.target);
+      }
     }
     this.routesByFile.clear();
     for (const r of routes) {
@@ -586,11 +897,15 @@ export class BlackboxCanvas {
         if (updated) {
           nv.node = updated;
           nv.container.position.set(updated.x, updated.y);
+          nv.container.hitArea = new Rectangle(0, 0, updated.width, updated.height);
           nv.macroSprite.width = updated.width;
           nv.macroSprite.height = updated.height;
         }
       }
-      this.applyHighlightState();
+      this.rebuildSpatialGrid();
+      this.staticEdgesDirty = true;
+      this.staticShadowsDirty = true;
+      this.applyHighlightState(true);
       this.cullViewport();
     }
     this.fitToView();
@@ -712,7 +1027,10 @@ export class BlackboxCanvas {
   public setShowEdges(show: boolean): void {
     this.edgeMode = show ? 'always' : 'off';
     this.showEdges = show;
+    this.staticEdgesDirty = true;
+    this.updateTickerState();
     this.redrawEdges();
+    this.requestRender();
   }
 
   public setNavMode(mode: NavMode): void {
@@ -759,7 +1077,10 @@ export class BlackboxCanvas {
   public setEdgeMode(mode: EdgeMode): void {
     this.edgeMode = mode;
     this.showEdges = mode !== 'off';
+    this.staticEdgesDirty = true;
+    this.updateTickerState();
     this.redrawEdges();
+    this.requestRender();
   }
 
   public exportCanvasAsPng(): string | null {
@@ -928,9 +1249,7 @@ export class BlackboxCanvas {
         return (node.ruleViolationCount ?? 0) > 0;
       case 'deadcode': {
         const routes = this.routesByFile.get(node.file.relativePath) ?? [];
-        const hasIncomingRouteCall = this.rawEdges.some(
-          (e) => e.kind === 'routeCall' && e.target === node.file.relativePath
-        );
+        const hasIncomingRouteCall = this.routeCallTargets.has(node.file.relativePath);
         const unreachableRoute = routes.length > 0 && !hasIncomingRouteCall && node.incomingCount === 0;
         return node.isUnreferenced || unreachableRoute;
       }
@@ -1031,8 +1350,11 @@ export class BlackboxCanvas {
     this.hoveredPath = null;
     this.hoveredLine = null;
     this.reflowPreservingTextures();
+    this.staticEdgesDirty = true;
+    this.updateTickerState();
     this.redrawEdges();
     this.emitMinimap();
+    this.requestRender();
   }
 
   public setScrollCardWithoutShift(enabled: boolean): void {
@@ -1294,6 +1616,8 @@ export class BlackboxCanvas {
     }
     this.tracedPaths.clear();
     this.reflowPreservingTextures();
+    this.staticEdgesDirty = true;
+    this.updateTickerState();
     this.redrawEdges();
     if (this.savedCameraBeforeTrace) {
       const cam = this.savedCameraBeforeTrace;
@@ -1301,6 +1625,7 @@ export class BlackboxCanvas {
       this.animateCameraTo(cam.x, cam.y, cam.zoom, 180);
     }
     this.emitMinimap();
+    this.requestRender();
   }
 
   private computeCurrentLayout(): CanvasLayout {
@@ -1331,6 +1656,7 @@ export class BlackboxCanvas {
       if (updated) {
         nv.node = updated;
         nv.container.position.set(updated.x, updated.y);
+        nv.container.hitArea = new Rectangle(0, 0, updated.width, updated.height);
         nv.macroSprite.width = updated.width;
         nv.macroSprite.height = updated.height;
         nv.container.visible = true;
@@ -1338,7 +1664,10 @@ export class BlackboxCanvas {
         nv.container.visible = false;
       }
     }
-    this.applyHighlightState();
+    this.rebuildSpatialGrid();
+    this.staticEdgesDirty = true;
+    this.staticShadowsDirty = true;
+    this.applyHighlightState(true);
     this.cullViewport();
   }
 
@@ -1500,6 +1829,7 @@ export class BlackboxCanvas {
       startedAt: performance.now(),
       pulseDurationMs: PULSE_DURATION_MS,
     });
+    this.updateTickerState();
 
     const prevTimer = this.changedLineTimers.get(relativePath);
     if (prevTimer !== undefined) {
@@ -1547,6 +1877,7 @@ export class BlackboxCanvas {
       startedAt: performance.now(),
       pulseDurationMs: PULSE_DURATION_MS,
     });
+    this.updateTickerState();
     this.emitMinimap();
   }
 
@@ -1620,17 +1951,93 @@ export class BlackboxCanvas {
   }
 
   public setDiagnostics(entries: FileDiagnosticsPayload[]): void {
-    const affected = new Set<string>(this.diagnosticsByFile.keys());
-    this.diagnosticsByFile.clear();
+    const nextByPath = new Map<string, FileDiagnosticsPayload>();
     for (const entry of entries) {
-      this.diagnosticsByFile.set(entry.relativePath, entry);
-      affected.add(entry.relativePath);
+      nextByPath.set(entry.relativePath, entry);
+    }
+    const affected = new Set<string>();
+    const allPaths = new Set<string>([...this.diagnosticsByFile.keys(), ...nextByPath.keys()]);
+    for (const p of allPaths) {
+      const prev = this.diagnosticsByFile.get(p);
+      const next = nextByPath.get(p);
+      if (prev === next) {
+        continue;
+      }
+      if (!prev || !next) {
+        affected.add(p);
+        continue;
+      }
+      if (
+        prev.errorCount !== next.errorCount ||
+        prev.warningCount !== next.warningCount ||
+        prev.lines.length !== next.lines.length
+      ) {
+        affected.add(p);
+        continue;
+      }
+      for (let i = 0; i < prev.lines.length; i++) {
+        const a = prev.lines[i];
+        const b = next.lines[i];
+        if (a.line !== b.line || a.severity !== b.severity || a.message !== b.message) {
+          affected.add(p);
+          break;
+        }
+      }
+    }
+    this.diagnosticsByFile = nextByPath;
+    if (affected.size === 0) {
+      return;
     }
     for (const path of affected) {
       this.rebakeSingleNode(path);
     }
-    this.applyHighlightState();
+    this.applyHighlightState(true);
     this.emitMinimap();
+    this.requestRender();
+  }
+
+  private getViewportWorldRect(): { minX: number; minY: number; maxX: number; maxY: number } {
+    const viewW = this.host.clientWidth || 800;
+    const viewH = this.host.clientHeight || 600;
+    const margin = 200 / Math.max(0.02, this.zoom);
+    return {
+      minX: -this.world.position.x / this.zoom - margin,
+      minY: -this.world.position.y / this.zoom - margin,
+      maxX: (viewW - this.world.position.x) / this.zoom + margin,
+      maxY: (viewH - this.world.position.y) / this.zoom + margin,
+    };
+  }
+
+  private ensureMacroTexture(nv: NodeView): void {
+    if (nv.macroReady) {
+      return;
+    }
+    const { node } = nv;
+    const isFolder = node.isFolder === true;
+    const isTreemap = !isFolder && this.layoutMode === 'treemap';
+    const dpr = isFolder
+      ? 2
+      : isTreemap
+        ? Math.min(
+            this.desiredRasterScale(node.width, node.height),
+            4096 / Math.max(1, node.width),
+            4096 / Math.max(1, node.height)
+          )
+        : 0.5;
+    const built = isFolder
+      ? this.renderCollapsedFolderTexture(node, dpr)
+      : isTreemap
+        ? this.renderTreemapTileTexture(node, dpr)
+        : this.renderMacroTileTexture(node);
+    nv.macroTexture = built.texture;
+    nv.macroCanvas = built.canvas;
+    nv.macroSprite.texture = built.texture;
+    nv.macroSprite.width = node.width;
+    nv.macroSprite.height = node.height;
+    nv.macroReady = true;
+    if (isTreemap) {
+      nv.rasterScale = dpr;
+    }
   }
 
   private ensureDetailTextures(nv: NodeView, dprOverride?: number): void {
@@ -1638,8 +2045,12 @@ export class BlackboxCanvas {
       return;
     }
     const target = dprOverride ?? this.desiredRasterScale(nv.node.width, nv.node.height);
-    const baked = this.renderCardTiles(nv.node, target);
+    const vp = this.getViewportWorldRect();
+    const visibleMinY = Math.max(0, vp.minY - nv.node.y);
+    const visibleMaxY = Math.min(nv.node.height, vp.maxY - nv.node.y);
+    const baked = this.renderCardTiles(nv.node, target, visibleMinY, visibleMaxY);
     this.destroyDetailTextures(nv);
+    let bytes = 0;
     for (const tile of baked.tiles) {
       const sp = new Sprite(tile.texture);
       sp.position.set(0, tile.y);
@@ -1648,33 +2059,40 @@ export class BlackboxCanvas {
       nv.detailContainer.addChild(sp);
       nv.detailSprites.push(sp);
       nv.detailTextures.push(tile.texture);
+      nv.detailCanvases.push(tile.canvas);
+      nv.detailTileKeys.add(`${Math.round(tile.y)}:${Math.round(tile.height)}`);
+      bytes += tile.canvas.width * tile.canvas.height * 4;
     }
+    nv.detailBytes = bytes;
+    this.totalDetailVramBytes += bytes;
+    this.activeDetailTextureCount += baked.tiles.length;
+    nv.lastDetailUsedAt = ++this.bakeClock;
     nv.rasterScale = target;
     nv.detailDirty = false;
     nv.codeTop = baked.codeTop;
     nv.visualRowLines = baked.visualRowLines;
     nv.sourceLineToVisualRow = baked.sourceLineToVisualRow;
+    this.evictDetailVramIfNeeded();
   }
 
-  private rebakeSingleNode(relativePath: string): void {
+  private rebakeSingleNode(relativePath: string, detailOnly = false): void {
     const nv = this.nodeViewByPath.get(relativePath);
     if (!nv) {
       return;
     }
     if (nv.node.isFolder) {
-      const folderTex = this.renderCollapsedFolderTexture(nv.node, 2);
-      const oldMacro = nv.macroTexture;
-      nv.macroSprite.texture = folderTex;
+      const folderBuilt = this.renderCollapsedFolderTexture(nv.node, 2);
+      this.destroyMacroTexture(nv);
+      nv.macroTexture = folderBuilt.texture;
+      nv.macroCanvas = folderBuilt.canvas;
+      nv.macroSprite.texture = folderBuilt.texture;
       nv.macroSprite.width = nv.node.width;
       nv.macroSprite.height = nv.node.height;
       nv.macroSprite.visible = true;
-      if (nv.macroLabel) {
-        nv.macroLabel.visible = false;
-      }
+      nv.macroReady = true;
       nv.detailContainer.visible = false;
-      oldMacro.destroy(true);
-      nv.macroTexture = folderTex;
       nv.detailDirty = false;
+      this.requestRender();
       return;
     }
     const isTreemap = this.layoutMode === 'treemap';
@@ -1684,35 +2102,33 @@ export class BlackboxCanvas {
         4096 / Math.max(1, nv.node.width),
         4096 / Math.max(1, nv.node.height)
       );
-      const treemapTex = this.renderTreemapTileTexture(nv.node, target);
-      const oldMacro = nv.macroTexture;
+      const treemapBuilt = this.renderTreemapTileTexture(nv.node, target);
+      this.destroyMacroTexture(nv);
       this.destroyDetailTextures(nv);
-      nv.macroSprite.texture = treemapTex;
+      nv.macroTexture = treemapBuilt.texture;
+      nv.macroCanvas = treemapBuilt.canvas;
+      nv.macroSprite.texture = treemapBuilt.texture;
       nv.macroSprite.width = nv.node.width;
       nv.macroSprite.height = nv.node.height;
       nv.macroSprite.visible = true;
-      if (nv.macroLabel) {
-        nv.macroLabel.visible = false;
-      }
+      nv.macroReady = true;
       nv.detailContainer.visible = false;
-      oldMacro.destroy(true);
-      nv.macroTexture = treemapTex;
       nv.rasterScale = target;
       nv.detailDirty = false;
       nv.showingMacro = false;
       nv.codeTop = nv.node.height;
       nv.visualRowLines = [];
       nv.sourceLineToVisualRow = new Map();
+      this.requestRender();
       return;
     }
 
-    const nextMacro = this.renderMacroTileTexture(nv.node);
-    const oldMacro = nv.macroTexture;
-    nv.macroSprite.texture = nextMacro;
-    nv.macroSprite.width = nv.node.width;
-    nv.macroSprite.height = nv.node.height;
-    oldMacro.destroy(true);
-    nv.macroTexture = nextMacro;
+    if (!detailOnly) {
+      this.destroyMacroTexture(nv);
+      if (nv.container.visible) {
+        this.ensureMacroTexture(nv);
+      }
+    }
 
     this.destroyDetailTextures(nv);
     const useMacro = this.currentTier === 'MACRO';
@@ -1720,17 +2136,15 @@ export class BlackboxCanvas {
     if (!useMacro && nv.container.visible) {
       this.ensureDetailTextures(nv);
       nv.macroSprite.visible = false;
-      if (nv.macroLabel) {
-        nv.macroLabel.visible = false;
-      }
       nv.detailContainer.visible = true;
     } else {
-      nv.macroSprite.visible = true;
-      if (nv.macroLabel) {
-        nv.macroLabel.visible = true;
+      if (nv.container.visible) {
+        this.ensureMacroTexture(nv);
       }
+      nv.macroSprite.visible = true;
       nv.detailContainer.visible = false;
     }
+    this.requestRender();
   }
 
   public getNodeScreenRect(relativePath: string): ScreenRect | null {
@@ -1955,24 +2369,28 @@ export class BlackboxCanvas {
         if (nv.showingMacro !== useMacro) {
           nv.showingMacro = useMacro;
           if (useMacro) {
-            nv.macroSprite.visible = true;
-            if (nv.macroLabel) {
-              nv.macroLabel.visible = true;
+            if (nv.container.visible) {
+              this.ensureMacroTexture(nv);
             }
+            nv.macroSprite.visible = true;
             nv.detailContainer.visible = false;
           } else if (nv.container.visible) {
-            if (nv.detailDirty) {
-              this.ensureDetailTextures(nv);
+            if (!nv.detailDirty && nv.detailTextures.length > 0) {
+              nv.macroSprite.visible = false;
+              nv.detailContainer.visible = true;
+            } else {
+              // Keep macro visible until time-sliced baker finishes the card
+              if (!nv.macroReady) {
+                this.ensureMacroTexture(nv);
+              }
+              nv.macroSprite.visible = true;
+              nv.detailContainer.visible = false;
             }
-            nv.macroSprite.visible = false;
-            if (nv.macroLabel) {
-              nv.macroLabel.visible = false;
-            }
-            nv.detailContainer.visible = true;
           }
         }
       }
     }
+    this.updateDotGrid();
     this.callbacks.onZoomChange(this.zoom, this.currentTier);
     if (this.hoveredPath) {
       const rect = this.getNodeScreenRect(this.hoveredPath);
@@ -1991,7 +2409,7 @@ export class BlackboxCanvas {
     this.crispTimer = window.setTimeout(() => {
       this.crispTimer = null;
       this.refreshVisibleTextures();
-    }, 85);
+    }, 60);
   }
 
   private desiredRasterScale(width: number, _height: number): number {
@@ -2004,32 +2422,51 @@ export class BlackboxCanvas {
   }
 
   private refreshVisibleTextures(): void {
-    if (!this.layout || !this.mounted || this.contextLost) {
+    if (!this.layout || !this.mounted || !this.hostVisible || this.contextLost) {
       return;
     }
-    const MAX_BAKES_PER_FRAME = 10;
-    let bakedCount = 0;
-    let hasMore = false;
-    for (const nv of this.nodeViews) {
-      if (!nv.container.visible || nv.showingMacro || nv.node.isFolder || this.layoutMode === 'treemap') {
+    const useMacro = this.currentTier === 'MACRO';
+    if (useMacro || this.layoutMode === 'treemap') {
+      return;
+    }
+    const viewW = this.host.clientWidth || 800;
+    const viewH = this.host.clientHeight || 600;
+    const cx = (viewW / 2 - this.world.position.x) / this.zoom;
+    const cy = (viewH / 2 - this.world.position.y) / this.zoom;
+    const vp = this.getViewportWorldRect();
+
+    const needsBake: Array<{ nv: NodeView; dist: number; target: number }> = [];
+    for (const nv of this.visibleNodeViews) {
+      if (nv.showingMacro || nv.node.isFolder) {
         continue;
       }
       const target = this.desiredRasterScale(nv.node.width, nv.node.height);
-      if (nv.detailDirty || target > nv.rasterScale + 0.25) {
-        if (bakedCount >= MAX_BAKES_PER_FRAME) {
-          hasMore = true;
-          break;
-        }
-        this.ensureDetailTextures(nv, target);
-        nv.macroSprite.visible = false;
-        if (nv.macroLabel) {
-          nv.macroLabel.visible = false;
-        }
-        nv.detailContainer.visible = true;
-        bakedCount++;
+      const isTall = nv.node.height > 1400;
+      const missingVisibleTile = isTall && nv.detailTextures.length > 0 && !this.hasCoverageForViewport(nv, vp.minY, vp.maxY);
+      const overScaled =
+        this.totalDetailVramBytes > MAX_DETAIL_VRAM_BYTES * 0.8 &&
+        nv.rasterScale >= target + 1.25;
+      if (nv.detailDirty || target > nv.rasterScale + 0.25 || missingVisibleTile || overScaled) {
+        const dist = Math.hypot(nv.node.x + nv.node.width / 2 - cx, nv.node.y + nv.node.height / 2 - cy);
+        needsBake.push({ nv, dist, target });
       }
     }
-    if (hasMore && this.bakeRafId === null) {
+
+    if (needsBake.length === 0) {
+      return;
+    }
+    // Bake cards closest to viewport center first so what you're looking at turns crisp immediately
+    needsBake.sort((a, b) => a.dist - b.dist);
+    const MAX_BAKES_PER_FRAME = 3;
+    const batch = needsBake.slice(0, MAX_BAKES_PER_FRAME);
+    for (const { nv, target } of batch) {
+      this.ensureDetailTextures(nv, target);
+      nv.macroSprite.visible = false;
+      nv.detailContainer.visible = true;
+    }
+    this.requestRender();
+
+    if (needsBake.length > MAX_BAKES_PER_FRAME && this.bakeRafId === null) {
       this.bakeRafId = requestAnimationFrame(() => {
         this.bakeRafId = null;
         this.refreshVisibleTextures();
@@ -2037,8 +2474,54 @@ export class BlackboxCanvas {
     }
   }
 
+  private hasCoverageForViewport(nv: NodeView, vpMinY: number, vpMaxY: number): boolean {
+    const localMin = Math.max(0, vpMinY - nv.node.y);
+    const localMax = Math.min(nv.node.height, vpMaxY - nv.node.y);
+    if (localMax <= localMin) {
+      return true;
+    }
+    for (const sp of nv.detailSprites) {
+      if (sp.position.y <= localMin + 2 && sp.position.y + sp.height >= localMax - 2) {
+        return true;
+      }
+    }
+    // Check contiguous coverage across sprites
+    let covered = localMin;
+    const sorted = [...nv.detailSprites].sort((a, b) => a.position.y - b.position.y);
+    for (const sp of sorted) {
+      if (sp.position.y > covered + 4) {
+        return false;
+      }
+      if (sp.position.y + sp.height > covered) {
+        covered = sp.position.y + sp.height;
+      }
+      if (covered >= localMax - 4) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private rebuildStaticShadows(): void {
+    this.staticShadowsDirty = false;
+    this.shadowLayer.clear();
+    if (!this.layout) {
+      return;
+    }
+    const shadowAlpha = getCanvasPalette(this.theme).shadowAlpha;
+    const hasTraceIsolate = this.tracedPaths.size > 0;
+    for (const nv of this.nodeViews) {
+      const n = nv.node;
+      if (hasTraceIsolate && !this.tracedPaths.has(n.data.file.relativePath)) {
+        continue;
+      }
+      this.shadowLayer.roundRect(n.x + 2, n.y + 8, n.width, n.height, CARD_RADIUS + 2);
+      this.shadowLayer.fill({ color: 0x000000, alpha: shadowAlpha * nv.container.alpha });
+    }
+  }
+
   private scheduleCull(): void {
-    if (this.cullScheduled) {
+    if (this.cullScheduled || !this.hostVisible) {
       return;
     }
     this.cullScheduled = true;
@@ -2049,22 +2532,14 @@ export class BlackboxCanvas {
   }
 
   private cullViewport(): void {
-    if (!this.layout || !this.mounted) {
+    if (!this.layout || !this.mounted || !this.hostVisible) {
       return;
     }
-    const viewW = this.host.clientWidth || 800;
-    const viewH = this.host.clientHeight || 600;
-    const margin = 200 / Math.max(0.02, this.zoom);
-    const minX = -this.world.position.x / this.zoom - margin;
-    const minY = -this.world.position.y / this.zoom - margin;
-    const maxX = (viewW - this.world.position.x) / this.zoom + margin;
-    const maxY = (viewH - this.world.position.y) / this.zoom + margin;
+    const vp = this.getViewportWorldRect();
+    const { minX, minY, maxX, maxY } = vp;
 
-    const gridStep = Math.max(12, Math.min(48, 24 * this.zoom));
-    this.host.style.backgroundSize = `${gridStep}px ${gridStep}px`;
-    this.host.style.backgroundPosition = `${this.world.position.x}px ${this.world.position.y}px`;
+    this.updateDotGrid();
 
-    const shadowAlpha = getCanvasPalette(this.theme).shadowAlpha;
     const useMacro = this.currentTier === 'MACRO';
     const isTreemap = this.layoutMode === 'treemap';
 
@@ -2124,7 +2599,6 @@ export class BlackboxCanvas {
       sv.label.scale.set(labelScale);
       sv.label.position.set(lx, ly);
 
-      // Keep column labels readable when columns are narrower than their text by culling collisions
       const sx1 = lx * this.zoom + wx - 6;
       const sy1 = ly * this.zoom + wy - 2;
       const sx2 = sx1 + sv.label.width * this.zoom + 12;
@@ -2145,78 +2619,89 @@ export class BlackboxCanvas {
       placedLabelRects.push({ x1: sx1, y1: sy1, x2: sx2, y2: sy2 });
     }
 
-    let cachedDetailCards = 0;
+    // Hide previously visible views, then reveal only views intersecting the spatial grid cells
+    for (const prev of this.visibleNodeViews) {
+      prev.container.visible = false;
+    }
+    const nextVisible: NodeView[] = [];
+    const seen = new Set<NodeView>();
     const hasTraceIsolate = this.tracedPaths.size > 0;
-    this.shadowLayer.clear();
-    for (const nv of this.nodeViews) {
-      const n = nv.node;
-      if (hasTraceIsolate && !this.tracedPaths.has(n.data.file.relativePath)) {
-        nv.container.visible = false;
-        continue;
-      }
-      const visible =
-        n.x + n.width >= minX && n.x <= maxX && n.y + n.height >= minY && n.y <= maxY;
-      nv.container.visible = visible;
-      if (visible) {
-        this.shadowLayer.roundRect(n.x + 2, n.y + 8, n.width, n.height, CARD_RADIUS + 2);
-        this.shadowLayer.fill({ color: 0x000000, alpha: shadowAlpha * nv.container.alpha });
-        if (!n.isFolder && !isTreemap) {
-          nv.showingMacro = useMacro;
-          if (useMacro) {
-            nv.macroSprite.visible = true;
-            if (nv.macroLabel) {
-              nv.macroLabel.visible = true;
-            }
-            nv.detailContainer.visible = false;
-          } else {
-            if (nv.detailDirty) {
-              this.ensureDetailTextures(nv);
-            }
-            nv.macroSprite.visible = false;
-            if (nv.macroLabel) {
-              nv.macroLabel.visible = false;
-            }
-            nv.detailContainer.visible = true;
-            for (const sp of nv.detailSprites) {
-              const ty = n.y + sp.position.y;
-              sp.visible = ty + sp.height >= minY && ty <= maxY;
+    const gx0 = Math.floor(minX / SPATIAL_CELL_SIZE);
+    const gy0 = Math.floor(minY / SPATIAL_CELL_SIZE);
+    const gx1 = Math.floor(maxX / SPATIAL_CELL_SIZE);
+    const gy1 = Math.floor(maxY / SPATIAL_CELL_SIZE);
+
+    let needsAsyncBake = false;
+    for (let gx = gx0; gx <= gx1; gx++) {
+      for (let gy = gy0; gy <= gy1; gy++) {
+        const bucket = this.spatialGrid.get(`${gx},${gy}`);
+        if (!bucket) {
+          continue;
+        }
+        for (const nv of bucket) {
+          if (seen.has(nv)) {
+            continue;
+          }
+          seen.add(nv);
+          const n = nv.node;
+          if (hasTraceIsolate && !this.tracedPaths.has(n.data.file.relativePath)) {
+            continue;
+          }
+          if (n.x + n.width < minX || n.x > maxX || n.y + n.height < minY || n.y > maxY) {
+            continue;
+          }
+          nv.container.visible = true;
+          nextVisible.push(nv);
+
+          // Lazily build macro texture only when node enters viewport
+          if (!nv.macroReady) {
+            this.ensureMacroTexture(nv);
+          }
+
+          if (!n.isFolder && !isTreemap) {
+            nv.showingMacro = useMacro;
+            if (useMacro) {
+              nv.macroSprite.visible = true;
+              nv.detailContainer.visible = false;
+            } else if (!nv.detailDirty && nv.detailTextures.length > 0) {
+              nv.lastDetailUsedAt = ++this.bakeClock;
+              nv.macroSprite.visible = false;
+              nv.detailContainer.visible = true;
+              for (const sp of nv.detailSprites) {
+                const ty = n.y + sp.position.y;
+                sp.visible = ty + sp.height >= minY && ty <= maxY;
+              }
+              if (n.height > 1400 && !this.hasCoverageForViewport(nv, minY, maxY)) {
+                needsAsyncBake = true;
+              }
+            } else {
+              // Keep macro tile visible while time-sliced baker builds detail tiles
+              nv.macroSprite.visible = true;
+              nv.detailContainer.visible = false;
+              needsAsyncBake = true;
             }
           }
         }
-        const path = n.data.file.relativePath;
-        const isInteractive =
-          this.hoveredPath === path ||
-          this.selectedPath === path ||
-          this.draggingNode?.view === nv;
-        const isStaticFolded =
-          (n.isFolder || (!nv.detailDirty && this.isNodeFolded(path))) && !isInteractive;
-        this.setCardCache(nv, isStaticFolded);
-      }
-      if (nv.detailTextures.length > 0) {
-        cachedDetailCards++;
       }
     }
+    this.visibleNodeViews = nextVisible;
 
-    // Bound GPU VRAM on large repos by releasing detail textures of offscreen/macro cards
-    if (cachedDetailCards > MAX_CACHED_DETAIL_CARDS) {
-      for (const nv of this.nodeViews) {
-        if (cachedDetailCards <= MAX_CACHED_DETAIL_CARDS) {
-          break;
-        }
-        if (nv.detailTextures.length > 0 && (!nv.container.visible || useMacro)) {
-          this.destroyDetailTextures(nv);
-          nv.macroSprite.visible = true;
-          if (nv.macroLabel) {
-            nv.macroLabel.visible = useMacro && !nv.node.isFolder && !isTreemap;
-          }
-          nv.detailContainer.visible = false;
-          cachedDetailCards--;
-        }
-      }
+    if (this.staticShadowsDirty) {
+      this.rebuildStaticShadows();
+    }
+    if (this.staticEdgesDirty) {
+      this.rebuildStaticEdges();
+    }
+    if (needsAsyncBake && this.bakeRafId === null) {
+      this.bakeRafId = requestAnimationFrame(() => {
+        this.bakeRafId = null;
+        this.refreshVisibleTextures();
+      });
     }
 
-    this.redrawEdges();
+    this.evictDetailVramIfNeeded();
     this.emitMinimap();
+    this.requestRender();
   }
 
   private matchesSearch(node: GraphNode): boolean {
@@ -2245,10 +2730,17 @@ export class BlackboxCanvas {
     this.nodeLayer.removeChildren().forEach((c) => c.destroy({ children: true }));
     this.shadowLayer.clear();
     this.edgeLayer.clear();
+    this.activeEdgeLayer.clear();
     this.nodeViews = [];
     this.nodeViewByPath.clear();
+    this.visibleNodeViews = [];
+    this.lastHighlightedPaths.clear();
+    this.staticEdgesDirty = true;
+    this.staticShadowsDirty = true;
 
     if (!this.layout) {
+      this.spatialGrid.clear();
+      this.requestRender();
       return;
     }
 
@@ -2259,8 +2751,9 @@ export class BlackboxCanvas {
       this.nodeLayer.addChild(view.container);
     }
 
+    this.rebuildSpatialGrid();
     this.renderSections();
-    this.applyHighlightState();
+    this.applyHighlightState(true);
     this.cullViewport();
   }
 
@@ -2268,42 +2761,10 @@ export class BlackboxCanvas {
     const { data, width, height } = node;
     const isFolder = node.isFolder === true;
     const isTreemap = !isFolder && this.layoutMode === 'treemap';
-    const rasterScale = isFolder
-      ? 2
-      : isTreemap
-        ? Math.min(
-            this.desiredRasterScale(width, height),
-            4096 / Math.max(1, width),
-            4096 / Math.max(1, height)
-          )
-        : this.desiredRasterScale(width, height);
-    const macroTexture = isFolder
-      ? this.renderCollapsedFolderTexture(node, rasterScale)
-      : isTreemap
-        ? this.renderTreemapTileTexture(node, rasterScale)
-        : this.renderMacroTileTexture(node);
     const showingMacro = !isFolder && !isTreemap && this.currentTier === 'MACRO';
-    const macroSprite = new Sprite(macroTexture);
+    const macroSprite = new Sprite(PLACEHOLDER_MACRO_TEXTURE);
     macroSprite.width = width;
     macroSprite.height = height;
-
-    // Crisp BitmapText label overlay for dense macro cards
-    let macroLabel: BitmapText | null = null;
-    if (!isFolder && !isTreemap) {
-      const pal = getCanvasPalette(this.theme);
-      const shortName = data.file.name.length > 22 ? `${data.file.name.slice(0, 20)}…` : data.file.name;
-      macroLabel = new BitmapText({
-        text: shortName,
-        style: {
-          fontFamily: 'ui-sans-serif, system-ui, -apple-system, sans-serif',
-          fontSize: 28,
-          fontWeight: '600',
-          fill: pal.textPrimary,
-        },
-      });
-      macroLabel.position.set(82, Math.max(20, height / 2 - 42));
-      macroLabel.visible = showingMacro;
-    }
 
     const detailContainer = new Container();
     detailContainer.visible = false;
@@ -2311,46 +2772,42 @@ export class BlackboxCanvas {
     const border = new Graphics();
     const container = new Container();
     container.position.set(node.x, node.y);
+    container.visible = false;
     container.eventMode = 'static';
+    container.interactiveChildren = false;
+    container.hitArea = new Rectangle(0, 0, width, height);
     container.cursor = 'pointer';
-    container.addChild(macroSprite);
-    if (macroLabel) {
-      container.addChild(macroLabel);
-    }
-    container.addChild(detailContainer, border);
+    container.addChild(macroSprite, detailContainer, border);
 
     const view: NodeView = {
       node,
       container,
       macroSprite,
-      macroLabel,
       detailContainer,
       detailSprites: [],
       detailTextures: [],
+      detailCanvases: [],
+      detailTileKeys: new Set(),
+      detailBytes: 0,
+      lastDetailUsedAt: 0,
       border,
-      macroTexture,
-      rasterScale,
+      macroTexture: PLACEHOLDER_MACRO_TEXTURE,
+      macroCanvas: null,
+      macroReady: false,
+      rasterScale: 1,
       detailDirty: !isFolder && !isTreemap,
       showingMacro,
-      isCached: false,
       codeTop: isTreemap ? height : CARD_HEADER_HEIGHT,
       visualRowLines: [],
       sourceLineToVisualRow: new Map(),
+      cachedTotalVisualRows: null,
+      cachedTotalVisualWrapChars: 0,
+      cachedTotalVisualDiffRef: undefined,
     };
     this.drawBorder(view, false, false, false);
 
-    // Also show grab cursor when hovering over card headers (draggable area)
-    container.on('pointermove', (e) => {
-      if (!this.isCanvasTarget(e.nativeEvent)) {
-        this.clearHover();
-        return;
-      }
-      const local = e.getLocalPosition(container);
-      container.cursor = !node.isFolder && local.y <= CARD_HEADER_HEIGHT ? 'grab' : 'pointer';
-    });
-
     container.on('pointerover', (e) => {
-      if (node.isFolder || !this.isCanvasTarget(e.nativeEvent)) {
+      if (node.isFolder || this.isDragging || !this.isCanvasTarget(e.nativeEvent)) {
         return;
       }
       this.hoveredPath = data.file.relativePath;
@@ -2362,10 +2819,15 @@ export class BlackboxCanvas {
       this.redrawEdges();
     });
     container.on('pointermove', (e) => {
-      if (this.isDragging || !this.isCanvasTarget(e.nativeEvent) || this.hoveredPath !== data.file.relativePath) {
+      if (!this.isCanvasTarget(e.nativeEvent)) {
+        this.clearHover();
         return;
       }
       const local = e.getLocalPosition(container);
+      container.cursor = !node.isFolder && local.y <= CARD_HEADER_HEIGHT ? 'grab' : 'pointer';
+      if (this.isDragging || this.hoveredPath !== data.file.relativePath) {
+        return;
+      }
       let nextLine: number | null = null;
       if (
         !node.isFolder &&
@@ -2380,9 +2842,19 @@ export class BlackboxCanvas {
         }
       }
       if (nextLine !== this.hoveredLine) {
+        const prevLine = this.hoveredLine;
         this.hoveredLine = nextLine;
         this.drawHoverLine(view, nextLine);
-        this.redrawEdges();
+        const fileEdges = this.edgesByPath.get(data.file.relativePath);
+        const diag = this.diagnosticsByFile.get(data.file.relativePath);
+        const hasLineHit =
+          (fileEdges?.some((ed) => ed.source === data.file.relativePath && (ed.line === nextLine || ed.line === prevLine)) ?? false) ||
+          (diag?.lines.some((dl) => dl.line === nextLine || dl.line === prevLine) ?? false);
+        if (hasLineHit) {
+          this.redrawEdges();
+        } else {
+          this.requestRender();
+        }
       }
     });
     container.on('pointerout', () => {
@@ -2489,7 +2961,7 @@ export class BlackboxCanvas {
     return view;
   }
 
-  private renderCollapsedFolderTexture(node: LayoutNode, dpr: number): Texture {
+  private renderCollapsedFolderTexture(node: LayoutNode, dpr: number): { texture: Texture; canvas: HTMLCanvasElement } {
     const { width, height } = node;
     const offscreen = document.createElement('canvas');
     offscreen.width = Math.round(width * dpr);
@@ -2567,7 +3039,7 @@ export class BlackboxCanvas {
     ctx.fillText('Double-click to expand folder', 16, 98);
 
     ctx.restore();
-    return Texture.from(offscreen);
+    return { texture: Texture.from(offscreen), canvas: offscreen };
   }
 
   /**
@@ -2579,7 +3051,7 @@ export class BlackboxCanvas {
    * clean role/churn tint, bold filename, line count, summary (when space allows),
    * and health badges — zero cramped code previews.
    */
-  private renderTreemapTileTexture(node: LayoutNode, dpr: number): Texture {
+  private renderTreemapTileTexture(node: LayoutNode, dpr: number): { texture: Texture; canvas: HTMLCanvasElement } {
     const { data, width, height } = node;
     const safeDpr = Math.min(
       dpr,
@@ -2824,10 +3296,10 @@ export class BlackboxCanvas {
     }
 
     ctx.restore();
-    return Texture.from(offscreen);
+    return { texture: Texture.from(offscreen), canvas: offscreen };
   }
 
-  private renderMacroTileTexture(node: LayoutNode): Texture {
+  private renderMacroTileTexture(node: LayoutNode): { texture: Texture; canvas: HTMLCanvasElement } {
     const { data, width, height } = node;
     // Macro tiles are only shown at zoom < 0.42; clamp height <= 2048px for huge full-file cards
     const dpr = 0.5;
@@ -2856,7 +3328,10 @@ export class BlackboxCanvas {
 
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    // Title is rendered via PixiJS BitmapText overlay for crisp dense labels
+    const shortName = data.file.name.length > 22 ? `${data.file.name.slice(0, 20)}…` : data.file.name;
+    ctx.fillStyle = pal.textPrimary;
+    ctx.font = '600 28px ui-sans-serif, system-ui, -apple-system, sans-serif';
+    ctx.fillText(shortName, 82, Math.max(32, centerY - 26));
 
     const parentDir = data.file.directory ? `${data.file.directory}/` : '/';
     const dirShort = parentDir.length > 34 ? `…${parentDir.slice(-32)}` : parentDir;
@@ -2882,14 +3357,16 @@ export class BlackboxCanvas {
     ctx.fillText(metaParts.join('  ·  '), 82, Math.min(height - 22, Math.max(88, centerY + 46)));
 
     ctx.restore();
-    return Texture.from(offscreen);
+    return { texture: Texture.from(offscreen), canvas: offscreen };
   }
 
   private renderCardTiles(
     node: LayoutNode,
-    dpr: number
+    dpr: number,
+    visibleMinY?: number,
+    visibleMaxY?: number
   ): {
-    tiles: { texture: Texture; y: number; height: number }[];
+    tiles: { texture: Texture; canvas: HTMLCanvasElement; y: number; height: number }[];
     codeTop: number;
     visualRowLines: number[];
     sourceLineToVisualRow: Map<number, number>;
@@ -2942,7 +3419,7 @@ export class BlackboxCanvas {
       ctx.fillText(truncateCanvasText(ctx, meta, Math.max(40, width - 20)), 12, Math.min(height - 16, CARD_HEADER_HEIGHT + 22));
       ctx.restore();
       return {
-        tiles: [{ texture: Texture.from(offscreen), y: 0, height }],
+        tiles: [{ texture: Texture.from(offscreen), canvas: offscreen, y: 0, height }],
         codeTop: CARD_HEADER_HEIGHT,
         visualRowLines,
         sourceLineToVisualRow,
@@ -3086,12 +3563,33 @@ export class BlackboxCanvas {
 
     // Even CSS-pixel tile height ensures exact integer pixel boundaries at 1.5x/2x/3x/4x DPR
     const tileCssH = Math.max(256, Math.floor(MAX_TILE_PIXELS / dpr / 2) * 2);
-    const tiles: { texture: Texture; y: number; height: number }[] = [];
+    const tiles: { texture: Texture; canvas: HTMLCanvasElement; y: number; height: number }[] = [];
     const footerY = height - CARD_FOOTER_HEIGHT;
+    const isTallCard = height > tileCssH * 2;
+    const sliceMinY = isTallCard && visibleMinY !== undefined ? Math.max(0, visibleMinY - tileCssH) : 0;
+    const sliceMaxY = isTallCard && visibleMaxY !== undefined ? Math.min(height, visibleMaxY + tileCssH) : height;
+
+    // Precompute lens depth counts once per card instead of symbols.filter() per line
+    let lensDepthByLine: Uint8Array | null = null;
+    if (this.showLenses && data.symbols.length > 0 && data.file.lineCount > 0) {
+      lensDepthByLine = new Uint8Array(Math.min(data.file.lineCount + 2, 10_002));
+      for (const s of data.symbols) {
+        const s0 = Math.max(1, s.startLine);
+        const s1 = Math.min(lensDepthByLine.length - 1, s.endLine);
+        for (let ln = s0; ln <= s1; ln++) {
+          if (lensDepthByLine[ln] < 3) {
+            lensDepthByLine[ln]++;
+          }
+        }
+      }
+    }
 
     for (let tileY = 0; tileY < height; tileY += tileCssH) {
       const tileH = Math.min(tileCssH, height - tileY);
       const tileEnd = tileY + tileH;
+      if (isTallCard && (tileEnd < sliceMinY || tileY > sliceMaxY)) {
+        continue;
+      }
       const offscreen = document.createElement('canvas');
       offscreen.width = Math.round(width * dpr);
       offscreen.height = Math.max(1, Math.round(tileH * dpr));
@@ -3355,27 +3853,33 @@ export class BlackboxCanvas {
             ctx.fillText(vr.diffKind === 'del' ? `-${lineNo}` : String(lineNo), GUTTER_X - 8, y);
           }
 
-          if (this.showLenses) {
-            const covering = data.symbols.filter(
-              (s) => lineNo >= s.startLine && lineNo <= s.endLine
-            );
-            if (covering.length > 0) {
+          if (lensDepthByLine && lineNo < lensDepthByLine.length) {
+            const depth = lensDepthByLine[lineNo];
+            if (depth > 0) {
               const bracketColors = pal.lensColors;
-              for (let b = 0; b < Math.min(3, covering.length); b++) {
+              ctx.globalAlpha = 0.55;
+              for (let b = 0; b < depth; b++) {
                 ctx.fillStyle = bracketColors[b];
-                ctx.globalAlpha = 0.55;
                 ctx.fillRect(GUTTER_X + 2 + b * 3, y - 1.5, 1.5, CARD_LINE_HEIGHT);
-                ctx.globalAlpha = 1;
               }
+              ctx.globalAlpha = 1;
             }
           }
 
           ctx.textAlign = 'left';
+          const monoCharW = ctx.measureText('M').width;
           let x = codeStartX;
           for (const tok of tokenizeLine(vr.text, data.file.language, this.theme)) {
             ctx.fillStyle = tok.color;
             ctx.fillText(tok.text, x, y);
-            x += ctx.measureText(tok.text).width;
+            let isAscii = true;
+            for (let ci = 0; ci < tok.text.length; ci++) {
+              if (tok.text.charCodeAt(ci) > 127) {
+                isAscii = false;
+                break;
+              }
+            }
+            x += isAscii ? tok.text.length * monoCharW : ctx.measureText(tok.text).width;
           }
         }
 
@@ -3467,7 +3971,7 @@ export class BlackboxCanvas {
       }
 
       ctx.restore();
-      tiles.push({ texture: Texture.from(offscreen), y: tileY, height: tileH });
+      tiles.push({ texture: Texture.from(offscreen), canvas: offscreen, y: tileY, height: tileH });
     }
 
     return {
@@ -3554,7 +4058,6 @@ export class BlackboxCanvas {
                     ? pal.cycleNum
                     : null;
 
-    this.setCardCache(view, false);
     border.clear();
     // Prominent role-colored top accent bar inset inside the rounded card corners
     const barInset = CARD_RADIUS - 2;
@@ -3586,34 +4089,89 @@ export class BlackboxCanvas {
     view.container.alpha = dimmed ? 0.18 : 1;
   }
 
-  private applyHighlightState(): void {
+  private applyHighlightState(forceAll = false): void {
     const hasTrace = this.tracedPaths.size > 0;
     const anchor = this.focusedNeighborPath ?? this.hoveredPath;
     const hasSearch = this.searchQuery.length > 0;
     const hasFilter = this.activeFilter !== 'none' || this.languageFilter !== null;
+    const hasGlobalMode = hasSearch || hasTrace || hasFilter || this.prOverlayActive;
 
-    for (const view of this.nodeViews) {
-      const path = view.node.data.file.relativePath;
-      // Search always gives visible feedback even when trace/filter/hover is active
-      if (hasSearch) {
-        const match = this.matchesSearch(view.node.data);
-        this.drawBorder(view, match, !match, false);
-      } else if (hasTrace) {
-        const inTrace = this.tracedPaths.has(path);
-        this.drawBorder(view, inTrace, !inTrace, inTrace);
-      } else if (hasFilter) {
-        const matched = this.matchesActiveFilter(view.node.data);
-        this.drawBorder(view, matched, !matched, false);
-      } else if (this.prOverlayActive) {
-        const touched = this.prChangedFiles.has(path) || this.prBlastFiles.has(path);
-        this.drawBorder(view, touched, !touched, this.prChangedFiles.has(path));
-      } else if (anchor) {
-        const connected = this.isConnectedTo(anchor, path);
-        this.drawBorder(view, connected, !connected, false);
-      } else {
-        this.drawBorder(view, false, false, false);
+    if (forceAll || hasGlobalMode) {
+      const nextHighlighted = new Set<string>();
+      for (const view of this.nodeViews) {
+        const path = view.node.data.file.relativePath;
+        if (hasSearch) {
+          const match = this.matchesSearch(view.node.data);
+          this.drawBorder(view, match, !match, false);
+          if (match) nextHighlighted.add(path);
+        } else if (hasTrace) {
+          const inTrace = this.tracedPaths.has(path);
+          this.drawBorder(view, inTrace, !inTrace, inTrace);
+          if (inTrace) nextHighlighted.add(path);
+        } else if (hasFilter) {
+          const matched = this.matchesActiveFilter(view.node.data);
+          this.drawBorder(view, matched, !matched, false);
+          if (matched) nextHighlighted.add(path);
+        } else if (this.prOverlayActive) {
+          const touched = this.prChangedFiles.has(path) || this.prBlastFiles.has(path);
+          this.drawBorder(view, touched, !touched, this.prChangedFiles.has(path));
+          if (touched) nextHighlighted.add(path);
+        } else if (anchor) {
+          const connected = this.isConnectedTo(anchor, path);
+          this.drawBorder(view, connected, !connected, false);
+          if (connected) nextHighlighted.add(path);
+        } else {
+          this.drawBorder(view, false, false, false);
+        }
+      }
+      this.lastHighlightedPaths = nextHighlighted;
+      this.staticShadowsDirty = true;
+      this.requestRender();
+      return;
+    }
+
+    // Incremental hover/unhover path: touch only previously & newly affected nodes
+    const wasDimming = this.lastHighlightedPaths.size > 0;
+    const nowDimming = anchor !== null;
+
+    if (wasDimming !== nowDimming) {
+      // Switching between normal <-> dimmed needs one full pass
+      const nextSet = new Set<string>();
+      for (const view of this.nodeViews) {
+        const path = view.node.data.file.relativePath;
+        if (anchor) {
+          const connected = this.isConnectedTo(anchor, path);
+          this.drawBorder(view, connected, !connected, false);
+          if (connected) nextSet.add(path);
+        } else {
+          this.drawBorder(view, false, false, false);
+        }
+      }
+      this.lastHighlightedPaths = nextSet;
+    } else if (anchor) {
+      const nextSet = new Set<string>([anchor]);
+      const neighbors = this.neighborsByPath.get(anchor);
+      if (neighbors) {
+        for (const nb of neighbors) {
+          nextSet.add(nb);
+        }
+      }
+      const affected = new Set<string>([...this.lastHighlightedPaths, ...nextSet]);
+      for (const p of affected) {
+        const view = this.nodeViewByPath.get(p);
+        if (view) {
+          const connected = nextSet.has(p);
+          this.drawBorder(view, connected, !connected, false);
+        }
+      }
+      this.lastHighlightedPaths = nextSet;
+    } else if (this.selectedPath) {
+      const sv = this.nodeViewByPath.get(this.selectedPath);
+      if (sv) {
+        this.drawBorder(sv, false, false, false);
       }
     }
+    this.requestRender();
   }
 
   private edgeEndpoints(edge: GraphEdge, src: LayoutNode, dst: LayoutNode) {
@@ -3666,8 +4224,129 @@ export class BlackboxCanvas {
     return { x1, y1: srcY, cx1, cy1: srcY, cx2, cy2: dstY, x2, y2: dstY };
   }
 
-  private redrawEdges(): void {
+  private drawSingleEdge(
+    targetLayer: Graphics,
+    edge: GraphEdge,
+    src: LayoutNode,
+    dst: LayoutNode,
+    color: number,
+    width: number,
+    alpha: number,
+    isElevated: boolean
+  ) {
+    const pal = getCanvasPalette(this.theme);
+    const isRule = edge.isRuleViolation === true;
+    const isCochange = edge.kind === 'cochange';
+    const isAsync = edge.kind === 'asyncEvent';
+    const ep = this.edgeEndpoints(edge, src, dst);
+
+    // Non-hue cue for colorblind accessibility: dashed curve on cycle/backwards/rule/cochange/async edges
+    if (edge.isCycleEdge || edge.isBackwardsEdge || isRule || isCochange || isAsync) {
+      const steps = 20;
+      for (let i = 0; i < steps; i += 2) {
+        const p0 = evalCubicBezier(i / steps, ep.x1, ep.y1, ep.cx1, ep.cy1, ep.cx2, ep.cy2, ep.x2, ep.y2);
+        const p1 = evalCubicBezier(Math.min(1, (i + 1.2) / steps), ep.x1, ep.y1, ep.cx1, ep.cy1, ep.cx2, ep.cy2, ep.x2, ep.y2);
+        targetLayer.moveTo(p0.x, p0.y);
+        targetLayer.lineTo(p1.x, p1.y);
+      }
+      targetLayer.stroke({ color, width, alpha });
+    } else {
+      targetLayer.moveTo(ep.x1, ep.y1);
+      targetLayer.bezierCurveTo(ep.cx1, ep.cy1, ep.cx2, ep.cy2, ep.x2, ep.y2);
+      targetLayer.stroke({ color, width, alpha });
+    }
+
+    targetLayer.circle(ep.x1, ep.y1, 2.5);
+    targetLayer.fill({ color: pal.edgeOriginFillNum, alpha });
+    targetLayer.stroke({ color, width: 1.1, alpha });
+
+    // Directional arrowhead pointing into destination card
+    const tip = { x: ep.x2, y: ep.y2 };
+    const prev = evalCubicBezier(0.94, ep.x1, ep.y1, ep.cx1, ep.cy1, ep.cx2, ep.cy2, ep.x2, ep.y2);
+    const angle = Math.atan2(tip.y - prev.y, tip.x - prev.x);
+    const ah = isElevated ? 6.5 : 5;
+    targetLayer.moveTo(tip.x, tip.y);
+    targetLayer.lineTo(tip.x - Math.cos(angle - 0.45) * ah, tip.y - Math.sin(angle - 0.45) * ah);
+    targetLayer.lineTo(tip.x - Math.cos(angle + 0.45) * ah, tip.y - Math.sin(angle + 0.45) * ah);
+    targetLayer.closePath();
+    targetLayer.fill({ color, alpha });
+
+    return ep;
+  }
+
+  private rebuildStaticEdges(): void {
+    this.staticEdgesDirty = false;
     this.edgeLayer.clear();
+    if (!this.layout || !this.showEdges) {
+      return;
+    }
+    const pal = getCanvasPalette(this.theme);
+    const hasTrace = this.tracedPaths.size > 0;
+    const focusOnly = (this.edgeMode === 'focus' || this.layoutMode === 'treemap') && !hasTrace;
+    if (focusOnly || hasTrace) {
+      // Trace and focus-only modes render solely on activeEdgeLayer
+      return;
+    }
+
+    const totalEdges = this.layout.edges.length;
+    const baseOpacity =
+      totalEdges <= 40 ? 0.52 : totalEdges <= 100 ? 0.4 : totalEdges <= 180 ? 0.3 : 0.24;
+
+    for (const edge of this.layout.edges) {
+      const src = this.layout.nodeByPath.get(edge.source);
+      const dst = this.layout.nodeByPath.get(edge.target);
+      if (!src || !dst) {
+        continue;
+      }
+      const isRoute = edge.kind === 'routeCall';
+      const isCochange = edge.kind === 'cochange';
+      const isAsync = edge.kind === 'asyncEvent';
+      const isDb = edge.kind === 'dbAccess';
+      const isRule = edge.isRuleViolation === true;
+
+      const color = isRule
+        ? pal.negativeNum
+        : edge.isCycleEdge
+          ? pal.cycleNum
+          : edge.isBackwardsEdge
+            ? pal.backwardsNum
+            : isCochange
+              ? pal.warningNum
+              : isDb
+                ? pal.incomingNum
+                : isAsync
+                  ? pal.accentNum
+                  : isRoute
+                    ? pal.routeNum
+                    : pal.edgeRestNum;
+      const alpha = isRule
+        ? Math.max(0.75, baseOpacity + 0.35)
+        : edge.isCycleEdge
+          ? Math.max(0.58, baseOpacity + 0.25)
+          : edge.isBackwardsEdge
+            ? Math.max(0.55, baseOpacity + 0.22)
+            : isCochange || isAsync
+              ? Math.max(0.48, baseOpacity + 0.12)
+              : isDb
+                ? Math.max(0.52, baseOpacity + 0.16)
+                : isRoute
+                  ? Math.max(0.52, baseOpacity + 0.16)
+                  : baseOpacity;
+      const width = isRule
+        ? 2.0
+        : edge.isCycleEdge || edge.isBackwardsEdge
+          ? 1.7
+          : isCochange || isAsync || isDb
+            ? 1.4
+            : isRoute
+              ? 1.5
+              : 1.1;
+
+      this.drawSingleEdge(this.edgeLayer, edge, src, dst, color, width, alpha, false);
+    }
+  }
+
+  private redrawEdges(): void {
     this.activeEdgeLayer.clear();
     this.redrawLspEdges();
     if (!this.layout) {
@@ -3675,188 +4354,88 @@ export class BlackboxCanvas {
       return;
     }
 
+    if (this.staticEdgesDirty) {
+      this.rebuildStaticEdges();
+    }
+
     const pal = getCanvasPalette(this.theme);
     const hasTrace = this.tracedPaths.size > 0;
     const anchor = this.focusedNeighborPath ?? this.hoveredPath ?? this.selectedPath;
-    // In Map (Treemap) view, keep tiles clean by only showing edges when hovering, selecting, or tracing
-    const focusOnly = (this.edgeMode === 'focus' || this.layoutMode === 'treemap') && !hasTrace;
-    const totalEdges = this.layout.edges.length;
-    const baseOpacity =
-      totalEdges <= 40 ? 0.52 : totalEdges <= 100 ? 0.4 : totalEdges <= 180 ? 0.3 : 0.24;
-
-    const viewW = this.host.clientWidth || 800;
-    const viewH = this.host.clientHeight || 600;
-    const margin = 220 / Math.max(0.1, this.zoom);
-    const viewMinX = -this.world.position.x / this.zoom - margin;
-    const viewMinY = -this.world.position.y / this.zoom - margin;
-    const viewMaxX = (viewW - this.world.position.x) / this.zoom + margin;
-    const viewMaxY = (viewH - this.world.position.y) / this.zoom + margin;
     let matchedPill: EdgePillInfo | null = null;
 
-    // Hoist loop-invariant check out of edge loop (fixes O(E²) -> O(E))
-    const isolateSingleLine =
-      this.showEdges &&
-      !hasTrace &&
-      this.hoveredPath !== null &&
-      this.hoveredLine !== null &&
-      this.layout.edges.some(
-        (e) => e.source === this.hoveredPath && e.line === this.hoveredLine
-      );
-
     if (this.showEdges) {
-      for (const edge of this.layout.edges) {
-        const src = this.layout.nodeByPath.get(edge.source);
-        const dst = this.layout.nodeByPath.get(edge.target);
-        if (!src || !dst) {
-          continue;
-        }
-
-        const isRoute = edge.kind === 'routeCall';
-        const isCochange = edge.kind === 'cochange';
-        const isAsync = edge.kind === 'asyncEvent';
-        const isDb = edge.kind === 'dbAccess';
-        const isRule = edge.isRuleViolation === true;
-        const inTrace =
-          hasTrace && this.tracedPaths.has(edge.source) && this.tracedPaths.has(edge.target);
-
-        if (!inTrace) {
-          // Cull by edge bounding box so wires crossing the viewport stay visible
-          const boxMinX = Math.min(src.x, dst.x);
-          const boxMaxX = Math.max(src.x + src.width, dst.x + dst.width);
-          const boxMinY = Math.min(src.y, dst.y);
-          const boxMaxY = Math.max(src.y + src.height, dst.y + dst.height);
-          if (boxMaxX < viewMinX || boxMinX > viewMaxX || boxMaxY < viewMinY || boxMinY > viewMaxY) {
+      if (hasTrace) {
+        this.edgeLayer.alpha = 0;
+        for (const edge of this.layout.edges) {
+          if (!this.tracedPaths.has(edge.source) || !this.tracedPaths.has(edge.target)) {
             continue;
           }
+          const src = this.layout.nodeByPath.get(edge.source);
+          const dst = this.layout.nodeByPath.get(edge.target);
+          if (!src || !dst) {
+            continue;
+          }
+          const isRoute = edge.kind === 'routeCall';
+          const color =
+            this.traceMode === 'blast' ? pal.blastNum : isRoute ? pal.routeNum : pal.accentNum;
+          const width = isRoute ? 2.4 : 1.9;
+          this.drawSingleEdge(this.activeEdgeLayer, edge, src, dst, color, width, 0.95, true);
         }
-
-        const isAnchorActive =
-          !hasTrace && anchor !== null && (edge.source === anchor || edge.target === anchor);
-        if (focusOnly && !isAnchorActive) {
-          continue;
-        }
-        const lineMatch =
-          !hasTrace &&
+      } else {
+        const hoverEdges =
+          this.hoveredPath !== null ? this.edgesByPath.get(this.hoveredPath) : undefined;
+        const isolateSingleLine =
           this.hoveredPath !== null &&
           this.hoveredLine !== null &&
-          edge.source === this.hoveredPath &&
-          edge.line === this.hoveredLine;
+          (hoverEdges?.some((e) => e.source === this.hoveredPath && e.line === this.hoveredLine) ??
+            false);
 
-        let color = isRule
-          ? pal.negativeNum
-          : edge.isCycleEdge
-            ? pal.cycleNum
-            : edge.isBackwardsEdge
-              ? pal.backwardsNum
-              : isCochange
-                ? pal.warningNum
-                : isDb
-                  ? pal.incomingNum
-                  : isAsync
-                    ? pal.accentNum
-                    : isRoute
-                      ? pal.routeNum
-                      : pal.edgeRestNum;
-        let alpha = isRule
-          ? Math.max(0.75, baseOpacity + 0.35)
-          : edge.isCycleEdge
-            ? Math.max(0.58, baseOpacity + 0.25)
-            : edge.isBackwardsEdge
-              ? Math.max(0.55, baseOpacity + 0.22)
-              : isCochange || isAsync
-                ? Math.max(0.48, baseOpacity + 0.12)
-                : isDb
-                  ? Math.max(0.52, baseOpacity + 0.16)
-                  : isRoute
-                    ? Math.max(0.52, baseOpacity + 0.16)
-                    : baseOpacity;
-        let width = isRule
-          ? 2.0
-          : edge.isCycleEdge || edge.isBackwardsEdge
-            ? 1.7
-            : isCochange || isAsync || isDb
-              ? 1.4
-              : isRoute
-                ? 1.5
-                : 1.1;
-
-        if (hasTrace) {
-          if (inTrace) {
-            color =
-              this.traceMode === 'blast' ? pal.blastNum : isRoute ? pal.routeNum : pal.accentNum;
-            alpha = 0.95;
-            width = isRoute ? 2.4 : 1.9;
-          } else {
-            continue;
-          }
-        } else if (isolateSingleLine) {
-          if (lineMatch) {
-            color = isRoute ? pal.routeNum : pal.accentNum;
-            alpha = 1;
-            width = 2.4;
-          } else {
-            alpha = 0.12;
+        if (isolateSingleLine && this.hoveredPath !== null && this.hoveredLine !== null) {
+          // Single GPU alpha dim for background edges + draw only matching line edges
+          this.edgeLayer.alpha = 0.14;
+          for (const edge of hoverEdges!) {
+            if (edge.source !== this.hoveredPath || edge.line !== this.hoveredLine) {
+              continue;
+            }
+            const src = this.layout.nodeByPath.get(edge.source);
+            const dst = this.layout.nodeByPath.get(edge.target);
+            if (!src || !dst) {
+              continue;
+            }
+            const isRoute = edge.kind === 'routeCall';
+            const color = isRoute ? pal.routeNum : pal.accentNum;
+            const ep = this.drawSingleEdge(this.activeEdgeLayer, edge, src, dst, color, 2.4, 1, true);
+            const mid = evalCubicBezier(0.5, ep.x1, ep.y1, ep.cx1, ep.cy1, ep.cx2, ep.cy2, ep.x2, ep.y2);
+            matchedPill = {
+              label: edge.label,
+              x: mid.x * this.zoom + this.world.position.x,
+              y: mid.y * this.zoom + this.world.position.y,
+              variant: isRoute ? 'route' : 'default',
+            };
           }
         } else if (anchor !== null) {
-          if (isAnchorActive) {
-            // Direction-coded hover edges: violet for incoming callers, cyan for outgoing dependencies
-            color = isRoute
+          this.edgeLayer.alpha = 0.14;
+          const anchorEdges = this.edgesByPath.get(anchor) ?? [];
+          for (const edge of anchorEdges) {
+            const src = this.layout.nodeByPath.get(edge.source);
+            const dst = this.layout.nodeByPath.get(edge.target);
+            if (!src || !dst) {
+              continue;
+            }
+            const isRoute = edge.kind === 'routeCall';
+            const color = isRoute
               ? pal.routeNum
               : edge.target === anchor
                 ? pal.incomingNum
                 : pal.accentNum;
-            alpha = 0.95;
-            width = 1.65;
-          } else {
-            alpha = 0.12;
+            this.drawSingleEdge(this.activeEdgeLayer, edge, src, dst, color, 1.65, 0.95, true);
           }
-        }
-
-        const ep = this.edgeEndpoints(edge, src, dst);
-        const isElevated = inTrace || lineMatch || isAnchorActive;
-        const targetLayer = isElevated ? this.activeEdgeLayer : this.edgeLayer;
-
-        // Non-hue cue for colorblind accessibility: dashed curve on cycle/backwards/rule/cochange/async edges
-        if (edge.isCycleEdge || edge.isBackwardsEdge || isRule || isCochange || isAsync) {
-          const steps = 20;
-          for (let i = 0; i < steps; i += 2) {
-            const p0 = evalCubicBezier(i / steps, ep.x1, ep.y1, ep.cx1, ep.cy1, ep.cx2, ep.cy2, ep.x2, ep.y2);
-            const p1 = evalCubicBezier(Math.min(1, (i + 1.2) / steps), ep.x1, ep.y1, ep.cx1, ep.cy1, ep.cx2, ep.cy2, ep.x2, ep.y2);
-            targetLayer.moveTo(p0.x, p0.y);
-            targetLayer.lineTo(p1.x, p1.y);
-          }
-          targetLayer.stroke({ color, width, alpha });
         } else {
-          targetLayer.moveTo(ep.x1, ep.y1);
-          targetLayer.bezierCurveTo(ep.cx1, ep.cy1, ep.cx2, ep.cy2, ep.x2, ep.y2);
-          targetLayer.stroke({ color, width, alpha });
-        }
-
-        targetLayer.circle(ep.x1, ep.y1, 2.5);
-        targetLayer.fill({ color: pal.edgeOriginFillNum, alpha });
-        targetLayer.stroke({ color, width: 1.1, alpha });
-
-        // Directional arrowhead pointing into destination card
-        const tip = { x: ep.x2, y: ep.y2 };
-        const prev = evalCubicBezier(0.94, ep.x1, ep.y1, ep.cx1, ep.cy1, ep.cx2, ep.cy2, ep.x2, ep.y2);
-        const angle = Math.atan2(tip.y - prev.y, tip.x - prev.x);
-        const ah = isElevated ? 6.5 : 5;
-        targetLayer.moveTo(tip.x, tip.y);
-        targetLayer.lineTo(tip.x - Math.cos(angle - 0.45) * ah, tip.y - Math.sin(angle - 0.45) * ah);
-        targetLayer.lineTo(tip.x - Math.cos(angle + 0.45) * ah, tip.y - Math.sin(angle + 0.45) * ah);
-        targetLayer.closePath();
-        targetLayer.fill({ color, alpha });
-
-        if (lineMatch) {
-          const mid = evalCubicBezier(0.5, ep.x1, ep.y1, ep.cx1, ep.cy1, ep.cx2, ep.cy2, ep.x2, ep.y2);
-          matchedPill = {
-            label: edge.label,
-            x: mid.x * this.zoom + this.world.position.x,
-            y: mid.y * this.zoom + this.world.position.y,
-            variant: isRoute ? 'route' : 'default',
-          };
+          this.edgeLayer.alpha = 1;
         }
       }
+    } else {
+      this.edgeLayer.alpha = 0;
     }
 
     if (!matchedPill && this.hoveredPath && this.hoveredLine !== null) {
@@ -3879,15 +4458,18 @@ export class BlackboxCanvas {
     }
 
     this.callbacks.onEdgePill?.(matchedPill);
+    this.requestRender();
   }
 
   private tickPulses(): void {
-    const hasTraceAnim = this.tracedPaths.size > 0 && this.showEdges;
+    const hasTraceAnim = this.tracedPaths.size > 0 && this.showEdges && !this.prefersReducedMotion;
     if (!this.layout || (!hasTraceAnim && this.activePulses.size === 0)) {
       if (this.pulseLayerDirty) {
         this.pulseLayer.clear();
         this.pulseLayerDirty = false;
+        this.requestRender();
       }
+      this.updateTickerState();
       return;
     }
     this.pulseLayerDirty = true;
@@ -4050,9 +4632,19 @@ export class BlackboxCanvas {
               24,
               Math.min(CARD_WRAP_CHARS, Math.floor((nv.node.width - codeStartX - 14) / 6.2))
             );
-            let totalVisualRows = 0;
-            for (const line of nv.node.data.previewLines) {
-              totalVisualRows += wrapCodeLine(line, wrapChars).length;
+            let totalVisualRows = nv.cachedTotalVisualRows;
+            if (
+              totalVisualRows === null ||
+              nv.cachedTotalVisualWrapChars !== wrapChars ||
+              nv.cachedTotalVisualDiffRef !== this.diffRowsByFile.get(this.hoveredPath)
+            ) {
+              totalVisualRows = 0;
+              for (const line of nv.node.data.previewLines) {
+                totalVisualRows += wrapCodeLine(line, wrapChars).length;
+              }
+              nv.cachedTotalVisualRows = totalVisualRows;
+              nv.cachedTotalVisualWrapChars = wrapChars;
+              nv.cachedTotalVisualDiffRef = this.diffRowsByFile.get(this.hoveredPath);
             }
             const maxVisibleRows = Math.max(
               1,
@@ -4069,7 +4661,7 @@ export class BlackboxCanvas {
                 const next = Math.max(0, Math.min(maxOffset, prev + deltaRows));
                 if (next !== prev) {
                   this.scrollOffsets.set(this.hoveredPath, next);
-                  this.rebakeSingleNode(this.hoveredPath);
+                  this.rebakeSingleNode(this.hoveredPath, true);
                   this.drawHoverLine(nv, this.hoveredLine);
                   this.redrawEdges();
                 }
@@ -4082,17 +4674,35 @@ export class BlackboxCanvas {
         this.cancelCameraAnimation();
         this.savedCamera = null;
 
-        // Trackpad two-finger pan vs pinch-to-zoom heuristic
-        const isTrackpadPan =
+        // Trackpad two-finger pan vs mouse-wheel zoom with short gesture lock so vertical
+        // macOS trackpad scrolls never flip into accidental zoom mid-gesture.
+        const now = performance.now();
+        const isPixelMode = e.deltaMode === 0;
+        const looksLikeTrackpad =
           !e.ctrlKey &&
-          (this.navMode === 'trackpad' ||
-            (this.navMode === 'auto' && Math.abs(e.deltaX) > 0));
+          isPixelMode &&
+          (Math.abs(e.deltaX) > 0 || (Math.abs(e.deltaY) > 0 && Math.abs(e.deltaY) < 40 && !Number.isInteger(e.deltaY)));
+        let isTrackpadPan = false;
+        if (!e.ctrlKey) {
+          if (this.navMode === 'trackpad') {
+            isTrackpadPan = true;
+          } else if (this.navMode === 'auto') {
+            if (now < this.wheelGestureUntil) {
+              isTrackpadPan = this.wheelGestureIsTrackpad;
+            } else {
+              isTrackpadPan = looksLikeTrackpad;
+              this.wheelGestureIsTrackpad = isTrackpadPan;
+            }
+            this.wheelGestureUntil = now + 140;
+          }
+        }
         if (isTrackpadPan) {
           this.world.position.set(
             this.world.position.x - e.deltaX,
             this.world.position.y - e.deltaY
           );
           this.callbacks.onHoverLeave?.();
+          this.updateDotGrid();
           this.scheduleCull();
           return;
         }
@@ -4101,22 +4711,56 @@ export class BlackboxCanvas {
         const cursorX = e.clientX - rect.left;
         const cursorY = e.clientY - rect.top;
 
-        const worldBeforeX = (cursorX - this.world.position.x) / this.zoom;
-        const worldBeforeY = (cursorY - this.world.position.y) / this.zoom;
-
         // Smooth proportional exponential zoom (gentle on trackpads and mice)
         const clampedDelta = Math.max(-100, Math.min(100, e.deltaY));
-        const sensitivity = e.ctrlKey ? 0.006 : 0.0016;
+        const sensitivity = e.ctrlKey ? 0.006 : 0.0018;
         const factor = Math.exp(-clampedDelta * sensitivity);
-        const nextZoom = Math.max(this.getMinZoom(), Math.min(this.maxZoom, this.zoom * factor));
 
-        this.zoom = nextZoom;
-        this.world.scale.set(this.zoom);
-        this.world.position.set(
-          cursorX - worldBeforeX * this.zoom,
-          cursorY - worldBeforeY * this.zoom
-        );
-        this.updateLodTier();
+        if (e.ctrlKey) {
+          // Trackpad pinch-zoom stays 1:1 instant
+          const worldBeforeX = (cursorX - this.world.position.x) / this.zoom;
+          const worldBeforeY = (cursorY - this.world.position.y) / this.zoom;
+          const nextZoom = Math.max(this.getMinZoom(), Math.min(this.maxZoom, this.zoom * factor));
+          this.zoom = nextZoom;
+          this.world.scale.set(this.zoom);
+          this.world.position.set(
+            cursorX - worldBeforeX * this.zoom,
+            cursorY - worldBeforeY * this.zoom
+          );
+          this.updateLodTier();
+        } else {
+          // Light smoothing for discrete mouse-wheel zoom steps
+          const baseZoom = this.wheelZoomTarget ? this.wheelZoomTarget.zoom : this.zoom;
+          const nextZoom = Math.max(this.getMinZoom(), Math.min(this.maxZoom, baseZoom * factor));
+          this.wheelZoomTarget = { cursorX, cursorY, zoom: nextZoom };
+          if (this.wheelZoomRafId === null) {
+            const stepZoom = () => {
+              const target = this.wheelZoomTarget;
+              if (!target) {
+                this.wheelZoomRafId = null;
+                return;
+              }
+              const diff = target.zoom - this.zoom;
+              const worldBeforeX = (target.cursorX - this.world.position.x) / this.zoom;
+              const worldBeforeY = (target.cursorY - this.world.position.y) / this.zoom;
+              if (Math.abs(diff) < 0.0015 * target.zoom) {
+                this.zoom = target.zoom;
+                this.wheelZoomTarget = null;
+                this.wheelZoomRafId = null;
+              } else {
+                this.zoom += diff * 0.35;
+                this.wheelZoomRafId = requestAnimationFrame(stepZoom);
+              }
+              this.world.scale.set(this.zoom);
+              this.world.position.set(
+                target.cursorX - worldBeforeX * this.zoom,
+                target.cursorY - worldBeforeY * this.zoom
+              );
+              this.updateLodTier();
+            };
+            this.wheelZoomRafId = requestAnimationFrame(stepZoom);
+          }
+        }
       },
       { passive: false }
     );
@@ -4145,11 +4789,43 @@ export class BlackboxCanvas {
         if (Math.hypot(screenDx, screenDy) > 4) {
           this.draggingNode.moved = true;
         }
-        const n = this.draggingNode.view.node;
-        n.x = this.draggingNode.origX + screenDx / this.zoom;
-        n.y = this.draggingNode.origY + screenDy / this.zoom;
-        this.draggingNode.view.container.position.set(n.x, n.y);
-        this.scheduleCull();
+        this.pendingNodeDragPos = {
+          x: this.draggingNode.origX + screenDx / this.zoom,
+          y: this.draggingNode.origY + screenDy / this.zoom,
+        };
+        if (this.panRafId === null) {
+          this.panRafId = requestAnimationFrame(() => {
+            this.panRafId = null;
+            if (this.draggingNode && this.pendingNodeDragPos) {
+              const n = this.draggingNode.view.node;
+              n.x = this.pendingNodeDragPos.x;
+              n.y = this.pendingNodeDragPos.y;
+              this.draggingNode.view.container.position.set(n.x, n.y);
+              this.pendingNodeDragPos = null;
+              // Fast drag: redraw only edges attached to the dragged card
+              this.activeEdgeLayer.clear();
+              const connected = this.edgesByPath.get(n.data.file.relativePath) ?? [];
+              const pal = getCanvasPalette(this.theme);
+              for (const edge of connected) {
+                const src = this.layout?.nodeByPath.get(edge.source);
+                const dst = this.layout?.nodeByPath.get(edge.target);
+                if (src && dst) {
+                  this.drawSingleEdge(
+                    this.activeEdgeLayer,
+                    edge,
+                    src,
+                    dst,
+                    edge.kind === 'routeCall' ? pal.routeNum : pal.accentNum,
+                    1.6,
+                    0.95,
+                    true
+                  );
+                }
+              }
+              this.requestRender();
+            }
+          });
+        }
         return;
       }
       if (!pointerDown) {
@@ -4161,25 +4837,42 @@ export class BlackboxCanvas {
       const dx = e.clientX - this.dragStartX;
       const dy = e.clientY - this.dragStartY;
       movedDistance = Math.hypot(dx, dy);
-      if (movedDistance > 4) {
+      if (movedDistance > 4 && !this.isDragging) {
         this.isDragging = true;
+        this.nodeLayer.eventMode = 'none';
         this.cancelCameraAnimation();
         this.savedCamera = null;
         this.callbacks.onHoverLeave?.();
       }
-      this.world.position.set(this.worldStartX + dx, this.worldStartY + dy);
-      this.scheduleCull();
+      this.pendingPanWorld = { x: this.worldStartX + dx, y: this.worldStartY + dy };
+      if (this.panRafId === null) {
+        this.panRafId = requestAnimationFrame(() => {
+          this.panRafId = null;
+          if (this.pendingPanWorld) {
+            this.world.position.set(this.pendingPanWorld.x, this.pendingPanWorld.y);
+            this.pendingPanWorld = null;
+            this.updateDotGrid();
+            this.scheduleCull();
+          }
+        });
+      }
     };
 
     const onUp = () => {
       const wasBackgroundClick = pointerDown && movedDistance <= 4 && !this.draggingNode;
       pointerDown = false;
+      this.nodeLayer.eventMode = 'auto';
       canvas.style.cursor = 'grab';
       if (this.draggingNode) {
         const moved = this.draggingNode.moved;
         if (moved) {
           this.movedCards = true;
+          this.rebuildSpatialGrid();
           this.recomputeLayoutBounds();
+          this.staticEdgesDirty = true;
+          this.staticShadowsDirty = true;
+          this.redrawEdges();
+          this.cullViewport();
           requestAnimationFrame(() => {
             this.draggingNode = null;
           });

@@ -38,6 +38,8 @@ export interface FileContentPayload {
 const MAX_QUICK_PEEK_BYTES = 2 * 1024 * 1024;
 const MAX_CONCURRENT_GIT_SHOW = 4;
 const MAX_SNAPSHOTS = 200;
+const MAX_SNAPSHOT_CACHE_BYTES = 8 * 1024 * 1024;
+const EDITOR_DIFF_DEBOUNCE_MS = 160;
 const STORM_WINDOW_MS = 400;
 const STORM_THRESHOLD = 20;
 const BINARY_EXTENSIONS = new Set([
@@ -70,8 +72,11 @@ export class DocumentSyncManager implements vscode.Disposable {
   private readonly postSaveSuppressUntil = new Map<string, number>();
   private readonly fileQueues = new Map<string, Promise<unknown>>();
   private readonly lastSnapshots = new Map<string, string>();
+  private lastSnapshotsBytes = 0;
   private readonly headBaselines = new Map<string, string | null>();
+  private headBaselinesBytes = 0;
   private readonly headBaselineInFlight = new Map<string, Promise<string | undefined>>();
+  private readonly editorDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly diskDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private watcher: vscode.FileSystemWatcher | undefined;
   private activeGitShows = 0;
@@ -81,28 +86,52 @@ export class DocumentSyncManager implements vscode.Disposable {
   private stormStaleTimer: ReturnType<typeof setTimeout> | undefined;
 
   private setSnapshot(rel: string, content: string): void {
-    if (this.lastSnapshots.has(rel)) {
+    const prev = this.lastSnapshots.get(rel);
+    if (prev !== undefined) {
+      this.lastSnapshotsBytes -= prev.length * 2;
       this.lastSnapshots.delete(rel);
     }
     this.lastSnapshots.set(rel, content);
-    while (this.lastSnapshots.size > MAX_SNAPSHOTS) {
+    this.lastSnapshotsBytes += content.length * 2;
+    while (
+      this.lastSnapshots.size > MAX_SNAPSHOTS ||
+      this.lastSnapshotsBytes > MAX_SNAPSHOT_CACHE_BYTES
+    ) {
       const oldest = this.lastSnapshots.keys().next().value;
       if (oldest === undefined) {
         break;
+      }
+      const oldVal = this.lastSnapshots.get(oldest);
+      if (oldVal !== undefined) {
+        this.lastSnapshotsBytes -= oldVal.length * 2;
       }
       this.lastSnapshots.delete(oldest);
     }
   }
 
   private setHeadBaseline(rel: string, content: string | null): void {
-    if (this.headBaselines.has(rel)) {
+    const prev = this.headBaselines.get(rel);
+    if (prev !== undefined) {
+      if (prev !== null) {
+        this.headBaselinesBytes -= prev.length * 2;
+      }
       this.headBaselines.delete(rel);
     }
     this.headBaselines.set(rel, content);
-    while (this.headBaselines.size > MAX_SNAPSHOTS) {
+    if (content !== null) {
+      this.headBaselinesBytes += content.length * 2;
+    }
+    while (
+      this.headBaselines.size > MAX_SNAPSHOTS ||
+      this.headBaselinesBytes > MAX_SNAPSHOT_CACHE_BYTES
+    ) {
       const oldest = this.headBaselines.keys().next().value;
       if (oldest === undefined) {
         break;
+      }
+      const oldVal = this.headBaselines.get(oldest);
+      if (oldVal !== undefined && oldVal !== null) {
+        this.headBaselinesBytes -= oldVal.length * 2;
       }
       this.headBaselines.delete(oldest);
     }
@@ -146,10 +175,16 @@ export class DocumentSyncManager implements vscode.Disposable {
     }
     this.rootPath = rootPath;
     this.lastSnapshots.clear();
+    this.lastSnapshotsBytes = 0;
     this.headBaselines.clear();
+    this.headBaselinesBytes = 0;
     this.headBaselineInFlight.clear();
     this.applyingInFlight.clear();
     this.postSaveSuppressUntil.clear();
+    for (const t of this.editorDebounceTimers.values()) {
+      clearTimeout(t);
+    }
+    this.editorDebounceTimers.clear();
     for (const t of this.diskDebounceTimers.values()) {
       clearTimeout(t);
     }
@@ -191,7 +226,11 @@ export class DocumentSyncManager implements vscode.Disposable {
       }
       const rel = toRelativePosix(this.rootPath, doc.uri.fsPath);
       if (rel && !doc.isDirty) {
-        this.lastSnapshots.delete(rel);
+        const old = this.lastSnapshots.get(rel);
+        if (old !== undefined) {
+          this.lastSnapshotsBytes = Math.max(0, this.lastSnapshotsBytes - old.length * 2);
+          this.lastSnapshots.delete(rel);
+        }
       }
     });
 
@@ -211,37 +250,51 @@ export class DocumentSyncManager implements vscode.Disposable {
         return;
       }
 
-      const nextContent = normalizeLf(event.document.getText());
-      const prevContent = this.lastSnapshots.get(rel);
-      this.setSnapshot(rel, nextContent);
-
-      if (prevContent !== undefined && hasImportChange(prevContent, nextContent)) {
-        this.emitStale(rel, 'edit');
+      const prevTimer = this.editorDebounceTimers.get(rel);
+      if (prevTimer) {
+        clearTimeout(prevTimer);
       }
+      const docRef = event.document;
+      this.editorDebounceTimers.set(
+        rel,
+        setTimeout(() => {
+          this.editorDebounceTimers.delete(rel);
+          if ((this.applyingInFlight.get(rel) ?? 0) > 0) {
+            return;
+          }
+          const nextContent = normalizeLf(docRef.getText());
+          const prevContent = this.lastSnapshots.get(rel);
+          this.setSnapshot(rel, nextContent);
 
-      if (this.headBaselines.has(rel)) {
-        const baseline = this.headBaselines.get(rel) ?? prevContent;
-        if (baseline === undefined) {
-          this.emitLiveEdit(rel, 0, 0, [], 'editor', nextContent);
-          return;
-        }
-        const diff = computeLineDiff(baseline, nextContent);
-        this.emitLiveEdit(rel, diff.addedLines, diff.removedLines, diff.changedLines, 'editor', nextContent, diff.diffRows);
-        return;
-      }
+          if (prevContent !== undefined && hasImportChange(prevContent, nextContent)) {
+            this.emitStale(rel, 'edit');
+          }
 
-      void this.getOrLoadHeadBaseline(rel, prevContent).then((baseline) => {
-        // Skip stale async result if a newer edit has already arrived
-        if (this.lastSnapshots.get(rel) !== nextContent) {
-          return;
-        }
-        if (baseline === undefined) {
-          this.emitLiveEdit(rel, 0, 0, [], 'editor', nextContent);
-          return;
-        }
-        const diff = computeLineDiff(baseline, nextContent);
-        this.emitLiveEdit(rel, diff.addedLines, diff.removedLines, diff.changedLines, 'editor', nextContent, diff.diffRows);
-      });
+          if (this.headBaselines.has(rel)) {
+            const baseline = this.headBaselines.get(rel) ?? prevContent;
+            if (baseline === undefined) {
+              this.emitLiveEdit(rel, 0, 0, [], 'editor', nextContent);
+              return;
+            }
+            const diff = computeLineDiff(baseline, nextContent);
+            this.emitLiveEdit(rel, diff.addedLines, diff.removedLines, diff.changedLines, 'editor', nextContent, diff.diffRows);
+            return;
+          }
+
+          void this.getOrLoadHeadBaseline(rel, prevContent).then((baseline) => {
+            // Skip stale async result if a newer edit has already arrived
+            if (this.lastSnapshots.get(rel) !== nextContent) {
+              return;
+            }
+            if (baseline === undefined) {
+              this.emitLiveEdit(rel, 0, 0, [], 'editor', nextContent);
+              return;
+            }
+            const diff = computeLineDiff(baseline, nextContent);
+            this.emitLiveEdit(rel, diff.addedLines, diff.removedLines, diff.changedLines, 'editor', nextContent, diff.diffRows);
+          });
+        }, EDITOR_DIFF_DEBOUNCE_MS)
+      );
     });
 
     const docSave = vscode.workspace.onDidSaveTextDocument((doc) => {

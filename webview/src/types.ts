@@ -310,4 +310,5 @@ export type HostMessage =
   | { type: 'editor:active'; payload: { relativePath: string } }
   | { type: 'lsp:linksResult'; payload: LspLinksResult }
   | { type: 'canvas:restoreCamera' }
+  | { type: 'canvas:visibility'; payload: { visible: boolean } }
   | { type: 'engine:error'; payload: { message: string } };

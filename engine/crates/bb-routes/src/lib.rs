@@ -939,23 +939,33 @@ pub fn match_async_and_db_edges(files: &[(String, String, bool)]) -> Vec<GraphEd
     }
 
     // Link controllers/services/repositories to DB schema/migration files they reference
+    // Precompute lowercase needles once per table instead of 4 format!() allocations per (file × table).
     if !db_tables.is_empty() {
+        let needles: Vec<(&str, &Vec<(String, u32)>, String, String, String, String)> = db_tables
+            .iter()
+            .map(|(table, defs)| {
+                (
+                    table.as_str(),
+                    defs,
+                    format!("prisma.{table}."),
+                    format!("from {table}"),
+                    format!("into {table}"),
+                    format!("update {table}"),
+                )
+            })
+            .collect();
         for (rel, src, is_schema) in files {
             if *is_schema {
                 continue;
             }
             let lower = src.to_lowercase();
-            for (table, defs) in &db_tables {
-                let prisma_ref = format!("prisma.{table}.");
-                let sql_from = format!("from {table}");
-                let sql_into = format!("into {table}");
-                let sql_update = format!("update {table}");
-                if lower.contains(&prisma_ref)
-                    || lower.contains(&sql_from)
-                    || lower.contains(&sql_into)
-                    || lower.contains(&sql_update)
+            for (table, defs, prisma_ref, sql_from, sql_into, sql_update) in &needles {
+                if lower.contains(prisma_ref.as_str())
+                    || lower.contains(sql_from.as_str())
+                    || lower.contains(sql_into.as_str())
+                    || lower.contains(sql_update.as_str())
                 {
-                    for (def_path, def_line) in defs {
+                    for (def_path, def_line) in *defs {
                         if def_path != rel {
                             edges.push(GraphEdge {
                                 source: rel.clone(),
