@@ -53,7 +53,7 @@ export interface SymbolInfo {
   exported: boolean;
 }
 
-export type EdgeKind = 'import' | 'routeCall';
+export type EdgeKind = 'import' | 'routeCall' | 'cochange' | 'asyncEvent' | 'dbAccess';
 
 export interface GraphEdge {
   source: string;
@@ -65,6 +65,8 @@ export interface GraphEdge {
   isTypeOnly?: boolean;
   isCycleEdge: boolean;
   isBackwardsEdge?: boolean;
+  isRuleViolation?: boolean;
+  ruleViolation?: string | null;
 }
 
 export interface ScannedFile {
@@ -87,6 +89,9 @@ export interface GraphNode {
   incomingCount: number;
   inCycle: boolean;
   backwardsCount?: number;
+  ruleViolationCount?: number;
+  cochangeCount?: number;
+  hotspotScore?: number;
   isHub: boolean;
   isUnreferenced: boolean;
   churnCount: number;
@@ -99,6 +104,9 @@ export interface GraphStats {
   hiddenFiles: number;
   totalEdges: number;
   totalSymbols: number;
+  ruleViolations?: number;
+  cochangePairs?: number;
+  healthScore?: number;
   scanDurationMs: number;
   parseDurationMs: number;
 }
@@ -275,6 +283,11 @@ export type HostMessage =
   | { type: 'workspace:metadata'; payload: WorkspaceMetadata }
   | { type: 'runtime:status'; payload: RuntimeStatusPayload }
   | { type: 'runtime:request'; payload: RuntimeRequestEvent }
+  | {
+      type: 'agent:activity';
+      payload: { filePath: string; action: 'read' | 'edit' | 'retry'; isRuleFile: boolean; spanName?: string; timestamp: number };
+    }
+  | { type: 'pr:overlayResult'; payload: { baseRef: string; files: string[] } }
   | { type: 'mcp:status'; payload: RuntimeStatusPayload & { token?: string } }
   | { type: 'mcp:activity'; payload: { tool: string; detail: string; timestamp: number } }
   | { type: 'canvas:focusFile'; payload: { relativePath: string } }

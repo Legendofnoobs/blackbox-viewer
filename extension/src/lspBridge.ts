@@ -123,3 +123,57 @@ export async function resolveSymbolLinks(
 
   return { sourcePath: relativePath, sourceLine: line, symbolName, links };
 }
+
+export interface LspFallbackSymbol {
+  name: string;
+  kind: string;
+  startLine: number;
+  endLine: number;
+}
+
+/**
+ * Fallback symbol extraction via VS Code's active LSP server for languages
+ * without a bundled AST grammar.
+ */
+export async function executeDocumentSymbolFallback(
+  uri: vscode.Uri
+): Promise<LspFallbackSymbol[]> {
+  try {
+    const raw = await vscode.commands.executeCommand<
+      (vscode.DocumentSymbol | vscode.SymbolInformation)[]
+    >('vscode.executeDocumentSymbolProvider', uri);
+    if (!raw || raw.length === 0) {
+      return [];
+    }
+    const out: LspFallbackSymbol[] = [];
+    const visit = (item: vscode.DocumentSymbol | vscode.SymbolInformation) => {
+      if (out.length >= 120) {
+        return;
+      }
+      if ('children' in item) {
+        out.push({
+          name: item.name,
+          kind: vscode.SymbolKind[item.kind] ?? 'Symbol',
+          startLine: item.range.start.line + 1,
+          endLine: item.range.end.line + 1,
+        });
+        for (const ch of item.children) {
+          visit(ch);
+        }
+      } else {
+        out.push({
+          name: item.name,
+          kind: vscode.SymbolKind[item.kind] ?? 'Symbol',
+          startLine: item.location.range.start.line + 1,
+          endLine: item.location.range.end.line + 1,
+        });
+      }
+    };
+    for (const s of raw) {
+      visit(s);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}

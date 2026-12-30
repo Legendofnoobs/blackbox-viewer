@@ -112,6 +112,22 @@
                 <span>Churn Heatmap</span>
                 <input id="toggle-heatmap" type="checkbox" />
               </label>
+              <label class="switch-row">
+                <span>Hotspots Score</span>
+                <input id="toggle-hotspots" type="checkbox" />
+              </label>
+              <label class="switch-row">
+                <span>Agent Heatmap</span>
+                <input id="toggle-agent-heatmap" type="checkbox" />
+              </label>
+              <label class="switch-row">
+                <span>PR / Diff Overlay</span>
+                <select id="pr-base-select" class="root-select">
+                  <option value="">Off</option>
+                  <option value="main">vs main</option>
+                  <option value="HEAD">vs HEAD</option>
+                </select>
+              </label>
               <div id="heatmap-legend" class="heatmap-legend hidden">
                 <span class="leg-item"><span class="leg-dot" style="background:#38bdf8"></span>1–2</span>
                 <span class="leg-item"><span class="leg-dot" style="background:#f59e0b"></span>3–5</span>
@@ -133,6 +149,8 @@
                 <button type="button" class="chip" data-filter="errors">Errors</button>
                 <button type="button" class="chip" data-filter="cycles">Cycles</button>
                 <button type="button" class="chip" data-filter="backwards">Backwards</button>
+                <button type="button" class="chip" data-filter="rules">Rules</button>
+                <button type="button" class="chip" data-filter="deadcode">Dead Code</button>
                 <button type="button" class="chip" data-filter="routes">Routes</button>
                 <button type="button" class="chip" data-filter="unused">Unused</button>
               </div>
@@ -343,6 +361,14 @@
     </div>
 
     <div id="trace-bar" class="trace-bar hidden"></div>
+    <div id="replay-bar" class="trace-bar hidden" style="bottom:54px;">
+      <span class="trace-summary">Replay</span>
+      <button id="replay-prev" type="button" class="trace-close" title="Previous event">‹</button>
+      <input id="replay-slider" type="range" min="0" max="0" value="0" style="width:180px;" aria-label="Execution replay timeline" />
+      <button id="replay-next" type="button" class="trace-close" title="Next event">›</button>
+      <span id="replay-label" class="trace-step">0 events</span>
+      <button id="replay-close" type="button" class="trace-close" title="Close replay scrubber">×</button>
+    </div>
 
     <div id="minimap-wrap" class="minimap-wrap">
       <button id="btn-minimap-toggle" type="button" class="minimap-toggle" title="Collapse minimap" aria-label="Toggle minimap">×</button>

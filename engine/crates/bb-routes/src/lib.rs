@@ -238,6 +238,8 @@ pub fn match_route_edges(
                 is_type_only: false,
                 is_cycle_edge: false,
                 is_backwards_edge: false,
+                is_rule_violation: false,
+                rule_violation: None,
             });
         }
     }
@@ -844,6 +846,138 @@ fn looks_like_route(raw: &str) -> bool {
         || raw.contains("/api/")
         || raw.starts_with("http://")
         || raw.starts_with("https://")
+}
+
+/// Extracts async queue/event/WebSocket producers and consumers and links matching pairs
+/// across files (BullMQ / Redis pub-sub / Socket.IO / Celery).
+pub fn match_async_and_db_edges(files: &[(String, String, bool)]) -> Vec<GraphEdge> {
+    // files: (relative_path, source_text, is_db_schema_file)
+    static RE_QUEUE_PRODUCER: OnceLock<Regex> = OnceLock::new();
+    static RE_QUEUE_CONSUMER: OnceLock<Regex> = OnceLock::new();
+    static RE_REDIS_PUB: OnceLock<Regex> = OnceLock::new();
+    static RE_REDIS_SUB: OnceLock<Regex> = OnceLock::new();
+    static RE_SOCKET_EMIT: OnceLock<Regex> = OnceLock::new();
+    static RE_SOCKET_ON: OnceLock<Regex> = OnceLock::new();
+    static RE_CELERY_TASK: OnceLock<Regex> = OnceLock::new();
+    static RE_CELERY_CALL: OnceLock<Regex> = OnceLock::new();
+    static RE_DB_DEF_PRISMA: OnceLock<Regex> = OnceLock::new();
+    static RE_DB_DEF_DRIZZLE: OnceLock<Regex> = OnceLock::new();
+    static RE_DB_DEF_SQLA: OnceLock<Regex> = OnceLock::new();
+    static RE_DB_DEF_SQL: OnceLock<Regex> = OnceLock::new();
+
+    let re_qp = RE_QUEUE_PRODUCER.get_or_init(|| Regex::new(r#"new\s+Queue\s*\(\s*['"]([^'"]+)['"]"#).unwrap());
+    let re_qc = RE_QUEUE_CONSUMER.get_or_init(|| Regex::new(r#"new\s+Worker\s*\(\s*['"]([^'"]+)['"]"#).unwrap());
+    let re_rp = RE_REDIS_PUB.get_or_init(|| Regex::new(r#"\.publish\s*\(\s*['"]([^'"]+)['"]"#).unwrap());
+    let re_rs = RE_REDIS_SUB.get_or_init(|| Regex::new(r#"\.subscribe\s*\(\s*['"]([^'"]+)['"]"#).unwrap());
+    let re_se = RE_SOCKET_EMIT.get_or_init(|| Regex::new(r#"\.emit\s*\(\s*['"]([^'"]+)['"]"#).unwrap());
+    let re_so = RE_SOCKET_ON.get_or_init(|| Regex::new(r#"(?:socket|io)\.on\s*\(\s*['"]([^'"]+)['"]"#).unwrap());
+    let re_ct = RE_CELERY_TASK.get_or_init(|| Regex::new(r#"@(?:celery\.task|shared_task)[^\n]*\n\s*def\s+([A-Za-z_]\w*)"#).unwrap());
+    let re_cc = RE_CELERY_CALL.get_or_init(|| Regex::new(r#"\b([A-Za-z_]\w*)\.(?:delay|apply_async)\s*\("#).unwrap());
+
+    let re_prisma = RE_DB_DEF_PRISMA.get_or_init(|| Regex::new(r"(?m)^\s*model\s+([A-Za-z_]\w*)\s*\{").unwrap());
+    let re_drizzle = RE_DB_DEF_DRIZZLE.get_or_init(|| Regex::new(r#"\b(?:pgTable|mysqlTable|sqliteTable)\s*\(\s*['"]([A-Za-z_]\w*)['"]"#).unwrap());
+    let re_sqla = RE_DB_DEF_SQLA.get_or_init(|| Regex::new(r#"__tablename__\s*=\s*['"]([A-Za-z_]\w*)['"]"#).unwrap());
+    let re_sql = RE_DB_DEF_SQL.get_or_init(|| Regex::new(r#"(?i)CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["`\[]?([A-Za-z_]\w*)"#).unwrap());
+
+    let mut producers: HashMap<String, Vec<(String, u32)>> = HashMap::new();
+    let mut consumers: HashMap<String, Vec<(String, u32)>> = HashMap::new();
+    let mut db_tables: HashMap<String, Vec<(String, u32)>> = HashMap::new();
+
+    for (rel, src, _) in files {
+        let line_of = |offset: usize| src[..offset].bytes().filter(|&b| b == b'\n').count() as u32 + 1;
+        for (re, prefix, is_prod) in [
+            (re_qp, "queue", true),
+            (re_qc, "queue", false),
+            (re_rp, "pubsub", true),
+            (re_rs, "pubsub", false),
+            (re_se, "ws", true),
+            (re_so, "ws", false),
+            (re_ct, "task", false),
+            (re_cc, "task", true),
+        ] {
+            for cap in re.captures_iter(src) {
+                let Some(m) = cap.get(1) else { continue };
+                let key = format!("{prefix}:{}", m.as_str().to_lowercase());
+                let target = if is_prod { &mut producers } else { &mut consumers };
+                target.entry(key).or_default().push((rel.clone(), line_of(m.start())));
+            }
+        }
+        for re in [re_prisma, re_drizzle, re_sqla, re_sql] {
+            for cap in re.captures_iter(src) {
+                let Some(m) = cap.get(1) else { continue };
+                let name = m.as_str().to_lowercase();
+                if name.len() >= 3 {
+                    db_tables.entry(name).or_default().push((rel.clone(), line_of(m.start())));
+                }
+            }
+        }
+    }
+
+    let mut edges = Vec::new();
+    for (key, prod_list) in &producers {
+        let Some(cons_list) = consumers.get(key) else { continue };
+        for (src_path, src_line) in prod_list {
+            for (dst_path, dst_line) in cons_list {
+                if src_path == dst_path {
+                    continue;
+                }
+                edges.push(GraphEdge {
+                    source: src_path.clone(),
+                    target: dst_path.clone(),
+                    kind: EdgeKind::AsyncEvent,
+                    label: key.clone(),
+                    line: *src_line,
+                    target_line: Some(*dst_line),
+                    is_type_only: false,
+                    is_cycle_edge: false,
+                    is_backwards_edge: false,
+                    is_rule_violation: false,
+                    rule_violation: None,
+                });
+            }
+        }
+    }
+
+    // Link controllers/services/repositories to DB schema/migration files they reference
+    if !db_tables.is_empty() {
+        for (rel, src, is_schema) in files {
+            if *is_schema {
+                continue;
+            }
+            let lower = src.to_lowercase();
+            for (table, defs) in &db_tables {
+                let prisma_ref = format!("prisma.{table}.");
+                let sql_from = format!("from {table}");
+                let sql_into = format!("into {table}");
+                let sql_update = format!("update {table}");
+                if lower.contains(&prisma_ref)
+                    || lower.contains(&sql_from)
+                    || lower.contains(&sql_into)
+                    || lower.contains(&sql_update)
+                {
+                    for (def_path, def_line) in defs {
+                        if def_path != rel {
+                            edges.push(GraphEdge {
+                                source: rel.clone(),
+                                target: def_path.clone(),
+                                kind: EdgeKind::DbAccess,
+                                label: format!("db:{table}"),
+                                line: 1,
+                                target_line: Some(*def_line),
+                                is_type_only: false,
+                                is_cycle_edge: false,
+                                is_backwards_edge: false,
+                                is_rule_violation: false,
+                                rule_violation: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    edges
 }
 
 #[cfg(test)]

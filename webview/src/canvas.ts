@@ -1,4 +1,4 @@
-import { Application, Container, Graphics, Sprite, Text, TextStyle, Texture } from 'pixi.js';
+import { Application, BitmapText, Container, Graphics, Sprite, Text, TextStyle, Texture } from 'pixi.js';
 import {
   CARD_FOOTER_HEIGHT,
   CARD_HEADER_HEIGHT,
@@ -30,7 +30,16 @@ import type {
 export type ZoomTier = 'MACRO' | 'MESO' | 'MICRO';
 export type EdgeMode = 'always' | 'focus' | 'off';
 export type NavMode = 'auto' | 'trackpad' | 'mouse';
-export type QuickFilter = 'none' | 'changed' | 'errors' | 'cycles' | 'backwards' | 'routes' | 'unused';
+export type QuickFilter =
+  | 'none'
+  | 'changed'
+  | 'errors'
+  | 'cycles'
+  | 'backwards'
+  | 'rules'
+  | 'deadcode'
+  | 'routes'
+  | 'unused';
 
 export interface ScreenRect {
   left: number;
@@ -61,6 +70,7 @@ interface NodeView {
   node: LayoutNode;
   container: Container;
   macroSprite: Sprite;
+  macroLabel: BitmapText | null;
   detailContainer: Container;
   detailSprites: Sprite[];
   detailTextures: Texture[];
@@ -69,9 +79,18 @@ interface NodeView {
   rasterScale: number;
   detailDirty: boolean;
   showingMacro: boolean;
+  isCached: boolean;
   codeTop: number;
   visualRowLines: number[];
   sourceLineToVisualRow: Map<number, number>;
+}
+
+interface SectionView {
+  container: Container;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 interface ActivePulse {
@@ -149,6 +168,7 @@ export class BlackboxCanvas {
   } | null = null;
   private nodeViews: NodeView[] = [];
   private nodeViewByPath = new Map<string, NodeView>();
+  private sectionViews: SectionView[] = [];
   private activePulses = new Map<string, ActivePulse>();
   private diffBadges = new Map<string, Text>();
 
@@ -192,6 +212,15 @@ export class BlackboxCanvas {
   private activeFilter: QuickFilter = 'none';
   private languageFilter: string | null = null;
   private heatmapMode = false;
+  private hotspotMode = false;
+  private agentHeatmapMode = false;
+  private agentActivityByFile = new Map<
+    string,
+    { reads: number; edits: number; retries: number; isRuleFile: boolean }
+  >();
+  private prChangedFiles = new Set<string>();
+  private prBlastFiles = new Set<string>();
+  private prOverlayActive = false;
   private scrollCardWithoutShift = false;
   private showLenses = false;
   private maxZoom = MAX_ZOOM;
@@ -306,7 +335,16 @@ export class BlackboxCanvas {
     nv.detailDirty = true;
   }
 
+  private setCardCache(nv: NodeView, enable: boolean): void {
+    if (nv.isCached === enable) {
+      return;
+    }
+    nv.isCached = enable;
+    nv.container.cacheAsTexture(enable);
+  }
+
   private destroyNodeViewTextures(nv: NodeView): void {
+    this.setCardCache(nv, false);
     this.destroyDetailTextures(nv);
     nv.macroTexture.destroy(true);
   }
@@ -550,44 +588,58 @@ export class BlackboxCanvas {
     this.renderScene();
   }
 
+  public collapseTopLevelFolders(nodes: GraphNode[]): void {
+    const topDirs = new Set<string>();
+    for (const n of nodes) {
+      const seg = n.file.directory ? n.file.directory.split('/').filter(Boolean)[0] : '';
+      if (seg) {
+        topDirs.add(seg);
+      }
+    }
+    if (topDirs.size > 1) {
+      this.collapsedFolders = new Set(topDirs);
+    }
+  }
+
   private renderSections(): void {
     this.sectionLayer.removeChildren().forEach((c) => c.destroy({ children: true }));
+    this.sectionViews = [];
     if (!this.layout) {
       return;
     }
 
     const palette = getCanvasPalette(this.theme);
-    const labelStyle = new TextStyle({
+    const labelStyle = {
       fontFamily: CODE_FONT,
-      fontSize: 12.5,
-      fontWeight: '500',
-      letterSpacing: 0,
+      fontSize: 13,
+      fontWeight: '500' as const,
       fill: palette.sectionLabelNum,
-    });
+    };
 
     for (const s of this.layout.sections) {
+      const sectionContainer = new Container();
       const g = new Graphics();
       if (s.style === 'zone') {
         const depth = s.depth ?? 0;
-        const fillAlpha = Math.min(0.045, 0.014 + depth * 0.012);
+        const fillAlpha = Math.min(0.68, 0.34 + depth * 0.08);
         const strokeColor = palette.sectionZoneStroke[Math.min(depth, palette.sectionZoneStroke.length - 1)];
         g.roundRect(s.x, s.y, s.width, s.height, Math.max(8, 14 - depth * 2));
         g.fill({ color: palette.sectionZoneFillNum, alpha: fillAlpha });
-        g.stroke({ color: strokeColor, width: depth === 0 ? 1.25 : 1 });
+        g.stroke({ color: strokeColor, width: depth === 0 ? 1.5 : 1, pixelLine: true });
       } else {
         // Subtle column underline header for Flow mode (zero noisy boxes!)
         g.moveTo(s.x + 28, s.y + 30);
         g.lineTo(s.x + s.width - 28, s.y + 30);
-        g.stroke({ color: palette.sectionHeaderRuleNum, width: 1 });
+        g.stroke({ color: palette.sectionHeaderRuleNum, width: 1, pixelLine: true });
       }
-      this.sectionLayer.addChild(g);
+      sectionContainer.addChild(g);
 
-      const label = new Text({
+      const label = new BitmapText({
         text: `${s.label}  ·  ${s.count}`,
         style: labelStyle,
       });
       label.position.set(s.style === 'zone' ? s.x + 18 : s.x + 28, s.y + 11);
-      this.sectionLayer.addChild(label);
+      sectionContainer.addChild(label);
 
       // Interactive collapse toggle button on Groups folder headers
       if (s.style === 'zone' && s.folderPath) {
@@ -596,8 +648,8 @@ export class BlackboxCanvas {
         const by = s.y + 10;
         const btn = new Graphics();
         btn.roundRect(0, 0, btnSize, btnSize, 5);
-        btn.fill({ color: palette.sectionBtnFillNum, alpha: 0.9 });
-        btn.stroke({ color: palette.sectionBtnStrokeNum, width: 1 });
+        btn.fill({ color: palette.sectionBtnFillNum, alpha: 0.92 });
+        btn.stroke({ color: palette.sectionBtnStrokeNum, width: 1, pixelLine: true });
         btn.moveTo(6, btnSize / 2);
         btn.lineTo(btnSize - 6, btnSize / 2);
         btn.stroke({ color: palette.sectionBtnIconNum, width: 1.5 });
@@ -609,8 +661,17 @@ export class BlackboxCanvas {
           e.stopPropagation();
           this.toggleFolderCollapse(fp);
         });
-        this.sectionLayer.addChild(btn);
+        sectionContainer.addChild(btn);
       }
+
+      this.sectionLayer.addChild(sectionContainer);
+      this.sectionViews.push({
+        container: sectionContainer,
+        x: s.x,
+        y: s.y,
+        width: s.width,
+        height: s.height,
+      });
     }
   }
 
@@ -829,6 +890,16 @@ export class BlackboxCanvas {
         return node.inCycle;
       case 'backwards':
         return (node.backwardsCount ?? 0) > 0;
+      case 'rules':
+        return (node.ruleViolationCount ?? 0) > 0;
+      case 'deadcode': {
+        const routes = this.routesByFile.get(node.file.relativePath) ?? [];
+        const hasIncomingRouteCall = this.rawEdges.some(
+          (e) => e.kind === 'routeCall' && e.target === node.file.relativePath
+        );
+        const unreachableRoute = routes.length > 0 && !hasIncomingRouteCall && node.incomingCount === 0;
+        return node.isUnreferenced || unreachableRoute;
+      }
       case 'routes':
         return (this.routesByFile.get(node.file.relativePath)?.length ?? 0) > 0;
       case 'unused':
@@ -1026,6 +1097,70 @@ export class BlackboxCanvas {
       }
     }
     this.applyHighlightState();
+  }
+
+  public getDiagnostics(relativePath: string): FileDiagnosticsPayload | undefined {
+    return this.diagnosticsByFile.get(relativePath);
+  }
+
+  public setHotspotMode(enabled: boolean): void {
+    if (this.hotspotMode === enabled) {
+      return;
+    }
+    this.hotspotMode = enabled;
+    this.applyHighlightState();
+  }
+
+  public setAgentHeatmapMode(enabled: boolean): void {
+    if (this.agentHeatmapMode === enabled) {
+      return;
+    }
+    this.agentHeatmapMode = enabled;
+    this.applyHighlightState();
+  }
+
+  public recordAgentActivity(ev: {
+    filePath: string;
+    action: 'read' | 'edit' | 'retry';
+    isRuleFile: boolean;
+  }): void {
+    const prev = this.agentActivityByFile.get(ev.filePath) ?? {
+      reads: 0,
+      edits: 0,
+      retries: 0,
+      isRuleFile: false,
+    };
+    if (ev.action === 'read') prev.reads++;
+    else if (ev.action === 'edit') prev.edits++;
+    else prev.retries++;
+    if (ev.isRuleFile) prev.isRuleFile = true;
+    this.agentActivityByFile.set(ev.filePath, prev);
+    if (this.agentHeatmapMode) {
+      this.applyHighlightState();
+    }
+  }
+
+  public setPrOverlay(changedFiles: string[]): void {
+    if (changedFiles.length === 0) {
+      this.prOverlayActive = false;
+      this.prChangedFiles.clear();
+      this.prBlastFiles.clear();
+      this.applyHighlightState();
+      this.redrawEdges();
+      return;
+    }
+    this.prOverlayActive = true;
+    this.prChangedFiles = new Set(changedFiles);
+    this.prBlastFiles = new Set();
+    // 1-hop reverse blast radius
+    for (const e of this.rawEdges) {
+      if (e.kind === 'cochange') continue;
+      if (this.prChangedFiles.has(e.target) && !this.prChangedFiles.has(e.source)) {
+        this.prBlastFiles.add(e.source);
+      }
+    }
+    this.applyHighlightState();
+    this.redrawEdges();
   }
 
   public setLspLinks(
@@ -1404,6 +1539,9 @@ export class BlackboxCanvas {
       nv.macroSprite.width = nv.node.width;
       nv.macroSprite.height = nv.node.height;
       nv.macroSprite.visible = true;
+      if (nv.macroLabel) {
+        nv.macroLabel.visible = false;
+      }
       nv.detailContainer.visible = false;
       oldMacro.destroy(true);
       nv.macroTexture = folderTex;
@@ -1424,6 +1562,9 @@ export class BlackboxCanvas {
       nv.macroSprite.width = nv.node.width;
       nv.macroSprite.height = nv.node.height;
       nv.macroSprite.visible = true;
+      if (nv.macroLabel) {
+        nv.macroLabel.visible = false;
+      }
       nv.detailContainer.visible = false;
       oldMacro.destroy(true);
       nv.macroTexture = treemapTex;
@@ -1450,9 +1591,15 @@ export class BlackboxCanvas {
     if (!useMacro && nv.container.visible) {
       this.ensureDetailTextures(nv);
       nv.macroSprite.visible = false;
+      if (nv.macroLabel) {
+        nv.macroLabel.visible = false;
+      }
       nv.detailContainer.visible = true;
     } else {
       nv.macroSprite.visible = true;
+      if (nv.macroLabel) {
+        nv.macroLabel.visible = true;
+      }
       nv.detailContainer.visible = false;
     }
   }
@@ -1640,14 +1787,13 @@ export class BlackboxCanvas {
     const viewW = this.host.clientWidth || 800;
     const viewH = this.host.clientHeight || 600;
     const padTop = 72;
+    const padBottom = 56;
     const pad = 42;
 
     const availW = Math.max(100, viewW - pad * 2);
-    const availH = Math.max(100, viewH - padTop - pad);
-    const targetZoom = Math.max(
-      this.getMinZoom(),
-      Math.min(1.0, Math.min(availW / contentW, availH / contentH))
-    );
+    const availH = Math.max(100, viewH - padTop - padBottom);
+    const rawFitZoom = Math.min(availW / contentW, availH / contentH);
+    const targetZoom = Math.max(this.getMinZoom(), Math.min(1.0, rawFitZoom));
 
     this.zoom = targetZoom;
     this.world.scale.set(this.zoom);
@@ -1681,12 +1827,18 @@ export class BlackboxCanvas {
           nv.showingMacro = useMacro;
           if (useMacro) {
             nv.macroSprite.visible = true;
+            if (nv.macroLabel) {
+              nv.macroLabel.visible = true;
+            }
             nv.detailContainer.visible = false;
           } else if (nv.container.visible) {
             if (nv.detailDirty) {
               this.ensureDetailTextures(nv);
             }
             nv.macroSprite.visible = false;
+            if (nv.macroLabel) {
+              nv.macroLabel.visible = false;
+            }
             nv.detailContainer.visible = true;
           }
         }
@@ -1741,6 +1893,9 @@ export class BlackboxCanvas {
         }
         this.ensureDetailTextures(nv, target);
         nv.macroSprite.visible = false;
+        if (nv.macroLabel) {
+          nv.macroLabel.visible = false;
+        }
         nv.detailContainer.visible = true;
         bakedCount++;
       }
@@ -1783,6 +1938,13 @@ export class BlackboxCanvas {
     const shadowAlpha = getCanvasPalette(this.theme).shadowAlpha;
     const useMacro = this.currentTier === 'MACRO';
     const isTreemap = this.layoutMode === 'treemap';
+
+    // Explicit viewport culling for folder/section containers
+    for (const sv of this.sectionViews) {
+      sv.container.visible =
+        sv.x + sv.width >= minX && sv.x <= maxX && sv.y + sv.height >= minY && sv.y <= maxY;
+    }
+
     let cachedDetailCards = 0;
     this.shadowLayer.clear();
     for (const nv of this.nodeViews) {
@@ -1797,12 +1959,18 @@ export class BlackboxCanvas {
           nv.showingMacro = useMacro;
           if (useMacro) {
             nv.macroSprite.visible = true;
+            if (nv.macroLabel) {
+              nv.macroLabel.visible = true;
+            }
             nv.detailContainer.visible = false;
           } else {
             if (nv.detailDirty) {
               this.ensureDetailTextures(nv);
             }
             nv.macroSprite.visible = false;
+            if (nv.macroLabel) {
+              nv.macroLabel.visible = false;
+            }
             nv.detailContainer.visible = true;
             for (const sp of nv.detailSprites) {
               const ty = n.y + sp.position.y;
@@ -1810,6 +1978,14 @@ export class BlackboxCanvas {
             }
           }
         }
+        const path = n.data.file.relativePath;
+        const isInteractive =
+          this.hoveredPath === path ||
+          this.selectedPath === path ||
+          this.draggingNode?.view === nv;
+        const isStaticFolded =
+          (n.isFolder || (!nv.detailDirty && this.isNodeFolded(path))) && !isInteractive;
+        this.setCardCache(nv, isStaticFolded);
       }
       if (nv.detailTextures.length > 0) {
         cachedDetailCards++;
@@ -1825,6 +2001,9 @@ export class BlackboxCanvas {
         if (nv.detailTextures.length > 0 && (!nv.container.visible || useMacro)) {
           this.destroyDetailTextures(nv);
           nv.macroSprite.visible = true;
+          if (nv.macroLabel) {
+            nv.macroLabel.visible = useMacro && !nv.node.isFolder && !isTreemap;
+          }
           nv.detailContainer.visible = false;
           cachedDetailCards--;
         }
@@ -1903,6 +2082,24 @@ export class BlackboxCanvas {
     macroSprite.width = width;
     macroSprite.height = height;
 
+    // Crisp BitmapText label overlay for dense macro cards
+    let macroLabel: BitmapText | null = null;
+    if (!isFolder && !isTreemap) {
+      const pal = getCanvasPalette(this.theme);
+      const shortName = data.file.name.length > 22 ? `${data.file.name.slice(0, 20)}…` : data.file.name;
+      macroLabel = new BitmapText({
+        text: shortName,
+        style: {
+          fontFamily: 'ui-sans-serif, system-ui, -apple-system, sans-serif',
+          fontSize: 28,
+          fontWeight: '600',
+          fill: pal.textPrimary,
+        },
+      });
+      macroLabel.position.set(82, Math.max(20, height / 2 - 42));
+      macroLabel.visible = showingMacro;
+    }
+
     const detailContainer = new Container();
     detailContainer.visible = false;
 
@@ -1911,12 +2108,17 @@ export class BlackboxCanvas {
     container.position.set(node.x, node.y);
     container.eventMode = 'static';
     container.cursor = 'pointer';
-    container.addChild(macroSprite, detailContainer, border);
+    container.addChild(macroSprite);
+    if (macroLabel) {
+      container.addChild(macroLabel);
+    }
+    container.addChild(detailContainer, border);
 
     const view: NodeView = {
       node,
       container,
       macroSprite,
+      macroLabel,
       detailContainer,
       detailSprites: [],
       detailTextures: [],
@@ -1925,6 +2127,7 @@ export class BlackboxCanvas {
       rasterScale,
       detailDirty: !isFolder && !isTreemap,
       showingMacro,
+      isCached: false,
       codeTop: isTreemap ? height : CARD_HEADER_HEIGHT,
       visualRowLines: [],
       sourceLineToVisualRow: new Map(),
@@ -2441,8 +2644,8 @@ export class BlackboxCanvas {
 
     const accentHex = hexNumToCss(getRoleAccent(data.file.category, this.theme));
     ctx.fillStyle = accentHex;
-    ctx.globalAlpha = 0.78;
-    ctx.fillRect(0, 0, width, 10);
+    ctx.globalAlpha = 0.92;
+    ctx.fillRect(0, 0, width, 12);
     ctx.globalAlpha = 1;
 
     const centerY = height / 2;
@@ -2450,11 +2653,7 @@ export class BlackboxCanvas {
 
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    const fileName =
-      data.file.name.length > 20 ? `${data.file.name.slice(0, 18)}…` : data.file.name;
-    ctx.fillStyle = pal.textPrimary;
-    ctx.font = '600 32px ui-sans-serif, system-ui, -apple-system, sans-serif';
-    ctx.fillText(fileName, 82, Math.max(36, centerY - 24));
+    // Title is rendered via PixiJS BitmapText overlay for crisp dense labels
 
     const parentDir = data.file.directory ? `${data.file.directory}/` : '/';
     const dirShort = parentDir.length > 34 ? `…${parentDir.slice(-32)}` : parentDir;
@@ -3032,25 +3231,53 @@ export class BlackboxCanvas {
     const churn = node.data.churnCount;
     const heatColor =
       churn >= 6 ? pal.heatHighNum : churn >= 3 ? pal.heatMedNum : churn >= 1 ? pal.heatLowNum : pal.heatNoneNum;
+    const diagErrPenalty = Math.min(20, (diag?.errorCount ?? 0) * 10);
+    const hotspot = Math.min(100, (node.data.hotspotScore ?? 0) + diagErrPenalty);
+    const hotspotColor =
+      hotspot >= 65 ? pal.heatHighNum : hotspot >= 35 ? pal.heatMedNum : hotspot >= 15 ? pal.heatLowNum : pal.heatNoneNum;
+    const hasRuleViolation = (node.data.ruleViolationCount ?? 0) > 0;
+    const agentAct = this.agentActivityByFile.get(node.data.file.relativePath);
+    const agentColor = agentAct
+      ? agentAct.retries > 0
+        ? pal.negativeNum
+        : agentAct.edits > 0
+          ? pal.positiveNum
+          : agentAct.isRuleFile
+            ? pal.incomingNum
+            : pal.accentNum
+      : null;
+    const isPrChanged = this.prOverlayActive && this.prChangedFiles.has(node.data.file.relativePath);
+    const isPrBlast = this.prOverlayActive && this.prBlastFiles.has(node.data.file.relativePath);
 
     const statusColor = inTrace
       ? traceColor
       : hasError
         ? pal.negativeNum
-        : this.heatmapMode
-          ? heatColor
-          : node.data.inCycle
-            ? pal.cycleNum
-            : null;
+        : hasRuleViolation
+          ? pal.cycleNum
+          : this.prOverlayActive
+            ? isPrChanged
+              ? pal.positiveNum
+              : isPrBlast
+                ? pal.blastNum
+                : null
+            : this.agentHeatmapMode && agentColor !== null
+              ? agentColor
+              : this.hotspotMode
+                ? hotspotColor
+                : this.heatmapMode
+                  ? heatColor
+                  : node.data.inCycle
+                    ? pal.cycleNum
+                    : null;
 
+    this.setCardCache(view, false);
     border.clear();
-    // Subtle resting role accent top strip (yields to status color when selected so errors/cycles stay visible)
-    border.moveTo(CARD_RADIUS, 0.75);
-    border.lineTo(node.width - CARD_RADIUS, 0.75);
-    border.stroke({
+    // Prominent role-colored top accent bar (yields to status color when selected/traced/errored)
+    border.roundRect(0, 0, node.width, 3.5, 2);
+    border.fill({
       color: statusColor ?? accent,
-      width: statusColor && isSelected ? 2.4 : 1.6,
-      alpha: dimmed ? 0.14 : statusColor && isSelected ? 0.96 : 0.55,
+      alpha: dimmed ? 0.18 : statusColor && isSelected ? 0.98 : 0.88,
     });
 
     border.roundRect(0, 0, node.width, node.height, CARD_RADIUS);
@@ -3062,14 +3289,15 @@ export class BlackboxCanvas {
           : active
             ? accent
             : pal.borderRestNum,
-      width: isSelected || inTrace ? 1.85 : hasError || node.data.inCycle ? 1.4 : active || this.heatmapMode ? 1.35 : 1,
-      alpha: isSelected ? pal.selectedGlowAlpha : inTrace ? 0.96 : hasError ? 0.85 : active || this.heatmapMode ? 0.88 : 1,
+      width: isSelected || inTrace ? 1.85 : hasError || node.data.inCycle ? 1.5 : active || this.heatmapMode ? 1.35 : 1,
+      alpha: isSelected ? pal.selectedGlowAlpha : inTrace ? 0.96 : hasError ? 0.9 : active || this.heatmapMode ? 0.92 : 1,
+      pixelLine: true,
     });
 
     // Inner status ring when selected so error/cycle/trace borders aren't completely hidden
     if (isSelected && statusColor !== null) {
       border.roundRect(1.5, 1.5, node.width - 3, node.height - 3, Math.max(2, CARD_RADIUS - 1.5));
-      border.stroke({ color: statusColor, width: 1.25, alpha: 0.9 });
+      border.stroke({ color: statusColor, width: 1.25, alpha: 0.9, pixelLine: true });
     }
     view.container.alpha = dimmed ? 0.18 : 1;
   }
@@ -3092,6 +3320,9 @@ export class BlackboxCanvas {
       } else if (hasFilter) {
         const matched = this.matchesActiveFilter(view.node.data);
         this.drawBorder(view, matched, !matched, false);
+      } else if (this.prOverlayActive) {
+        const touched = this.prChangedFiles.has(path) || this.prBlastFiles.has(path);
+        this.drawBorder(view, touched, !touched, this.prChangedFiles.has(path));
       } else if (anchor) {
         const connected = this.isConnectedTo(anchor, path);
         this.drawBorder(view, connected, !connected, false);
@@ -3197,6 +3428,10 @@ export class BlackboxCanvas {
         }
 
         const isRoute = edge.kind === 'routeCall';
+        const isCochange = edge.kind === 'cochange';
+        const isAsync = edge.kind === 'asyncEvent';
+        const isDb = edge.kind === 'dbAccess';
+        const isRule = edge.isRuleViolation === true;
         const inTrace =
           hasTrace && this.tracedPaths.has(edge.source) && this.tracedPaths.has(edge.target);
 
@@ -3223,21 +3458,43 @@ export class BlackboxCanvas {
           edge.source === this.hoveredPath &&
           edge.line === this.hoveredLine;
 
-        let color = edge.isCycleEdge
-          ? pal.cycleNum
-          : edge.isBackwardsEdge
-            ? pal.backwardsNum
-            : isRoute
-              ? pal.routeNum
-              : pal.edgeRestNum;
-        let alpha = edge.isCycleEdge
-          ? Math.max(0.58, baseOpacity + 0.25)
-          : edge.isBackwardsEdge
-            ? Math.max(0.55, baseOpacity + 0.22)
-            : isRoute
-              ? Math.max(0.52, baseOpacity + 0.16)
-              : baseOpacity;
-        let width = edge.isCycleEdge || edge.isBackwardsEdge ? 1.7 : isRoute ? 1.5 : 1.1;
+        let color = isRule
+          ? pal.negativeNum
+          : edge.isCycleEdge
+            ? pal.cycleNum
+            : edge.isBackwardsEdge
+              ? pal.backwardsNum
+              : isCochange
+                ? pal.warningNum
+                : isDb
+                  ? pal.incomingNum
+                  : isAsync
+                    ? pal.accentNum
+                    : isRoute
+                      ? pal.routeNum
+                      : pal.edgeRestNum;
+        let alpha = isRule
+          ? Math.max(0.75, baseOpacity + 0.35)
+          : edge.isCycleEdge
+            ? Math.max(0.58, baseOpacity + 0.25)
+            : edge.isBackwardsEdge
+              ? Math.max(0.55, baseOpacity + 0.22)
+              : isCochange || isAsync
+                ? Math.max(0.48, baseOpacity + 0.12)
+                : isDb
+                  ? Math.max(0.52, baseOpacity + 0.16)
+                  : isRoute
+                    ? Math.max(0.52, baseOpacity + 0.16)
+                    : baseOpacity;
+        let width = isRule
+          ? 2.0
+          : edge.isCycleEdge || edge.isBackwardsEdge
+            ? 1.7
+            : isCochange || isAsync || isDb
+              ? 1.4
+              : isRoute
+                ? 1.5
+                : 1.1;
 
         if (hasTrace) {
           if (inTrace) {
@@ -3275,8 +3532,8 @@ export class BlackboxCanvas {
         const isElevated = inTrace || lineMatch || isAnchorActive;
         const targetLayer = isElevated ? this.activeEdgeLayer : this.edgeLayer;
 
-        // Non-hue cue for colorblind accessibility: dashed curve on cycle/backwards edges
-        if (edge.isCycleEdge || edge.isBackwardsEdge) {
+        // Non-hue cue for colorblind accessibility: dashed curve on cycle/backwards/rule/cochange/async edges
+        if (edge.isCycleEdge || edge.isBackwardsEdge || isRule || isCochange || isAsync) {
           const steps = 20;
           for (let i = 0; i < steps; i += 2) {
             const p0 = evalCubicBezier(i / steps, ep.x1, ep.y1, ep.cx1, ep.cy1, ep.cx2, ep.cy2, ep.x2, ep.y2);

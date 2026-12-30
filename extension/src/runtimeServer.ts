@@ -10,6 +10,17 @@ export interface RuntimeRequestEvent {
   timestamp: number;
 }
 
+export interface AgentActivityEvent {
+  filePath: string;
+  action: 'read' | 'edit' | 'retry';
+  isRuleFile: boolean;
+  spanName?: string;
+  timestamp: number;
+}
+
+const MAX_REPLAY_BUFFER = 200;
+const RULE_FILE_RE = /(?:^|\/)(?:agents\.md|claude\.md|\.cursorrules|\.blackboxrc\.json)$/i;
+
 const DEFAULT_PORT = 4319;
 const FALLBACK_START_PORT = 4330;
 const MAX_BODY_BYTES = 256 * 1024;
@@ -37,9 +48,24 @@ export class RuntimeTelemetryServer implements vscode.Disposable {
   private windowStart = Date.now();
   private windowCount = 0;
   private pendingEvents: RuntimeRequestEvent[] = [];
+  private replayBuffer: (RuntimeRequestEvent | AgentActivityEvent)[] = [];
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
 
-  constructor(private readonly onEvent: (event: RuntimeRequestEvent) => void) {}
+  constructor(
+    private readonly onEvent: (event: RuntimeRequestEvent) => void,
+    private readonly onAgentEvent?: (event: AgentActivityEvent) => void
+  ) {}
+
+  public getReplayBuffer(): readonly (RuntimeRequestEvent | AgentActivityEvent)[] {
+    return this.replayBuffer;
+  }
+
+  private pushReplay(ev: RuntimeRequestEvent | AgentActivityEvent): void {
+    this.replayBuffer.push(ev);
+    if (this.replayBuffer.length > MAX_REPLAY_BUFFER) {
+      this.replayBuffer.shift();
+    }
+  }
 
   private allowRate(): boolean {
     const now = Date.now();
@@ -147,12 +173,24 @@ export class RuntimeTelemetryServer implements vscode.Disposable {
               if (urlPath.startsWith('/v1/traces')) {
                 const events = parseOtlpTraces(parsed);
                 for (const ev of events) {
+                  this.pushReplay(ev);
                   this.enqueueEvent(ev);
+                }
+                const agentEvents = parseOtlpAgentEvents(parsed);
+                for (const aev of agentEvents) {
+                  this.pushReplay(aev);
+                  this.onAgentEvent?.(aev);
                 }
               } else {
                 const ev = parseSimpleEvent(parsed);
                 if (ev) {
+                  this.pushReplay(ev);
                   this.enqueueEvent(ev);
+                }
+                const aev = parseSimpleAgentEvent(parsed);
+                if (aev) {
+                  this.pushReplay(aev);
+                  this.onAgentEvent?.(aev);
                 }
               }
               res.writeHead(202).end(JSON.stringify({ ok: true }));
@@ -284,6 +322,82 @@ export function parseOtlpTraces(obj: Record<string, unknown>): RuntimeRequestEve
           normalizedPath: normalizePath(pathStr),
           status: finiteNumber(attrs.get('http.status_code') ?? attrs.get('http.response.status_code'), 200),
           durationMs,
+          timestamp: Date.now(),
+        });
+      }
+    }
+  }
+  return results;
+}
+
+function classifyAgentAction(rawAction: string, spanName?: string): 'read' | 'edit' | 'retry' {
+  const combined = `${rawAction} ${spanName ?? ''}`.toLowerCase();
+  if (combined.includes('retry') || combined.includes('fail') || combined.includes('error')) {
+    return 'retry';
+  }
+  if (
+    combined.includes('edit') ||
+    combined.includes('write') ||
+    combined.includes('patch') ||
+    combined.includes('modify') ||
+    combined.includes('replace')
+  ) {
+    return 'edit';
+  }
+  return 'read';
+}
+
+function parseSimpleAgentEvent(obj: Record<string, unknown>): AgentActivityEvent | null {
+  const fp = typeof obj.filePath === 'string' ? obj.filePath.trim() : '';
+  if (!fp) {
+    return null;
+  }
+  const normalized = fp.replace(/\\/g, '/').replace(/^\.\//, '');
+  const actionRaw = typeof obj.action === 'string' ? obj.action : 'read';
+  return {
+    filePath: normalized,
+    action: classifyAgentAction(actionRaw),
+    isRuleFile: RULE_FILE_RE.test(normalized),
+    timestamp: Date.now(),
+  };
+}
+
+export function parseOtlpAgentEvents(obj: Record<string, unknown>): AgentActivityEvent[] {
+  const results: AgentActivityEvent[] = [];
+  const resourceSpans = Array.isArray(obj.resourceSpans) ? obj.resourceSpans : [];
+  for (const rs of resourceSpans) {
+    const scopeSpans = Array.isArray(rs?.scopeSpans) ? rs.scopeSpans : [];
+    for (const ss of scopeSpans) {
+      const spans = Array.isArray(ss?.spans) ? ss.spans : [];
+      for (const span of spans) {
+        const attrs = new Map<string, string>();
+        if (Array.isArray(span?.attributes)) {
+          for (const attr of span.attributes) {
+            const val =
+              attr?.value?.stringValue ??
+              attr?.value?.intValue ??
+              attr?.value?.doubleValue;
+            if (attr?.key && val !== undefined) {
+              attrs.set(String(attr.key), String(val));
+            }
+          }
+        }
+        const filePath =
+          attrs.get('blackbox.file') ??
+          attrs.get('code.filepath') ??
+          attrs.get('file.path') ??
+          attrs.get('tool.file');
+        if (!filePath) {
+          continue;
+        }
+        const normalized = filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+        const actionRaw = attrs.get('blackbox.action') ?? attrs.get('tool.name') ?? '';
+        const spanName = typeof span?.name === 'string' ? span.name : undefined;
+        results.push({
+          filePath: normalized,
+          action: classifyAgentAction(actionRaw, spanName),
+          isRuleFile: RULE_FILE_RE.test(normalized),
+          spanName,
           timestamp: Date.now(),
         });
       }

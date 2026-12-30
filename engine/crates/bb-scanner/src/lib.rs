@@ -7,6 +7,19 @@ use ignore::WalkBuilder;
 use serde::Deserialize;
 use thiserror::Error;
 
+/// Declarative architectural boundary rule from `.blackboxrc.json`.
+/// Any import or route edge matching both `from` and `to` globs is flagged as a rule violation.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchitectureRule {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 /// Optional user configuration loaded from `<root>/.blackboxrc.json`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +32,8 @@ pub struct BlackboxConfig {
     pub hide_patterns: Vec<String>,
     #[serde(default)]
     pub api_client_names: Vec<String>,
+    #[serde(default)]
+    pub rules: Vec<ArchitectureRule>,
 }
 
 impl BlackboxConfig {

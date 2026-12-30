@@ -8,7 +8,8 @@ import { WorkspaceMetadataStore } from './workspaceState';
 import { RuntimeTelemetryServer } from './runtimeServer';
 import { resolveSymbolLinks } from './lspBridge';
 import { BlackboxMcpServer } from './mcpServer';
-import { getDiffForRef, listRecentCommits } from './gitDiff';
+import { getChangedFilesAgainstBase, getDiffForRef, listRecentCommits } from './gitDiff';
+import { writeProjectIndex } from './projectIndex';
 import { normalizePathCase, resolveWithinRoot, toRelativePosix } from './pathUtils';
 
 type WebviewMessage =
@@ -30,6 +31,7 @@ type WebviewMessage =
   | { type: 'mcp:toggle'; enabled: boolean }
   | { type: 'git:commits'; relativePath?: string }
   | { type: 'git:diff'; ref?: string; relativePath?: string }
+  | { type: 'pr:overlay'; baseRef: string }
   | { type: 'workspace:selectRoot'; rootPath: string }
   | { type: 'canvas:exportPng'; dataUrl: string };
 
@@ -130,9 +132,14 @@ export class BlackboxWebviewPanel {
       this.postMessage(msg)
     );
     this.metadataStore = new WorkspaceMetadataStore(this.currentRoot);
-    this.runtimeServer = new RuntimeTelemetryServer((event) => {
-      this.postMessage({ type: 'runtime:request', payload: event });
-    });
+    this.runtimeServer = new RuntimeTelemetryServer(
+      (event) => {
+        this.postMessage({ type: 'runtime:request', payload: event });
+      },
+      (agentEvent) => {
+        this.postMessage({ type: 'agent:activity', payload: agentEvent });
+      }
+    );
     this.mcpServer = new BlackboxMcpServer(this.engine, this.metadataStore, {
       getRootPath: () => this.currentRoot,
       onFocusFile: (relativePath) => {
@@ -552,6 +559,21 @@ export class BlackboxWebviewPanel {
         this.postMessage({ type: 'git:diffResult', payload: diff });
         break;
       }
+      case 'pr:overlay': {
+        if (!vscode.workspace.isTrusted) {
+          this.postMessage({
+            type: 'engine:error',
+            payload: { message: 'Trust this workspace to run PR/diff overlay git commands.' },
+          });
+          return;
+        }
+        const res = await getChangedFilesAgainstBase(this.currentRoot, msg.baseRef);
+        if (this.disposed) {
+          return;
+        }
+        this.postMessage({ type: 'pr:overlayResult', payload: res });
+        break;
+      }
       case 'workspace:selectRoot': {
         const targetNorm = normalizePathCase(msg.rootPath);
         const allowed = (vscode.workspace.workspaceFolders ?? []).find(
@@ -634,6 +656,9 @@ export class BlackboxWebviewPanel {
       }
     }
     this.postMessage({ type: 'repo:graphResult', payload: result });
+    void writeProjectIndex(this.currentRoot, result).catch((err) => {
+      this.output.appendLine(`[Blackbox] Failed to write project-index.json: ${String(err)}`);
+    });
   }
 
   private getHtml(): string {

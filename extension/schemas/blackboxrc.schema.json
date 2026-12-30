@@ -28,6 +28,34 @@
       "items": { "type": "string" },
       "default": [],
       "description": "Custom HTTP client identifier names (e.g., \"httpClient\", \"api\") to detect outgoing route calls."
+    },
+    "rules": {
+      "type": "array",
+      "default": [],
+      "description": "Declarative architectural boundary rules forbidding imports matching both 'from' and 'to' globs.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["from", "to"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Short label for the rule violation."
+          },
+          "from": {
+            "type": "string",
+            "description": "Source file glob pattern (e.g., \"ui/**\")."
+          },
+          "to": {
+            "type": "string",
+            "description": "Forbidden target file glob pattern (e.g., \"db/**\")."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Optional explanation shown in diagnostics and CLI output."
+          }
+        }
+      }
     }
   }
 }

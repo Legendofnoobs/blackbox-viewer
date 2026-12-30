@@ -226,3 +226,26 @@ export async function getDiffForRef(
     totalLines: diffRes.totalLines,
   };
 }
+
+export async function getChangedFilesAgainstBase(
+  rootPath: string,
+  requestedBase: string
+): Promise<{ baseRef: string; files: string[] }> {
+  const baseRef =
+    requestedBase && isSafeGitRef(requestedBase)
+      ? requestedBase
+      : await resolveDefaultBranch(rootPath);
+  let namesRaw = '';
+  if (baseRef === 'HEAD') {
+    namesRaw = await runGit(rootPath, ['diff', '--name-only', '-z', 'HEAD']);
+  } else {
+    namesRaw = await runGit(rootPath, ['diff', '--name-only', '-z', `${baseRef}...HEAD`]);
+    if (!namesRaw.trim()) {
+      namesRaw = await runGit(rootPath, ['diff', '--name-only', '-z', baseRef]);
+    }
+  }
+  const files = Array.from(new Set(namesRaw.split('\0').filter(Boolean))).map((f) =>
+    f.replace(/\\/g, '/')
+  );
+  return { baseRef, files };
+}

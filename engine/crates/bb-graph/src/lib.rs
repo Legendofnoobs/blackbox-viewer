@@ -11,10 +11,12 @@ use bb_protocol::{
     GraphNode, GraphResult, GraphStats, HttpEndpoint, Language, ScannedFile, SymbolEdge,
     TraceResult, TraceStep,
 };
-use bb_routes::{extract_source_routes_with_clients, match_route_edges, ClientHttpCall};
+use bb_routes::{
+    extract_source_routes_with_clients, match_async_and_db_edges, match_route_edges, ClientHttpCall,
+};
 use bb_scanner::{
-    normalize_canonical_path, scan_repository, scan_single_file, strip_bom, BlackboxConfig,
-    ScanError, MAX_LINE_COUNT_BYTES,
+    normalize_canonical_path, scan_repository, scan_single_file, strip_bom, ArchitectureRule,
+    BlackboxConfig, ScanError, MAX_LINE_COUNT_BYTES,
 };
 use petgraph::algo::tarjan_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
@@ -141,6 +143,9 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
             incoming_count: 0,
             in_cycle: false,
             backwards_count: 0,
+            rule_violation_count: 0,
+            cochange_count: 0,
+            hotspot_score: 0,
             is_hub: false,
             is_unreferenced: false,
             churn_count: 0,
@@ -193,6 +198,8 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
                         is_type_only: raw.is_type_only,
                         is_cycle_edge: false,
                         is_backwards_edge: false,
+                        is_rule_violation: false,
+                        rule_violation: None,
                     };
                     graph.add_edge(src_idx, dst_idx, edge.clone());
                     graph[src_idx].outgoing_count += 1;
@@ -221,6 +228,31 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
             graph[src_idx].outgoing_count += 1;
             graph[dst_idx].incoming_count += 1;
             edges.push(route_edge);
+        }
+    }
+
+    // Add async queue/event/WebSocket and DB schema access edges
+    let async_db_inputs: Vec<(String, String, bool)> = analyzed_files
+        .iter()
+        .map(|af| {
+            let is_schema = af.file.category == FileCategory::DataOrSchema
+                || af.file.language == Language::Sql
+                || af.file.relative_path.ends_with(".prisma");
+            (af.file.relative_path.clone(), af.preview_lines.join("\n"), is_schema)
+        })
+        .collect();
+    for edge in match_async_and_db_edges(&async_db_inputs) {
+        if !seen_route_edges.insert((edge.source.clone(), edge.target.clone(), edge.label.clone())) {
+            continue;
+        }
+        if let (Some(&src_idx), Some(&dst_idx)) = (
+            node_indices.get(&edge.source),
+            node_indices.get(&edge.target),
+        ) {
+            graph.add_edge(src_idx, dst_idx, edge.clone());
+            graph[src_idx].outgoing_count += 1;
+            graph[dst_idx].incoming_count += 1;
+            edges.push(edge);
         }
     }
 
@@ -284,24 +316,22 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
         }
     }
 
-    // Git status & 30-day commit churn counts (handles monorepo subdirectories cleanly)
+    // Git status, 30-day commit churn, and temporal co-change coupling
     let git_prefix = read_git_prefix(&root_path);
     let git_status_map = read_git_status(&root_path, &git_prefix);
     let git_churn_map = read_git_churn(&root_path, &git_prefix);
 
+    let direct_pairs: HashSet<(String, String)> = edges
+        .iter()
+        .filter(|e| e.kind != EdgeKind::Cochange)
+        .map(|e| canonical_pair(&e.source, &e.target))
+        .collect();
+    let cochange_edges = read_git_cochanges(&root_path, &git_prefix, &path_set, &direct_pairs);
+    let cochange_pairs = cochange_edges.len() as u32;
+    edges.extend(cochange_edges);
+
     for weight in graph.node_weights_mut() {
         let rel = &weight.file.relative_path;
-        weight.is_hub = weight.incoming_count >= 8;
-        weight.is_unreferenced = weight.incoming_count == 0
-            && !matches!(
-                weight.file.category,
-                FileCategory::UiComponent
-                    | FileCategory::PageOrEntry
-                    | FileCategory::RouteOrRouter
-                    | FileCategory::Config
-                    | FileCategory::Test
-                    | FileCategory::Docs
-            );
         weight.git_status = git_status_map.get(rel).cloned();
         weight.churn_count = git_churn_map.get(rel).copied().unwrap_or(0);
     }
@@ -312,18 +342,23 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
         hidden_files: scan.stats.hidden_files,
         total_edges: edges.len() as u32,
         total_symbols,
+        rule_violations: 0,
+        cochange_pairs,
+        health_score: 100,
         scan_duration_ms: scan.stats.scan_duration_ms,
         parse_duration_ms,
     };
 
-    Ok(GraphResult {
+    let mut result = GraphResult {
         root_path: scan.root_path,
         nodes,
         edges,
         routes: all_backend_routes,
         stats,
         warnings: scan.warnings,
-    })
+    };
+    recompute_graph_metrics_with_rules(&mut result, &config.rules);
+    Ok(result)
 }
 
 /// Incrementally updates a single file inside a cached `GraphResult`, recomputing edges touching it,
@@ -379,6 +414,9 @@ pub fn update_file_in_graph(
         incoming_count: 0,
         in_cycle: false,
         backwards_count: 0,
+        rule_violation_count: 0,
+        cochange_count: 0,
+        hotspot_score: 0,
         is_hub: false,
         is_unreferenced: false,
         churn_count: 0,
@@ -455,6 +493,8 @@ pub fn update_file_in_graph(
                 is_type_only: raw.is_type_only,
                 is_cycle_edge: false,
                 is_backwards_edge: false,
+                is_rule_violation: false,
+                rule_violation: None,
             });
         }
     }
@@ -520,12 +560,19 @@ pub fn remove_file_from_graph(graph: &mut GraphResult, file_path: &str) {
 }
 
 fn recompute_graph_metrics(graph: &mut GraphResult) {
+    let config = BlackboxConfig::load_from_root(Path::new(&graph.root_path));
+    recompute_graph_metrics_with_rules(graph, &config.rules);
+}
+
+fn recompute_graph_metrics_with_rules(graph: &mut GraphResult, rules: &[ArchitectureRule]) {
     let mut idx_by_path: HashMap<String, usize> = HashMap::new();
     for (i, n) in graph.nodes.iter_mut().enumerate() {
         n.incoming_count = 0;
         n.outgoing_count = 0;
         n.in_cycle = false;
         n.backwards_count = 0;
+        n.rule_violation_count = 0;
+        n.cochange_count = 0;
         idx_by_path.insert(n.file.relative_path.clone(), i);
     }
 
@@ -536,9 +583,22 @@ fn recompute_graph_metrics(graph: &mut GraphResult) {
         rt_idx.insert(n.file.relative_path.clone(), ni);
     }
 
+    let mut cochange_pairs = 0u32;
     for e in &mut graph.edges {
         e.is_cycle_edge = false;
         e.is_backwards_edge = false;
+        e.is_rule_violation = false;
+        e.rule_violation = None;
+        if e.kind == EdgeKind::Cochange {
+            cochange_pairs += 1;
+            if let Some(&si) = idx_by_path.get(&e.source) {
+                graph.nodes[si].cochange_count += 1;
+            }
+            if let Some(&di) = idx_by_path.get(&e.target) {
+                graph.nodes[di].cochange_count += 1;
+            }
+            continue;
+        }
         if let Some(&si) = idx_by_path.get(&e.source) {
             graph.nodes[si].outgoing_count += 1;
         }
@@ -565,7 +625,20 @@ fn recompute_graph_metrics(graph: &mut GraphResult) {
         }
     }
 
+    let mut rule_violations = 0u32;
+    let mut backwards_total = 0u32;
     for e in &mut graph.edges {
+        if e.kind == EdgeKind::Cochange {
+            continue;
+        }
+        if let Some(rule_label) = check_rule_violation(&e.source, &e.target, rules) {
+            e.is_rule_violation = true;
+            e.rule_violation = Some(rule_label);
+            rule_violations += 1;
+            if let Some(&si) = idx_by_path.get(&e.source) {
+                graph.nodes[si].rule_violation_count += 1;
+            }
+        }
         if e.is_type_only {
             continue;
         }
@@ -581,6 +654,7 @@ fn recompute_graph_metrics(graph: &mut GraphResult) {
             ) {
                 if sr > dr {
                     e.is_backwards_edge = true;
+                    backwards_total += 1;
                     graph.nodes[si].backwards_count += 1;
                 }
             }
@@ -588,8 +662,13 @@ fn recompute_graph_metrics(graph: &mut GraphResult) {
     }
 
     let mut total_symbols = 0u32;
+    let mut cycle_nodes = 0u32;
+    let mut unused_nodes = 0u32;
     for n in &mut graph.nodes {
         total_symbols += n.symbols.len() as u32;
+        if n.in_cycle {
+            cycle_nodes += 1;
+        }
         n.is_hub = n.incoming_count >= 8;
         n.is_unreferenced = n.incoming_count == 0
             && !matches!(
@@ -601,11 +680,112 @@ fn recompute_graph_metrics(graph: &mut GraphResult) {
                     | FileCategory::Test
                     | FileCategory::Docs
             );
+        if n.is_unreferenced {
+            unused_nodes += 1;
+        }
+        n.hotspot_score = compute_hotspot_score(n);
     }
+
+    let health_score = compute_health_score(
+        graph.nodes.len() as u32,
+        cycle_nodes,
+        backwards_total,
+        rule_violations,
+        unused_nodes,
+    );
 
     graph.stats.total_nodes = graph.nodes.len() as u32;
     graph.stats.total_edges = graph.edges.len() as u32;
     graph.stats.total_symbols = total_symbols;
+    graph.stats.rule_violations = rule_violations;
+    graph.stats.cochange_pairs = cochange_pairs;
+    graph.stats.health_score = health_score;
+}
+
+fn canonical_pair(a: &str, b: &str) -> (String, String) {
+    if a <= b {
+        (a.to_string(), b.to_string())
+    } else {
+        (b.to_string(), a.to_string())
+    }
+}
+
+fn compute_hotspot_score(node: &GraphNode) -> u32 {
+    let churn_pts = (node.churn_count.min(10) as f32) * 4.5; // up to 45
+    let size_pts = ((node.file.line_count as f32 / 600.0).min(1.0)) * 20.0; // up to 20
+    let sym_pts = ((node.symbols.len() as f32 / 25.0).min(1.0)) * 10.0; // up to 10
+    let coupling_pts = ((node.outgoing_count as f32 / 15.0).min(1.0)) * 10.0; // up to 10
+    let penalty = (if node.in_cycle { 10.0 } else { 0.0 })
+        + (node.backwards_count.min(3) as f32) * 3.0
+        + (node.rule_violation_count.min(3) as f32) * 5.0;
+    (churn_pts + size_pts + sym_pts + coupling_pts + penalty)
+        .round()
+        .clamp(0.0, 100.0) as u32
+}
+
+fn compute_health_score(
+    total_nodes: u32,
+    cycle_nodes: u32,
+    backwards_edges: u32,
+    rule_violations: u32,
+    unused_nodes: u32,
+) -> u32 {
+    if total_nodes == 0 {
+        return 100;
+    }
+    let cycle_penalty = (cycle_nodes as f32 * 4.0).min(30.0);
+    let backwards_penalty = (backwards_edges as f32 * 3.0).min(20.0);
+    let rule_penalty = (rule_violations as f32 * 6.0).min(30.0);
+    let unused_ratio = (unused_nodes as f32) / (total_nodes as f32);
+    let unused_penalty = (unused_ratio * 25.0).min(20.0);
+    (100.0 - cycle_penalty - backwards_penalty - rule_penalty - unused_penalty)
+        .round()
+        .clamp(0.0, 100.0) as u32
+}
+
+fn check_rule_violation(source: &str, target: &str, rules: &[ArchitectureRule]) -> Option<String> {
+    for rule in rules {
+        if matches_glob(&rule.from, source) && matches_glob(&rule.to, target) {
+            if let Some(name) = rule.name.as_deref().filter(|s| !s.trim().is_empty()) {
+                return Some(name.trim().to_string());
+            }
+            return Some(format!("{} -> {}", rule.from, rule.to));
+        }
+    }
+    None
+}
+
+/// Simple case-insensitive glob matcher supporting `**`, `*`, and `?` on POSIX paths.
+fn matches_glob(pattern: &str, path: &str) -> bool {
+    let p = pattern.replace('\\', "/").to_lowercase();
+    let s = path.replace('\\', "/").to_lowercase();
+    let p_chars: Vec<char> = p.chars().collect();
+    let s_chars: Vec<char> = s.chars().collect();
+    glob_match_dp(&p_chars, &s_chars)
+}
+
+fn glob_match_dp(p: &[char], s: &[char]) -> bool {
+    let (m, n) = (p.len(), s.len());
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[0][0] = true;
+    for i in 1..=m {
+        if p[i - 1] == '*' {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=m {
+        let is_double_star = p[i - 1] == '*' && i >= 2 && p[i - 2] == '*';
+        for j in 1..=n {
+            if is_double_star {
+                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+            } else if p[i - 1] == '*' {
+                dp[i][j] = dp[i - 1][j] || (s[j - 1] != '/' && dp[i][j - 1]);
+            } else if p[i - 1] == '?' || p[i - 1] == s[j - 1] {
+                dp[i][j] = dp[i - 1][j - 1];
+            }
+        }
+    }
+    dp[m][n]
 }
 
 const MAX_TRACE_STEPS: usize = 16;
@@ -1008,6 +1188,88 @@ fn read_git_churn(root: &Path, git_prefix: &str) -> HashMap<String, u32> {
         }
     }
     map
+}
+
+const MAX_COCHANGE_COMMITS: usize = 250;
+const MAX_FILES_PER_COMMIT: usize = 20;
+const MIN_COCHANGE_COUNT: u32 = 2;
+const MAX_COCHANGE_EDGES: usize = 60;
+
+fn read_git_cochanges(
+    root: &Path,
+    git_prefix: &str,
+    known_paths: &HashSet<String>,
+    direct_pairs: &HashSet<(String, String)>,
+) -> Vec<GraphEdge> {
+    let Some(text) = run_git_with_timeout(
+        root,
+        &[
+            "-c",
+            "core.quotePath=false",
+            "log",
+            "--name-only",
+            "--since=30 days ago",
+            "--pretty=format:___BB_COMMIT___",
+        ],
+        Duration::from_secs(5),
+    ) else {
+        return Vec::new();
+    };
+
+    let mut pair_counts: HashMap<(String, String), u32> = HashMap::new();
+    let mut commits_seen = 0usize;
+
+    for block in text.split("___BB_COMMIT___") {
+        if commits_seen >= MAX_COCHANGE_COMMITS {
+            break;
+        }
+        let mut files: Vec<String> = block
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .filter_map(|l| strip_git_prefix(l, git_prefix))
+            .filter(|rel| known_paths.contains(rel))
+            .collect();
+        files.sort();
+        files.dedup();
+        if files.len() < 2 || files.len() > MAX_FILES_PER_COMMIT {
+            continue;
+        }
+        commits_seen += 1;
+        for i in 0..files.len() {
+            for j in (i + 1)..files.len() {
+                let pair = canonical_pair(&files[i], &files[j]);
+                if direct_pairs.contains(&pair) {
+                    continue;
+                }
+                *pair_counts.entry(pair).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut ranked: Vec<((String, String), u32)> = pair_counts
+        .into_iter()
+        .filter(|(_, count)| *count >= MIN_COCHANGE_COUNT)
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(MAX_COCHANGE_EDGES);
+
+    ranked
+        .into_iter()
+        .map(|((source, target), count)| GraphEdge {
+            source,
+            target,
+            kind: EdgeKind::Cochange,
+            label: format!("co-change ({count}x)"),
+            line: 0,
+            target_line: None,
+            is_type_only: false,
+            is_cycle_edge: false,
+            is_backwards_edge: false,
+            is_rule_violation: false,
+            rule_violation: None,
+        })
+        .collect()
 }
 
 /// Strips JSONC line (`//`) and block (`/* */`) comments plus trailing commas while preserving strings.
@@ -2027,6 +2289,9 @@ mod tests {
             incoming_count: 40,
             in_cycle: false,
             backwards_count: 0,
+            rule_violation_count: 0,
+            cochange_count: 0,
+            hotspot_score: 0,
             is_hub: true,
             is_unreferenced: false,
             churn_count: 0,
@@ -2053,6 +2318,9 @@ mod tests {
                 incoming_count: 0,
                 in_cycle: false,
                 backwards_count: 0,
+                rule_violation_count: 0,
+                cochange_count: 0,
+                hotspot_score: 0,
                 is_hub: false,
                 is_unreferenced: false,
                 churn_count: 0,
@@ -2069,6 +2337,8 @@ mod tests {
                 is_type_only: false,
                 is_cycle_edge: false,
                 is_backwards_edge: false,
+                is_rule_violation: false,
+                rule_violation: None,
             });
         }
         let graph = GraphResult {
