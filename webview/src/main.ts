@@ -3,9 +3,12 @@ import { BlackboxCanvas, type EdgeMode, type NavMode, type QuickFilter, type Zoo
 import type { EditorPortal } from './editorPortal';
 import type { ScreenRect } from './canvas';
 import { CanvasMinimap } from './minimap';
+import { createFrameworkIcon } from './frameworkIcons';
+import { ErdView } from './erdView';
 import type { LayoutMode } from './layout';
 import type {
   BlastRadiusResult,
+  DetectedFramework,
   ExplodeResult,
   GitCommitSummary,
   GitDiffResult,
@@ -62,6 +65,15 @@ const inspBody = document.getElementById('insp-body')!;
 const engineDot = document.getElementById('engine-dot')!;
 const rootSelect = document.getElementById('root-select') as HTMLSelectElement;
 const healthPills = document.getElementById('health-pills')!;
+const btnModePopover = document.getElementById('btn-mode-popover')!;
+const modePopover = document.getElementById('mode-popover')!;
+const modeLabel = document.getElementById('mode-label')!;
+const dbViewContainer = document.getElementById('db-view')!;
+const stackAnchor = document.getElementById('stack-anchor')!;
+const btnStackPopover = document.getElementById('btn-stack-popover')!;
+const stackPopover = document.getElementById('stack-popover')!;
+const stackIcons = document.getElementById('stack-icons')!;
+const stackPopoverList = document.getElementById('stack-popover-list')!;
 const livePillWrap = document.getElementById('live-pill-wrap')!;
 const livePill = document.getElementById('live-pill')!;
 const livePillDismiss = document.getElementById('live-pill-dismiss')!;
@@ -1007,6 +1019,8 @@ function startGuidedTour(paths: string[]): void {
 toastClose.addEventListener('click', clearToast);
 
 const popoverPairs: { btn: HTMLElement; panel: HTMLElement }[] = [
+  { btn: btnModePopover, panel: modePopover },
+  { btn: btnStackPopover, panel: stackPopover },
   { btn: btnViewPopover, panel: viewPopover },
   { btn: btnLivePopover, panel: livePopover },
 ];
@@ -1509,6 +1523,76 @@ function renderLanguageChips(nodes: GraphNode[]): void {
   languageFilterChips.classList.remove('hidden');
 }
 
+function renderFrameworkBadges(frameworks: DetectedFramework[]): void {
+  stackIcons.innerHTML = '';
+  stackPopoverList.innerHTML = '';
+
+  if (frameworks.length === 0) {
+    stackAnchor.classList.add('hidden');
+    stackPopover.classList.add('hidden');
+    btnStackPopover.setAttribute('aria-expanded', 'false');
+    return;
+  }
+
+  const maxInline = 5;
+  const formatKind = (kind: DetectedFramework['kind']): string =>
+    kind === 'buildTool' ? 'build tool' : kind;
+  const formatTitle = (fw: DetectedFramework): string => {
+    const parts = [fw.name];
+    if (fw.version) {
+      parts.push(fw.version);
+    }
+    parts.push(`${formatKind(fw.kind)} · ${fw.ecosystem}`);
+    if (fw.source) {
+      parts.push(`from ${fw.source}`);
+    }
+    return parts.join(' — ');
+  };
+
+  for (const fw of frameworks.slice(0, maxInline)) {
+    const icon = createFrameworkIcon(fw, 14);
+    icon.title = formatTitle(fw);
+    stackIcons.appendChild(icon);
+  }
+  if (frameworks.length > maxInline) {
+    const more = document.createElement('span');
+    more.className = 'stack-more';
+    more.textContent = `+${frameworks.length - maxInline}`;
+    stackIcons.appendChild(more);
+  }
+  btnStackPopover.title = `Tech stack: ${frameworks.map((f) => f.name).join(', ')}`;
+  stackAnchor.classList.remove('hidden');
+
+  for (const fw of frameworks) {
+    const row = document.createElement('div');
+    row.className = 'stack-item';
+    row.title = formatTitle(fw);
+
+    const main = document.createElement('div');
+    main.className = 'stack-item-main';
+    main.appendChild(createFrameworkIcon(fw, 15));
+
+    const name = document.createElement('span');
+    name.className = 'stack-item-name';
+    name.textContent = fw.name;
+    main.appendChild(name);
+
+    if (fw.version) {
+      const ver = document.createElement('span');
+      ver.className = 'stack-item-version';
+      ver.textContent = fw.version;
+      main.appendChild(ver);
+    }
+
+    const meta = document.createElement('span');
+    meta.className = 'stack-item-meta';
+    meta.textContent = formatKind(fw.kind);
+
+    row.append(main, meta);
+    stackPopoverList.appendChild(row);
+  }
+}
+
 function renderHealthPills(): void {
   const counts = canvas.getHealthCounts();
   const ruleCount = currentNodes.reduce((acc, n) => acc + (n.ruleViolationCount ?? 0), 0);
@@ -1630,6 +1714,99 @@ function closeDiffModal(): void {
   diffKeyController = null;
 }
 
+type VisualizerMode = 'code' | 'db';
+let currentMode: VisualizerMode = 'code';
+let dbLoadedOnce = false;
+const erdView = new ErdView(dbViewContainer, {
+  onOpenSource: (relativePath, line) => {
+    vscode.postMessage({ type: 'file:open', relativePath, line });
+  },
+  onQuickPeek: (relativePath, line) => {
+    vscode.postMessage({ type: 'file:read', relativePath });
+    void line;
+  },
+  onJumpToCode: (relativePath) => {
+    setVisualizerMode('code');
+    requestAnimationFrame(() => {
+      canvas.setSelectedPath(relativePath);
+      canvas.focusNode(relativePath);
+    });
+  },
+  onRescan: () => {
+    vscode.postMessage({ type: 'db:scan' });
+  },
+  onRequestTimeline: () => {
+    vscode.postMessage({ type: 'db:timeline' });
+  },
+  onRequestDiff: (baseRef) => {
+    vscode.postMessage({ type: 'db:diff', baseRef });
+  },
+  onRequestCodeUsages: (table) => {
+    vscode.postMessage({ type: 'db:codeUsages', table });
+  },
+  onRequestBlastRadius: (table, column) => {
+    vscode.postMessage({ type: 'db:blastRadius', table, column });
+  },
+  onSaveNote: (table, note) => {
+    vscode.postMessage({ type: 'db:noteSet', table, note });
+  },
+  onSaveView: (name, tables, positions) => {
+    vscode.postMessage({ type: 'db:viewSave', name, tables, positions });
+  },
+  onDeleteView: (name) => {
+    vscode.postMessage({ type: 'db:viewDelete', name });
+  },
+  onExportFile: (defaultName, content, isBase64) => {
+    vscode.postMessage({ type: 'db:exportFile', defaultName, content, isBase64 });
+  },
+  onCreateMigration: (fileName, sql) => {
+    vscode.postMessage({ type: 'db:createMigration', fileName, sql });
+  },
+  onLiveConnect: (prompt) => {
+    vscode.postMessage({ type: 'db:liveConnect', prompt });
+  },
+  onLiveDisconnect: () => {
+    vscode.postMessage({ type: 'db:liveDisconnect' });
+  },
+  onLivePreview: (table) => {
+    vscode.postMessage({ type: 'db:livePreview', table });
+  },
+  onCopyText: (text, label) => {
+    void navigator.clipboard.writeText(text).then(
+      () => showToast(`Copied ${label} to clipboard`, 'info', 2200),
+      () => showToast(`Could not copy ${label}`, 'error')
+    );
+  },
+});
+
+function setVisualizerMode(mode: VisualizerMode): void {
+  currentMode = mode;
+  document.body.classList.toggle('mode-db', mode === 'db');
+  dbViewContainer.classList.toggle('hidden', mode !== 'db');
+  modeLabel.textContent = mode === 'db' ? 'DB' : 'Code';
+  modePopover.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.mode === mode);
+  });
+  searchInput.placeholder = mode === 'db' ? 'Search tables' : 'Search';
+  closeAllPopovers();
+  if (mode === 'db' && !dbLoadedOnce) {
+    dbLoadedOnce = true;
+    vscode.postMessage({ type: 'db:scan' });
+  }
+  if (mode === 'db') {
+    erdView.setSearchQuery(searchInput.value);
+    requestAnimationFrame(() => erdView.fitToView());
+  }
+}
+
+modePopover.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const next = btn.dataset.mode === 'db' ? 'db' : 'code';
+    setVisualizerMode(next);
+  });
+});
+
 searchInput.addEventListener('input', () => {
   searchMatchIndex = 0;
   if (searchDebounceTimer !== null) {
@@ -1637,6 +1814,10 @@ searchInput.addEventListener('input', () => {
   }
   searchDebounceTimer = window.setTimeout(() => {
     searchDebounceTimer = null;
+    if (currentMode === 'db') {
+      erdView.setSearchQuery(searchInput.value);
+      return;
+    }
     canvas.setSearchQuery(searchInput.value);
     updateSearchUI();
   }, 120);
@@ -1645,6 +1826,10 @@ searchInput.addEventListener('input', () => {
 searchInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
     e.preventDefault();
+    if (currentMode === 'db') {
+      erdView.focusFirstMatch();
+      return;
+    }
     if (searchMatches.length > 0) {
       if (searchMatches.length > 1) {
         searchMatchIndex =
@@ -2990,7 +3175,7 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
 
       const { nodes, edges, routes, stats } = msg.payload;
       const wasInitialLoad = isInitialGraphLoad;
-      const preserveCamera = !isInitialGraphLoad && isPendingRescan;
+      const preserveCamera = !wasInitialLoad;
       isInitialGraphLoad = false;
       isPendingRescan = false;
       currentNodes = nodes;
@@ -3012,12 +3197,64 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       hiddenToggleLabel.textContent =
         stats.hiddenFiles > 0 ? `Configs & Tests (+${stats.hiddenFiles})` : 'Configs & Tests';
       canvas.setGraph(nodes, edges, routes, { preserveCamera });
+      renderFrameworkBadges(msg.payload.frameworks ?? []);
       renderLanguageChips(nodes);
       renderHealthPills();
       updateSearchUI();
       if (selectedInspectPath) {
         renderInspector(selectedInspectPath);
       }
+      break;
+    }
+    case 'db:schemaResult': {
+      dbLoadedOnce = true;
+      btnRescan.classList.remove('spinning');
+      btnRescan.textContent = 'Rescan';
+      btnRescan.title = 'Rescan workspace';
+      erdView.setSchema(msg.payload);
+      break;
+    }
+    case 'db:timelineResult': {
+      erdView.setTimeline(msg.payload);
+      break;
+    }
+    case 'db:diffResult': {
+      erdView.setSchemaDiff(msg.payload);
+      break;
+    }
+    case 'db:codeUsagesResult': {
+      erdView.setCodeUsages(msg.payload.table, msg.payload.usages);
+      break;
+    }
+    case 'db:blastRadiusResult': {
+      erdView.setBlastRadius(msg.payload);
+      break;
+    }
+    case 'db:queryEvent': {
+      erdView.recordQueryEvent(msg.payload);
+      break;
+    }
+    case 'db:nPlusOneAlert': {
+      erdView.recordNPlusOne(msg.payload);
+      showToast(`N+1 detected on ${msg.payload.table} (${msg.payload.count}x SELECTs)`, 'info', 4000);
+      break;
+    }
+    case 'db:focusTable': {
+      setVisualizerMode('db');
+      requestAnimationFrame(() => erdView.focusTableByName(msg.payload.table));
+      break;
+    }
+    case 'db:liveResult': {
+      erdView.setLiveResult(msg.payload);
+      if (msg.payload?.error) {
+        showToast(msg.payload.error, 'error');
+      } else if (msg.payload) {
+        showToast(`Connected live ${msg.payload.dialect} (${msg.payload.tables.length} tables, ${msg.payload.drift.length} drift)`, 'info', 3600);
+      }
+      break;
+    }
+    case 'db:livePreviewResult': {
+      erdView.showLivePreview(msg.payload);
       break;
     }
     case 'file:content': {
@@ -3073,6 +3310,7 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
     case 'workspace:metadata': {
       notesMap = msg.payload.notes ?? {};
       canvas.setNotes(notesMap);
+      erdView.setMetadata(msg.payload.dbNotes ?? {}, msg.payload.dbViews ?? []);
       renderSavedFlows(msg.payload.savedFlows ?? []);
       if (selectedInspectPath && document.activeElement?.className !== 'insp-note-box') {
         renderInspector(selectedInspectPath);
@@ -3246,9 +3484,57 @@ interface PaletteItem {
 let paletteItems: PaletteItem[] = [];
 let paletteIndex = 0;
 
+function rankPaletteItems(base: PaletteItem[], q: string): PaletteItem[] {
+  if (!q) {
+    return base.slice(0, 40);
+  }
+  const scored: { item: PaletteItem; rank: number }[] = [];
+  for (const item of base) {
+    const lbl = item.label.toLowerCase();
+    const meta = item.meta.toLowerCase();
+    const baseName = lbl.split('/').pop() ?? lbl;
+    let rank = -1;
+    if (baseName === q) {
+      rank = 0;
+    } else if (baseName.startsWith(q)) {
+      rank = 1;
+    } else if (baseName.includes(q)) {
+      rank = 2;
+    } else if (lbl.includes(q)) {
+      rank = 3;
+    } else if (meta.includes(q)) {
+      rank = 4;
+    }
+    if (rank >= 0) {
+      scored.push({ item, rank });
+    }
+  }
+  scored.sort((a, b) => a.rank - b.rank || a.item.label.localeCompare(b.item.label));
+  return scored.slice(0, 40).map((s) => s.item);
+}
+
 function buildPaletteItems(query: string): PaletteItem[] {
   const q = query.trim().toLowerCase();
+  if (currentMode === 'db') {
+    const dbBase: PaletteItem[] = [
+      { label: 'Switch to Code view', meta: 'Mode', run: () => setVisualizerMode('code') },
+      ...erdView.getPaletteItems(),
+      { label: 'Open settings', meta: 'Prefs', run: () => openSettingsModal() },
+      {
+        label: runtimeRunning ? 'Stop live runtime listener' : 'Start live runtime listener',
+        meta: 'Runtime',
+        run: () => vscode.postMessage({ type: 'runtime:toggle', enabled: !runtimeRunning }),
+      },
+      {
+        label: mcpRunning ? 'Stop MCP server' : 'Start MCP server',
+        meta: 'AI / MCP',
+        run: () => vscode.postMessage({ type: 'mcp:toggle', enabled: !mcpRunning }),
+      },
+    ];
+    return rankPaletteItems(dbBase, q);
+  }
   const base: PaletteItem[] = [
+    { label: 'Switch to DB view', meta: 'Mode', run: () => setVisualizerMode('db') },
     { label: 'Fit all files in view', meta: '0', run: () => canvas.fitToView() },
     { label: 'Rescan workspace', meta: 'Action', run: () => triggerRescan() },
     { label: 'Layout: Flow layers', meta: 'Layout', run: () => switchLayout('flow') },
@@ -3418,32 +3704,7 @@ function buildPaletteItems(query: string): PaletteItem[] {
       },
     });
   }
-  if (!q) {
-    return base.slice(0, 40);
-  }
-  const scored: { item: PaletteItem; rank: number }[] = [];
-  for (const item of base) {
-    const lbl = item.label.toLowerCase();
-    const meta = item.meta.toLowerCase();
-    const baseName = lbl.split('/').pop() ?? lbl;
-    let rank = -1;
-    if (baseName === q) {
-      rank = 0;
-    } else if (baseName.startsWith(q)) {
-      rank = 1;
-    } else if (baseName.includes(q)) {
-      rank = 2;
-    } else if (lbl.includes(q)) {
-      rank = 3;
-    } else if (meta.includes(q)) {
-      rank = 4;
-    }
-    if (rank >= 0) {
-      scored.push({ item, rank });
-    }
-  }
-  scored.sort((a, b) => a.rank - b.rank || a.item.label.localeCompare(b.item.label));
-  return scored.slice(0, 40).map((s) => s.item);
+  return rankPaletteItems(base, q);
 }
 
 function toggleCheckbox(el: HTMLInputElement): void {
@@ -3462,7 +3723,7 @@ function renderPaletteList(): void {
     const empty = document.createElement('div');
     empty.className = 'palette-meta';
     empty.style.padding = '12px';
-    empty.textContent = 'No matching commands or files';
+    empty.textContent = currentMode === 'db' ? 'No matching commands or tables' : 'No matching commands or files';
     paletteList.appendChild(empty);
     return;
   }
@@ -3493,6 +3754,8 @@ function renderPaletteList(): void {
 function openPalette(): void {
   closeAllPopovers();
   closeNodeMenu(true);
+  paletteInput.placeholder =
+    currentMode === 'db' ? 'Type a command or table name' : 'Type a command or file name';
   paletteInput.value = '';
   paletteIndex = 0;
   paletteItems = buildPaletteItems('');
@@ -3607,6 +3870,8 @@ window.addEventListener('keydown', (e) => {
       closeNodeMenu(true);
     } else if (popoverPairs.some(({ panel }) => !panel.classList.contains('hidden'))) {
       closeAllPopovers();
+    } else if (currentMode === 'db' && erdView.handleEscape()) {
+      return;
     } else if (!diffModal.classList.contains('hidden')) {
       closeDiffModal();
     } else if (!explodeModal.classList.contains('hidden')) {
@@ -3686,6 +3951,10 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
+  if (e.key === ' ' && currentMode === 'db' && erdView.handleSpaceQuickPeek()) {
+    e.preventDefault();
+    return;
+  }
   if (e.key === ' ' && selectedInspectPath) {
     e.preventDefault();
     openQuickPeek(selectedInspectPath);
@@ -3745,6 +4014,9 @@ window.addEventListener('keydown', (e) => {
       return;
     }
     if (k === 'b') {
+      if (currentMode === 'db' && erdView.triggerBlastForSelected()) {
+        return;
+      }
       vscode.postMessage({
         type: 'blast:request',
         fromPath: selectedInspectPath,
@@ -4040,7 +4312,11 @@ rootSelect.addEventListener('change', () => {
   livePillWrap.classList.add('hidden');
   loadingText.textContent = 'Scanning workspace folder…';
   loadingOverlay.classList.remove('hidden');
+  dbLoadedOnce = false;
   vscode.postMessage({ type: 'workspace:selectRoot', rootPath: rootSelect.value });
+  if (currentMode === 'db') {
+    vscode.postMessage({ type: 'db:scan' });
+  }
 });
 
 // Interactive Guide: clicking a guide item opens/highlights the real control
@@ -4063,6 +4339,12 @@ document.querySelectorAll<HTMLButtonElement>('[data-guide-target]').forEach((btn
 });
 
 function triggerRescan(): void {
+  if (currentMode === 'db') {
+    btnRescan.classList.add('spinning');
+    btnRescan.textContent = 'Scanning…';
+    vscode.postMessage({ type: 'db:scan' });
+    return;
+  }
   isPendingRescan = true;
   btnRescan.classList.add('spinning');
   btnRescan.textContent = 'Scanning…';
