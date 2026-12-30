@@ -164,6 +164,7 @@ let mcpToken = '';
 let currentNodes: GraphNode[] = [];
 let currentRoutes: HttpEndpoint[] = [];
 let currentEdges: GraphEdge[] = [];
+let lastHealthScore: number | null = null;
 let activeFilter: QuickFilter = 'none';
 let activeLanguage: string | null = null;
 let searchMatches: string[] = [];
@@ -676,6 +677,299 @@ function generateMermaidFromTrace(): string {
   return lines.join('\n');
 }
 
+function generateScopedContextMarkdown(): string {
+  const paths = lastTracePaths.length > 0
+    ? lastTracePaths
+    : selectedInspectPath
+      ? [selectedInspectPath]
+      : [];
+  if (paths.length === 0) {
+    return '';
+  }
+  const pathSet = new Set(paths);
+  const modeLabel = lastTracePaths.length > 0
+    ? (lastTraceMode === 'blast' ? 'Blast Radius' : 'Request Flow Trace')
+    : 'Selected File';
+  const lines: string[] = [
+    `## Blackbox Scoped Context (${modeLabel})`,
+    `Health: ${lastHealthScore ?? 100}/100 · Files: ${paths.length}`,
+    '',
+    '### Files',
+  ];
+  for (const p of paths) {
+    const node = currentNodes.find((n) => n.file.relativePath === p);
+    const diag = canvas.getDiagnostics(p);
+    const note = notesMap[p];
+    const role = node?.file.category ?? 'source';
+    const syms = node ? node.symbols.slice(0, 12).map((s) => s.name).join(', ') : '';
+    const flags: string[] = [];
+    if (node?.inCycle) flags.push('CYCLE');
+    if ((node?.ruleViolationCount ?? 0) > 0) flags.push(`${node?.ruleViolationCount} RULE VIOLATION`);
+    if (diag && diag.errorCount > 0) flags.push(`${diag.errorCount} ERR`);
+    lines.push(`- \`${p}\` (${role}${node ? `, ${node.file.lineCount}L` : ''})${flags.length ? ` [${flags.join(', ')}]` : ''}`);
+    if (syms) {
+      lines.push(`  - Symbols: ${syms}`);
+    }
+    if (note) {
+      lines.push(`  - Note: ${note}`);
+    }
+  }
+  const scopedRoutes = currentRoutes.filter((r) => pathSet.has(r.filePath));
+  if (scopedRoutes.length > 0) {
+    lines.push('', '### HTTP Route Contracts');
+    for (const r of scopedRoutes) {
+      lines.push(`- \`${r.method} ${r.rawPath}\` -> \`${r.filePath}:${r.line}\` (${r.handlerName}, ${r.framework})`);
+    }
+  }
+  const scopedEdges = currentEdges.filter(
+    (e) => pathSet.has(e.source) && pathSet.has(e.target) && e.kind !== 'cochange'
+  );
+  if (scopedEdges.length > 0) {
+    lines.push('', '### Dependencies');
+    for (const e of scopedEdges) {
+      const warn = e.isRuleViolation
+        ? ` [RULE: ${e.ruleViolation ?? 'violation'}]`
+        : e.isCycleEdge
+          ? ' [CYCLE]'
+          : e.isBackwardsEdge
+            ? ' [BACKWARDS]'
+            : '';
+      lines.push(`- \`${e.source}\` -> \`${e.target}\` (${e.kind})${warn}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+function generateStructurizrDslFromTrace(): string {
+  const paths = lastTracePaths.length > 0
+    ? lastTracePaths
+    : currentNodes.slice(0, 30).map((n) => n.file.relativePath);
+  if (paths.length === 0) {
+    return '';
+  }
+  const idByPath = new Map<string, string>();
+  const lines = [
+    'workspace "Blackbox Export" {',
+    '  model {',
+    '    app = softwareSystem "Application" {',
+    '      service = container "Service" {',
+  ];
+  paths.forEach((p, idx) => {
+    const id = `c${idx}`;
+    idByPath.set(p, id);
+    const name = (p.split('/').pop() ?? p).replace(/"/g, "'");
+    const node = currentNodes.find((n) => n.file.relativePath === p);
+    const role = node?.file.category ?? 'component';
+    lines.push(`        ${id} = component "${name}" "${p}" "${role}"`);
+  });
+  for (const e of currentEdges) {
+    if (e.kind === 'cochange') continue;
+    const s = idByPath.get(e.source);
+    const t = idByPath.get(e.target);
+    if (s && t) {
+      lines.push(`        ${s} -> ${t} "${e.kind}"`);
+    }
+  }
+  lines.push(
+    '      }',
+    '    }',
+    '  }',
+    '  views {',
+    '    component service "Flow" {',
+    '      include *',
+    '      autoLayout lr',
+    '    }',
+    '  }',
+    '}'
+  );
+  return lines.join('\n');
+}
+
+function generateSvgFromTrace(): string {
+  const paths = lastTracePaths.length > 0
+    ? lastTracePaths
+    : currentNodes.slice(0, 16).map((n) => n.file.relativePath);
+  if (paths.length === 0) {
+    return '';
+  }
+  const boxW = 190;
+  const boxH = 44;
+  const gapX = 56;
+  const pad = 24;
+  const width = pad * 2 + paths.length * boxW + Math.max(0, paths.length - 1) * gapX;
+  const height = pad * 2 + boxH;
+  const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const nodesSvg: string[] = [];
+  const edgesSvg: string[] = [];
+  paths.forEach((p, i) => {
+    const x = pad + i * (boxW + gapX);
+    const y = pad;
+    const label = esc(p.split('/').pop() ?? p);
+    nodesSvg.push(
+      `<rect x="${x}" y="${y}" width="${boxW}" height="${boxH}" rx="8" fill="#17171b" stroke="#38bdf8" stroke-width="1.5"/>` +
+      `<text x="${x + boxW / 2}" y="${y + boxH / 2 + 4}" text-anchor="middle" fill="#f4f4f5" font-family="ui-monospace,monospace" font-size="12">${label}</text>`
+    );
+    if (i < paths.length - 1) {
+      const x1 = x + boxW;
+      const x2 = x + boxW + gapX;
+      const cy = y + boxH / 2;
+      edgesSvg.push(`<line x1="${x1}" y1="${cy}" x2="${x2 - 4}" y2="${cy}" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#arrow)"/>`);
+    }
+  });
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">` +
+    `<defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#94a3b8"/></marker></defs>` +
+    `<rect width="100%" height="100%" fill="#0a0a0c"/>${edgesSvg.join('')}${nodesSvg.join('')}</svg>`;
+}
+
+function generatePrMarkdownSummary(): string {
+  const counts = canvas.getHealthCounts();
+  const ruleCount = currentNodes.reduce((acc, n) => acc + (n.ruleViolationCount ?? 0), 0);
+  const cochangeCount = currentEdges.filter((e) => e.kind === 'cochange').length;
+  const lines = [
+    '### Architecture Summary (Blackbox Viewer)',
+    `- **Health Score:** ${lastHealthScore ?? 100}/100`,
+    `- **Files / Edges:** ${currentNodes.length} files, ${currentEdges.length} edges`,
+    `- **Issues:** ${counts.cycles} cycles · ${counts.backwards} backwards · ${ruleCount} rule violations · ${counts.errors} errors`,
+    `- **Temporal Co-Change Pairs (30d):** ${cochangeCount}`,
+  ];
+  const mermaid = generateMermaidFromTrace();
+  if (mermaid) {
+    lines.push('', '```mermaid', mermaid, '```');
+  }
+  return lines.join('\n');
+}
+
+function openControlFlowOverlay(filePath: string, previewLines: string[]): void {
+  const modal = document.getElementById('explode-modal');
+  if (!modal) {
+    return;
+  }
+  interface CfgStep {
+    kind: 'entry' | 'branch' | 'loop' | 'return' | 'exit';
+    label: string;
+    line: number;
+  }
+  const steps: CfgStep[] = [{ kind: 'entry', label: `Entry: ${filePath.split('/').pop() ?? filePath}`, line: 1 }];
+  previewLines.forEach((raw, idx) => {
+    if (steps.length >= 28) {
+      return;
+    }
+    const line = raw.trim();
+    if (!line || line.startsWith('//') || line.startsWith('#')) {
+      return;
+    }
+    const lineNo = idx + 1;
+    if (/^(?:if|else\s+if|elif|switch|match)\b/.test(line)) {
+      steps.push({ kind: 'branch', label: line.slice(0, 44), line: lineNo });
+    } else if (/^(?:for|while|loop)\b/.test(line)) {
+      steps.push({ kind: 'loop', label: line.slice(0, 44), line: lineNo });
+    } else if (/^(?:return|throw|raise|break)\b/.test(line)) {
+      steps.push({ kind: 'return', label: line.slice(0, 44), line: lineNo });
+    }
+  });
+  steps.push({ kind: 'exit', label: 'Exit', line: previewLines.length || 1 });
+
+  const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const boxW = 420;
+  const boxH = 34;
+  const gap = 18;
+  const svgH = 24 + steps.length * (boxH + gap);
+  const colorFor = (k: CfgStep['kind']) =>
+    k === 'branch' ? '#e5a93b' : k === 'loop' ? '#38bdf8' : k === 'return' ? '#f43f5e' : '#4cc38a';
+
+  const bodySvg = steps
+    .map((s, i) => {
+      const y = 12 + i * (boxH + gap);
+      const col = colorFor(s.kind);
+      const arrow =
+        i < steps.length - 1
+          ? `<line x1="${boxW / 2 + 12}" y1="${y + boxH}" x2="${boxW / 2 + 12}" y2="${y + boxH + gap - 2}" stroke="#6b6b76" stroke-width="1.5"/>`
+          : '';
+      return (
+        `<rect x="12" y="${y}" width="${boxW}" height="${boxH}" rx="7" fill="#17171b" stroke="${col}" stroke-width="1.4"/>` +
+        `<text x="24" y="${y + 21}" fill="#f4f4f5" font-family="ui-monospace,monospace" font-size="11.5">[L${s.line}] ${esc(s.label)}</text>` +
+        arrow
+      );
+    })
+    .join('');
+
+  modal.innerHTML = '';
+  const header = document.createElement('div');
+  header.className = 'popover-row-between';
+  header.style.marginBottom = '10px';
+  const title = document.createElement('strong');
+  title.textContent = `Control Flow · ${filePath.split('/').pop() ?? filePath}`;
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'insp-close';
+  close.textContent = '×';
+  close.addEventListener('click', () => modal.classList.add('hidden'));
+  header.append(title, close);
+
+  const wrap = document.createElement('div');
+  wrap.style.overflow = 'auto';
+  wrap.style.maxHeight = '68vh';
+  wrap.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="${boxW + 24}" height="${svgH}" viewBox="0 0 ${boxW + 24} ${svgH}">${bodySvg}</svg>`;
+
+  modal.append(header, wrap);
+  modal.classList.remove('hidden');
+}
+
+function startGuidedTour(paths: string[]): void {
+  if (paths.length === 0) {
+    showToast('Run a Trace or Blast Radius first to start a tour.', 'info', 2200);
+    return;
+  }
+  let idx = 0;
+  const renderStep = () => {
+    const p = paths[idx];
+    const node = currentNodes.find((n) => n.file.relativePath === p);
+    const note = notesMap[p];
+    const name = p.split('/').pop() ?? p;
+    const notePart = note ? ` — "${note}"` : ' (no note saved)';
+    traceBar.innerHTML = '';
+    const badge = document.createElement('span');
+    badge.className = 'trace-summary';
+    badge.textContent = `Tour ${idx + 1}/${paths.length}`;
+    const info = document.createElement('span');
+    info.className = 'trace-step';
+    info.textContent = `${name} [${node?.file.category ?? 'source'}]${notePart}`;
+    info.title = p;
+    const prev = document.createElement('button');
+    prev.type = 'button';
+    prev.className = 'trace-close';
+    prev.textContent = '‹';
+    prev.title = 'Previous tour step';
+    prev.addEventListener('click', () => {
+      idx = (idx - 1 + paths.length) % paths.length;
+      renderStep();
+    });
+    const next = document.createElement('button');
+    next.type = 'button';
+    next.className = 'trace-close';
+    next.textContent = '›';
+    next.title = 'Next tour step';
+    next.addEventListener('click', () => {
+      idx = (idx + 1) % paths.length;
+      renderStep();
+    });
+    const exit = document.createElement('button');
+    exit.type = 'button';
+    exit.className = 'trace-close';
+    exit.textContent = '×';
+    exit.title = 'Exit tour';
+    exit.addEventListener('click', () => {
+      traceBar.classList.add('hidden');
+      canvas.clearTrace();
+    });
+    traceBar.append(badge, info, prev, next, exit);
+    traceBar.classList.remove('hidden');
+    canvas.setSelectedPath(p);
+    canvas.focusNode(p);
+  };
+  renderStep();
+}
+
 toastClose.addEventListener('click', clearToast);
 
 const popoverPairs: { btn: HTMLElement; panel: HTMLElement }[] = [
@@ -753,7 +1047,8 @@ function ensureEditorPortal(): Promise<EditorPortal> {
           });
         },
         onClose: () => {
-          canvas.restoreCamera();
+          // Only close Quick Peek — keep the selected node and current camera zoom intact.
+          // Pressing Escape again on the canvas will deselect the node and restore the previous zoom.
         },
       });
       inst.setTheme(pendingEditorTheme);
@@ -1159,10 +1454,27 @@ function renderLanguageChips(nodes: GraphNode[]): void {
 
 function renderHealthPills(): void {
   const counts = canvas.getHealthCounts();
+  const ruleCount = currentNodes.reduce((acc, n) => acc + (n.ruleViolationCount ?? 0), 0);
   healthPills.innerHTML = '';
+
+  if (currentNodes.length > 0) {
+    const baseScore = lastHealthScore ?? 100;
+    const diagPenalty = Math.min(20, counts.errors * 3);
+    const liveScore = Math.max(0, Math.min(100, baseScore - diagPenalty));
+    const scoreBtn = document.createElement('button');
+    scoreBtn.type = 'button';
+    scoreBtn.className = `health-pill ${liveScore >= 80 ? 'pill-mod' : liveScore >= 55 ? 'pill-backwards' : 'pill-error'}`;
+    scoreBtn.textContent = `${liveScore}/100`;
+    scoreBtn.title = `Architecture health score (${liveScore}/100, incl. live diagnostics)`;
+    scoreBtn.addEventListener('click', () => {
+      setFilterState(activeFilter === 'deadcode' ? 'none' : 'deadcode');
+    });
+    healthPills.appendChild(scoreBtn);
+  }
 
   const defs: { count: number; label: string; cls: string; filter: QuickFilter }[] = [
     { count: counts.errors, label: counts.errors === 1 ? 'error' : 'errors', cls: 'pill-error', filter: 'errors' },
+    { count: ruleCount, label: ruleCount === 1 ? 'rule' : 'rules', cls: 'pill-error', filter: 'rules' },
     { count: counts.cycles, label: counts.cycles === 1 ? 'cycle' : 'cycles', cls: 'pill-cycle', filter: 'cycles' },
     { count: counts.backwards, label: 'reverse', cls: 'pill-backwards', filter: 'backwards' },
     { count: counts.modified, label: 'mod', cls: 'pill-mod', filter: 'changed' },
@@ -1314,6 +1626,27 @@ function renderTraceBar(trace: TraceResult): void {
     traceBar.append(prevStep, nextStep);
   }
 
+  const contextBtn = document.createElement('button');
+  contextBtn.type = 'button';
+  contextBtn.className = 'trace-save';
+  contextBtn.textContent = 'Context';
+  contextBtn.title = 'Copy scoped Markdown context bundle for AI';
+  contextBtn.addEventListener('click', () => {
+    const md = generateScopedContextMarkdown();
+    if (md) {
+      copyTextWithToast(md, 'Scoped AI context');
+    }
+  });
+  traceBar.appendChild(contextBtn);
+
+  const tourBtn = document.createElement('button');
+  tourBtn.type = 'button';
+  tourBtn.className = 'trace-save';
+  tourBtn.textContent = 'Tour';
+  tourBtn.title = 'Start guided onboarding tour with saved notes';
+  tourBtn.addEventListener('click', () => startGuidedTour([...lastTracePaths]));
+  traceBar.appendChild(tourBtn);
+
   const mermaidBtn = document.createElement('button');
   mermaidBtn.type = 'button';
   mermaidBtn.className = 'trace-save';
@@ -1326,6 +1659,19 @@ function renderTraceBar(trace: TraceResult): void {
     }
   });
   traceBar.appendChild(mermaidBtn);
+
+  const c4Btn = document.createElement('button');
+  c4Btn.type = 'button';
+  c4Btn.className = 'trace-save';
+  c4Btn.textContent = 'C4';
+  c4Btn.title = 'Copy Structurizr DSL (C4) diagram';
+  c4Btn.addEventListener('click', () => {
+    const dsl = generateStructurizrDslFromTrace();
+    if (dsl) {
+      copyTextWithToast(dsl, 'Structurizr DSL (C4)');
+    }
+  });
+  traceBar.appendChild(c4Btn);
 
   const saveFlowBtn = document.createElement('button');
   saveFlowBtn.type = 'button';
@@ -1431,6 +1777,19 @@ function renderBlastBar(blast: BlastRadiusResult): void {
     });
     traceBar.append(prevStep, nextStep);
   }
+
+  const contextBtn = document.createElement('button');
+  contextBtn.type = 'button';
+  contextBtn.className = 'trace-save';
+  contextBtn.textContent = 'Context';
+  contextBtn.title = 'Copy scoped Markdown context bundle for AI';
+  contextBtn.addEventListener('click', () => {
+    const md = generateScopedContextMarkdown();
+    if (md) {
+      copyTextWithToast(md, 'Scoped AI context');
+    }
+  });
+  traceBar.appendChild(contextBtn);
 
   const mermaidBtn = document.createElement('button');
   mermaidBtn.type = 'button';
@@ -1741,11 +2100,13 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       currentNodes = nodes;
       currentRoutes = routes;
       currentEdges = edges;
-      if (wasInitialLoad && nodes.length > 500 && !preserveCamera) {
+      lastHealthScore = typeof stats.healthScore === 'number' ? stats.healthScore : null;
+      if (wasInitialLoad && nodes.length > 35 && !preserveCamera) {
         layoutButtons.forEach((b) => b.classList.toggle('active', b.dataset.layout === 'groups'));
+        canvas.collapseTopLevelFolders(nodes);
         canvas.setLayoutMode('groups');
         showToast(
-          `Large repo (${nodes.length} files): switched to Groups view for smoother navigation.`,
+          `${nodes.length} files: opened in Groups view (click Auto for full graph).`,
           'info',
           4200
         );
@@ -1768,6 +2129,7 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
     }
     case 'live:edit': {
       const { relativePath, addedLines, removedLines, source, content, changedLines } = msg.payload;
+      pushReplayEntry({ label: `${source === 'disk' ? 'AI edit' : 'Edit'} ${relativePath.split('/').pop() ?? relativePath}`, filePath: relativePath });
       livePillTargetPath = relativePath;
       canvas.markLiveEdit(relativePath, addedLines, removedLines, content, changedLines);
       editors.applyLiveEdit(msg.payload);
@@ -1827,7 +2189,27 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       break;
     }
     case 'runtime:request': {
+      const ev = msg.payload as { method: string; path: string; status: number };
+      pushReplayEntry({ label: `${ev.method} ${ev.path} (${ev.status})` });
       handleRuntimeRequest(msg.payload);
+      break;
+    }
+    case 'agent:activity': {
+      const aev = msg.payload as { filePath: string; action: 'read' | 'edit' | 'retry'; isRuleFile: boolean };
+      canvas.recordAgentActivity(aev);
+      pushReplayEntry({ label: `agent:${aev.action} ${aev.filePath.split('/').pop() ?? aev.filePath}`, filePath: aev.filePath });
+      break;
+    }
+    case 'pr:overlayResult': {
+      const pr = msg.payload as { baseRef: string; files: string[] };
+      canvas.setPrOverlay(pr.files);
+      showToast(
+        pr.files.length > 0
+          ? `PR Overlay vs ${pr.baseRef}: ${pr.files.length} changed file(s) highlighted.`
+          : `No changed files vs ${pr.baseRef}.`,
+        'info',
+        3200
+      );
       break;
     }
     case 'mcp:status': {
@@ -2010,6 +2392,75 @@ function buildPaletteItems(query: string): PaletteItem[] {
         } else {
           showToast('Run a Trace or Blast Radius first', 'info', 2200);
         }
+      },
+    },
+    {
+      label: 'Copy scoped AI context bundle (Markdown)',
+      meta: 'Export',
+      run: () => {
+        const md = generateScopedContextMarkdown();
+        if (md) {
+          copyTextWithToast(md, 'Scoped AI context');
+        } else {
+          showToast('Select a file or run a Trace first', 'info', 2200);
+        }
+      },
+    },
+    {
+      label: 'Copy Structurizr DSL (C4)',
+      meta: 'Export',
+      run: () => {
+        const dsl = generateStructurizrDslFromTrace();
+        if (dsl) {
+          copyTextWithToast(dsl, 'Structurizr DSL (C4)');
+        }
+      },
+    },
+    {
+      label: 'Copy SVG diagram',
+      meta: 'Export',
+      run: () => {
+        const svg = generateSvgFromTrace();
+        if (svg) {
+          copyTextWithToast(svg, 'SVG diagram');
+        }
+      },
+    },
+    {
+      label: 'Copy PR Markdown summary',
+      meta: 'Export',
+      run: () => {
+        copyTextWithToast(generatePrMarkdownSummary(), 'PR Markdown summary');
+      },
+    },
+    {
+      label: 'Start guided onboarding tour',
+      meta: 'Tour',
+      run: () => startGuidedTour([...lastTracePaths]),
+    },
+    {
+      label: 'Open execution replay scrubber',
+      meta: 'Replay',
+      run: () => {
+        if (!replayBar) return;
+        replayBar.classList.remove('hidden');
+        showReplayAt(Math.max(0, replayEntries.length - 1));
+      },
+    },
+    {
+      label: 'Inspect function control flow (selected file)',
+      meta: 'CFG',
+      run: () => {
+        const path = selectedInspectPath;
+        if (!path) {
+          showToast('Select a file first to view its control-flow diagram.', 'info', 2200);
+          return;
+        }
+        const node = currentNodes.find((n) => n.file.relativePath === path);
+        if (!node) {
+          return;
+        }
+        openControlFlowOverlay(path, node.previewLines);
       },
     },
     { label: 'Open settings', meta: 'Prefs', run: () => openSettingsModal() },
@@ -2397,6 +2848,72 @@ toggleHeatmap.addEventListener('change', () => {
   canvas.setHeatmapMode(toggleHeatmap.checked);
   heatmapLegend.classList.toggle('hidden', !toggleHeatmap.checked);
 });
+
+const toggleHotspots = document.getElementById('toggle-hotspots') as HTMLInputElement | null;
+toggleHotspots?.addEventListener('change', () => {
+  canvas.setHotspotMode(toggleHotspots.checked);
+});
+
+const toggleAgentHeatmap = document.getElementById('toggle-agent-heatmap') as HTMLInputElement | null;
+toggleAgentHeatmap?.addEventListener('change', () => {
+  canvas.setAgentHeatmapMode(toggleAgentHeatmap.checked);
+});
+
+const prBaseSelect = document.getElementById('pr-base-select') as HTMLSelectElement | null;
+prBaseSelect?.addEventListener('change', () => {
+  const baseRef = prBaseSelect.value;
+  if (!baseRef) {
+    canvas.setPrOverlay([]);
+    return;
+  }
+  vscode.postMessage({ type: 'pr:overlay', baseRef });
+});
+
+interface ReplayEntry {
+  label: string;
+  filePath?: string;
+}
+const MAX_REPLAY_ENTRIES = 120;
+const replayEntries: ReplayEntry[] = [];
+const replayBar = document.getElementById('replay-bar') as HTMLElement | null;
+const replaySlider = document.getElementById('replay-slider') as HTMLInputElement | null;
+const replayLabel = document.getElementById('replay-label') as HTMLElement | null;
+const replayPrev = document.getElementById('replay-prev') as HTMLButtonElement | null;
+const replayNext = document.getElementById('replay-next') as HTMLButtonElement | null;
+const replayClose = document.getElementById('replay-close') as HTMLButtonElement | null;
+
+function pushReplayEntry(entry: ReplayEntry): void {
+  replayEntries.push(entry);
+  if (replayEntries.length > MAX_REPLAY_ENTRIES) {
+    replayEntries.shift();
+  }
+  if (replaySlider) {
+    replaySlider.max = String(Math.max(0, replayEntries.length - 1));
+  }
+}
+
+function showReplayAt(index: number): void {
+  if (!replayLabel || !replaySlider) {
+    return;
+  }
+  if (replayEntries.length === 0) {
+    replayLabel.textContent = '0 events';
+    return;
+  }
+  const clamped = Math.max(0, Math.min(replayEntries.length - 1, index));
+  replaySlider.value = String(clamped);
+  const item = replayEntries[clamped];
+  replayLabel.textContent = `${clamped + 1}/${replayEntries.length}: ${item.label}`;
+  if (item.filePath) {
+    canvas.setSelectedPath(item.filePath);
+    canvas.focusNode(item.filePath);
+  }
+}
+
+replaySlider?.addEventListener('input', () => showReplayAt(Number(replaySlider.value)));
+replayPrev?.addEventListener('click', () => showReplayAt(Number(replaySlider?.value ?? 0) - 1));
+replayNext?.addEventListener('click', () => showReplayAt(Number(replaySlider?.value ?? 0) + 1));
+replayClose?.addEventListener('click', () => replayBar?.classList.add('hidden'));
 
 toggleFold.addEventListener('change', () => {
   canvas.setGlobalFold(toggleFold.checked);
