@@ -333,6 +333,18 @@ export class EngineClient {
     return this.request<T>('db/export', { rootPath, format });
   }
 
+  public getApiCatalog<T = unknown>(rootPath: string, includeHidden = false): Promise<T> {
+    return this.request<T>('api/getCatalog', { rootPath, includeHidden });
+  }
+
+  public getApiBlastRadius<T = unknown>(
+    rootPath: string,
+    endpointId: string,
+    includeHidden = false
+  ): Promise<T> {
+    return this.request<T>('api/blastRadius', { rootPath, endpointId, includeHidden });
+  }
+
   public dispose(): void {
     this.disposed = true;
     this.cleanupPending(new Error('Engine disposed'));

@@ -32,6 +32,9 @@ type WebviewMessage =
   | { type: 'db:liveConnect'; prompt?: boolean }
   | { type: 'db:liveDisconnect' }
   | { type: 'db:livePreview'; table: string }
+  | { type: 'api:scan' }
+  | { type: 'api:blastRadius'; endpointId: string }
+  | { type: 'api:noteSet'; endpointId: string; note: string }
   | { type: 'file:open'; relativePath: string; line?: number }
   | { type: 'file:openInPlace'; relativePath: string; line?: number }
   | { type: 'file:read'; relativePath: string }
@@ -360,6 +363,31 @@ export class BlackboxWebviewPanel {
       }
       case 'db:scan': {
         void this.pushDbSchema();
+        break;
+      }
+      case 'api:scan': {
+        void this.pushApiCatalog();
+        break;
+      }
+      case 'api:blastRadius': {
+        if (!this.currentRoot) {
+          return;
+        }
+        try {
+          const blast = await this.engine.getApiBlastRadius(
+            this.currentRoot,
+            msg.endpointId,
+            this.includeHidden
+          );
+          this.postMessage({ type: 'api:blastRadiusResult', payload: blast });
+        } catch (err) {
+          this.output.appendLine(`[Blackbox] api:blastRadius error: ${String(err)}`);
+        }
+        break;
+      }
+      case 'api:noteSet': {
+        const updated = this.metadataStore.setApiNote(msg.endpointId, msg.note);
+        this.postMessage({ type: 'workspace:metadata', payload: updated });
         break;
       }
       case 'db:timeline': {
@@ -887,6 +915,19 @@ export class BlackboxWebviewPanel {
     }, 350);
   }
 
+  private async pushApiCatalog(): Promise<void> {
+    if (this.disposed || !this.currentRoot) {
+      return;
+    }
+    try {
+      const result = await this.engine.getApiCatalog(this.currentRoot, this.includeHidden);
+      if (this.disposed) return;
+      this.postMessage({ type: 'api:catalogResult', payload: result });
+    } catch (err) {
+      this.output.appendLine(`[Blackbox] api/getCatalog error: ${String(err)}`);
+    }
+  }
+
   private async pushDbSchema(): Promise<void> {
     if (this.disposed || !this.currentRoot) {
       return;
@@ -950,10 +991,11 @@ export class BlackboxWebviewPanel {
       void this.documentSync.pushInitialDiffs(modifiedFiles, newFiles);
     }
     this.diagnosticsBridge.warmUpWorkspace(result.nodes.map((n) => n.file.relativePath));
-    // Pre-warm DB schema in the background so switching to DB view is instant
+    // Pre-warm DB schema and API catalog in the background so switching views is instant
     setTimeout(() => {
       if (!this.disposed && this.currentRoot) {
         void this.pushDbSchema();
+        void this.pushApiCatalog();
       }
     }, 150);
     void writeProjectIndex(this.currentRoot, result).catch((err) => {
