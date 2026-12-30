@@ -42,11 +42,20 @@ type WebviewMessage =
   | { type: 'api:blastRadius'; endpointId: string }
   | { type: 'api:noteSet'; endpointId: string; note: string }
   | {
+      type: 'api:saveView';
+      name: string;
+      endpointIds: string[];
+      positions?: Record<string, { x: number; y: number }>;
+    }
+  | { type: 'api:deleteView'; name: string }
+  | {
       type: 'api:runRequest';
       endpointId: string;
       method: string;
       url: string;
+      headers?: Record<string, string>;
       body?: string;
+      timeoutMs?: number;
       webhookSecret?: string;
       webhookStyle?: 'hmac' | 'github' | 'stripe';
     }
@@ -426,6 +435,20 @@ export class BlackboxWebviewPanel {
         this.postMessage({ type: 'workspace:metadata', payload: updated });
         break;
       }
+      case 'api:saveView': {
+        const updated = this.metadataStore.upsertApiView({
+          name: msg.name,
+          endpointIds: msg.endpointIds,
+          positions: msg.positions,
+        });
+        this.postMessage({ type: 'workspace:metadata', payload: updated });
+        break;
+      }
+      case 'api:deleteView': {
+        const updated = this.metadataStore.deleteApiView(msg.name);
+        this.postMessage({ type: 'workspace:metadata', payload: updated });
+        break;
+      }
       case 'api:runRequest': {
         if (!vscode.workspace.isTrusted) {
           this.postMessage({
@@ -438,7 +461,9 @@ export class BlackboxWebviewPanel {
           endpointId: msg.endpointId,
           method: msg.method,
           url: msg.url,
+          headers: msg.headers,
           body: msg.body,
+          timeoutMs: msg.timeoutMs,
           webhookSecret: msg.webhookSecret,
           webhookStyle: msg.webhookStyle,
         });

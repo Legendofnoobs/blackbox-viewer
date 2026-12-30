@@ -16,6 +16,7 @@ export interface SavedDbView {
 export interface SavedApiView {
   name: string;
   endpointIds: string[];
+  positions?: Record<string, { x: number; y: number }>;
 }
 
 export interface WorkspaceMetadata {
@@ -222,6 +223,29 @@ export class WorkspaceMetadataStore {
       } else {
         delete data.apiNotes[key];
       }
+      this.save(data);
+      return data;
+    });
+  }
+
+  public upsertApiView(view: SavedApiView): WorkspaceMetadata {
+    return this.runSerialized(() => {
+      const data = this.load();
+      const idx = data.apiViews.findIndex((v) => v.name === view.name);
+      if (idx >= 0) {
+        data.apiViews[idx] = view;
+      } else {
+        data.apiViews.push(view);
+      }
+      this.save(data);
+      return data;
+    });
+  }
+
+  public deleteApiView(name: string): WorkspaceMetadata {
+    return this.runSerialized(() => {
+      const data = this.load();
+      data.apiViews = data.apiViews.filter((v) => v.name !== name);
       this.save(data);
       return data;
     });

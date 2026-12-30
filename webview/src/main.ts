@@ -73,6 +73,7 @@ const rootSelect = new CustomSelect({
   mount: document.getElementById('root-select'),
 });
 const healthPills = document.getElementById('health-pills')!;
+const codeHealthAnchor = document.getElementById('code-health-anchor')!;
 const btnModePopover = document.getElementById('btn-mode-popover')!;
 const modePopover = document.getElementById('mode-popover')!;
 const modeLabel = document.getElementById('mode-label')!;
@@ -1684,24 +1685,199 @@ function renderFrameworkBadges(frameworks: DetectedFramework[]): void {
   }
 }
 
+const codeHealthModalBackdrop = document.createElement('div');
+codeHealthModalBackdrop.className = 'prompt-backdrop hidden';
+codeHealthModalBackdrop.addEventListener('click', (e) => {
+  if (e.target === codeHealthModalBackdrop) codeHealthModalBackdrop.classList.add('hidden');
+});
+document.body.appendChild(codeHealthModalBackdrop);
+
+function openCodeHealthBreakdownModal(): void {
+  const counts = canvas.getHealthCounts();
+  const ruleNodes = currentNodes.filter((n) => (n.ruleViolationCount ?? 0) > 0);
+  const ruleCount = currentNodes.reduce((acc, n) => acc + (n.ruleViolationCount ?? 0), 0);
+  const cycleNodes = currentNodes.filter((n) => n.inCycle);
+  const backwardsNodes = currentNodes.filter((n) => (n.backwardsCount ?? 0) > 0);
+  const unusedNodes = currentNodes.filter((n) => n.isUnreferenced);
+  const totalNodes = currentNodes.length;
+
+  const cyclePenalty = Math.min(30, counts.cycles * 4);
+  const backwardsPenalty = Math.min(20, counts.backwards * 3);
+  const rulePenalty = Math.min(30, ruleCount * 6);
+  const unusedPenalty = totalNodes > 0 ? Math.min(20, Math.round((unusedNodes.length / totalNodes) * 25)) : 0;
+  const diagPenalty = Math.min(20, counts.errors * 3);
+
+  const baseScore = lastHealthScore ?? 100;
+  const score = Math.max(0, Math.min(100, baseScore - diagPenalty));
+
+  const breakdown = [
+    { label: 'Rule violations', count: ruleCount, penalty: rulePenalty, cap: 30, filter: 'rules' as QuickFilter },
+    { label: 'Cycle files', count: counts.cycles, penalty: cyclePenalty, cap: 30, filter: 'cycles' as QuickFilter },
+    { label: 'Backwards edges', count: counts.backwards, penalty: backwardsPenalty, cap: 20, filter: 'backwards' as QuickFilter },
+    { label: 'Unreferenced files', count: unusedNodes.length, penalty: unusedPenalty, cap: 20, filter: 'unused' as QuickFilter },
+    { label: 'Live errors', count: counts.errors, penalty: diagPenalty, cap: 20, filter: 'errors' as QuickFilter },
+  ].filter((i) => i.count > 0 && i.penalty > 0);
+
+  const totalPenalty = breakdown.reduce((s, b) => s + b.penalty, 0);
+
+  const container = document.createElement('div');
+  container.className = 'erd-health-modal-body';
+
+  const formula = document.createElement('div');
+  formula.className = 'erd-health-formula';
+  formula.textContent =
+    totalPenalty === 0
+      ? '100 / 100 — No architecture or live error deductions.'
+      : `100 − ${totalPenalty} pts = ${score} / 100`;
+  container.appendChild(formula);
+
+  if (breakdown.length > 0) {
+    const list = document.createElement('div');
+    list.className = 'erd-health-list';
+    for (const item of breakdown) {
+      const row = document.createElement('div');
+      row.className = 'erd-health-row';
+
+      const left = document.createElement('div');
+      left.className = 'erd-health-row-label';
+      left.textContent = `${item.label} (${item.count})`;
+
+      const rightWrap = document.createElement('div');
+      rightWrap.style.cssText = 'display:flex;align-items:center;gap:8px;';
+      const right = document.createElement('div');
+      right.className = 'erd-health-row-pts';
+      right.textContent = item.penalty >= item.cap ? `-${item.penalty} pts (cap)` : `-${item.penalty} pts`;
+
+      const filterBtn = document.createElement('button');
+      filterBtn.type = 'button';
+      filterBtn.className = 'erd-mini-action';
+      filterBtn.textContent = 'Filter';
+      filterBtn.addEventListener('click', () => {
+        codeHealthModalBackdrop.classList.add('hidden');
+        setFilterState(item.filter);
+      });
+
+      rightWrap.append(right, filterBtn);
+      row.append(left, rightWrap);
+      list.appendChild(row);
+    }
+    container.appendChild(list);
+  }
+
+  const findingsList: Array<{ severity: 'error' | 'warning' | 'info'; message: string; path: string }> = [];
+  for (const n of ruleNodes) {
+    findingsList.push({
+      severity: 'error',
+      message: `${n.ruleViolationCount} architecture rule violation(s) in ${n.file.relativePath}`,
+      path: n.file.relativePath,
+    });
+  }
+  for (const n of cycleNodes) {
+    findingsList.push({
+      severity: 'warning',
+      message: `Part of circular dependency cycle: ${n.file.relativePath}`,
+      path: n.file.relativePath,
+    });
+  }
+  for (const n of backwardsNodes) {
+    findingsList.push({
+      severity: 'warning',
+      message: `${n.backwardsCount} backwards layering edge(s) from ${n.file.relativePath}`,
+      path: n.file.relativePath,
+    });
+  }
+  for (const n of unusedNodes.slice(0, 15)) {
+    findingsList.push({
+      severity: 'info',
+      message: `Unreferenced file (no incoming imports): ${n.file.relativePath}`,
+      path: n.file.relativePath,
+    });
+  }
+
+  if (findingsList.length > 0) {
+    const heading = document.createElement('div');
+    heading.className = 'insp-sec-title';
+    heading.textContent = `Findings (${findingsList.length}${findingsList.length > 40 ? ', showing first 40' : ''})`;
+    container.appendChild(heading);
+
+    const findings = document.createElement('div');
+    findings.className = 'erd-health-findings';
+    for (const f of findingsList.slice(0, 40)) {
+      const item = document.createElement('div');
+      item.className = `erd-diag-item sev-${f.severity}`;
+      const msg = document.createElement('div');
+      msg.textContent = f.message;
+      item.appendChild(msg);
+
+      const actions = document.createElement('div');
+      actions.className = 'erd-health-actions';
+      const focusBtn = document.createElement('button');
+      focusBtn.type = 'button';
+      focusBtn.className = 'erd-mini-action';
+      focusBtn.textContent = 'Focus file';
+      focusBtn.addEventListener('click', () => {
+        codeHealthModalBackdrop.classList.add('hidden');
+        canvas.setSelectedPath(f.path);
+        canvas.focusNode(f.path);
+      });
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'erd-mini-action';
+      openBtn.textContent = f.path.split('/').pop() ?? f.path;
+      openBtn.addEventListener('click', () => openNodeInNativeEditor(f.path, 1));
+      actions.append(focusBtn, openBtn);
+      item.appendChild(actions);
+      findings.appendChild(item);
+    }
+    container.appendChild(findings);
+  }
+
+  codeHealthModalBackdrop.innerHTML = '';
+  const dialog = document.createElement('div');
+  dialog.className = 'prompt-dialog erd-modal';
+  const header = document.createElement('div');
+  header.className = 'popover-row-between';
+  const title = document.createElement('div');
+  title.className = 'prompt-title';
+  title.textContent = `Code Health (${score}/100)`;
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'insp-close';
+  closeBtn.textContent = '×';
+  closeBtn.addEventListener('click', () => codeHealthModalBackdrop.classList.add('hidden'));
+  header.append(title, closeBtn);
+  const footer = document.createElement('div');
+  footer.className = 'prompt-actions';
+  const footerClose = document.createElement('button');
+  footerClose.type = 'button';
+  footerClose.textContent = 'Close';
+  footerClose.addEventListener('click', () => codeHealthModalBackdrop.classList.add('hidden'));
+  footer.appendChild(footerClose);
+  dialog.append(header, container, footer);
+  codeHealthModalBackdrop.appendChild(dialog);
+  codeHealthModalBackdrop.classList.remove('hidden');
+}
+
 function renderHealthPills(): void {
   const counts = canvas.getHealthCounts();
   const ruleCount = currentNodes.reduce((acc, n) => acc + (n.ruleViolationCount ?? 0), 0);
+  const totalNodes = currentNodes.length;
   healthPills.innerHTML = '';
+  codeHealthAnchor.innerHTML = '';
 
-  if (currentNodes.length > 0) {
-    const baseScore = lastHealthScore ?? 100;
-    const diagPenalty = Math.min(20, counts.errors * 3);
-    const liveScore = Math.max(0, Math.min(100, baseScore - diagPenalty));
+  const diagPenalty = Math.min(20, counts.errors * 3);
+  const baseScore = lastHealthScore ?? 100;
+  const liveScore = Math.max(0, Math.min(100, baseScore - diagPenalty));
+
+  // Render standalone Health pill directly on #code-toolbar (opens DB-style modal)
+  if (totalNodes > 0) {
     const scoreBtn = document.createElement('button');
     scoreBtn.type = 'button';
-    scoreBtn.className = `health-pill ${liveScore >= 80 ? 'pill-mod' : liveScore >= 55 ? 'pill-backwards' : 'pill-error'}`;
-    scoreBtn.textContent = `${liveScore}/100`;
-    scoreBtn.title = `Architecture health score (${liveScore}/100, incl. live diagnostics)`;
-    scoreBtn.addEventListener('click', () => {
-      setFilterState(activeFilter === 'deadcode' ? 'none' : 'deadcode');
-    });
-    healthPills.appendChild(scoreBtn);
+    scoreBtn.className = `erd-health-pill ${liveScore >= 80 ? 'good' : liveScore >= 55 ? 'warn' : 'bad'}`;
+    scoreBtn.textContent = `Health ${liveScore}`;
+    scoreBtn.title = `${counts.errors} error(s) · ${ruleCount} rule violation(s) · ${counts.cycles} cycle(s) · ${counts.backwards} reverse — click for breakdown`;
+    scoreBtn.addEventListener('click', () => openCodeHealthBreakdownModal());
+    codeHealthAnchor.appendChild(scoreBtn);
   }
 
   const defs: { count: number; label: string; cls: string; filter: QuickFilter }[] = [
@@ -1833,8 +2009,10 @@ const erdView = new ErdView(dbViewContainer, {
   onJumpToCode: (relativePath) => {
     setVisualizerMode('code');
     requestAnimationFrame(() => {
-      canvas.setSelectedPath(relativePath);
-      canvas.focusNode(relativePath);
+      requestAnimationFrame(() => {
+        canvas.focusNode(relativePath);
+        canvas.setSelectedPath(relativePath);
+      });
     });
   },
   onRescan: () => {
@@ -1894,8 +2072,10 @@ const apiView = new ApiView(apiViewContainer, {
   onJumpToCode: (relativePath) => {
     setVisualizerMode('code');
     requestAnimationFrame(() => {
-      canvas.setSelectedPath(relativePath);
-      canvas.focusNode(relativePath);
+      requestAnimationFrame(() => {
+        canvas.focusNode(relativePath);
+        canvas.setSelectedPath(relativePath);
+      });
     });
   },
   onJumpToDbTable: (table) => {
@@ -1908,8 +2088,17 @@ const apiView = new ApiView(apiViewContainer, {
   onRequestBlastRadius: (endpointId) => {
     vscode.postMessage({ type: 'api:blastRadius', endpointId });
   },
+  onRequestDiff: (baseRef) => {
+    vscode.postMessage({ type: 'pr:overlay', baseRef });
+  },
   onSaveNote: (endpointId, note) => {
     vscode.postMessage({ type: 'api:noteSet', endpointId, note });
+  },
+  onSaveView: (name, endpointIds, positions) => {
+    vscode.postMessage({ type: 'api:saveView', name, endpointIds, positions });
+  },
+  onDeleteView: (name) => {
+    vscode.postMessage({ type: 'api:deleteView', name });
   },
   onRunRequest: (req) => {
     vscode.postMessage({ type: 'api:runRequest', ...req });
@@ -1920,8 +2109,11 @@ const apiView = new ApiView(apiViewContainer, {
   onDiffSnapshot: (req) => {
     vscode.postMessage({ type: 'api:diffSnapshot', ...req });
   },
-  onExport: (format) => {
-    vscode.postMessage({ type: 'api:export', format });
+  onExport: (format, endpointId) => {
+    vscode.postMessage({ type: 'api:export', format, endpointId });
+  },
+  onExportFile: (defaultName, content) => {
+    vscode.postMessage({ type: 'db:exportFile', defaultName, content });
   },
   onCopyText: (text, label) => {
     void navigator.clipboard.writeText(text).then(
@@ -3400,6 +3592,7 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       break;
     }
     case 'api:snapshotSaved': {
+      apiView.markSnapshotSaved(msg.payload.endpointId);
       showToast('Saved golden API snapshot', 'info', 2200);
       break;
     }
@@ -3508,7 +3701,7 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       notesMap = msg.payload.notes ?? {};
       canvas.setNotes(notesMap);
       erdView.setMetadata(msg.payload.dbNotes ?? {}, msg.payload.dbViews ?? []);
-      apiView.setMetadata(msg.payload.apiNotes ?? {});
+      apiView.setMetadata(msg.payload.apiNotes ?? {}, msg.payload.apiViews ?? []);
       renderSavedFlows(msg.payload.savedFlows ?? []);
       if (selectedInspectPath && document.activeElement?.className !== 'insp-note-box') {
         renderInspector(selectedInspectPath);
@@ -3540,6 +3733,7 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
     case 'pr:overlayResult': {
       const pr = msg.payload as { baseRef: string; files: string[] };
       canvas.setPrOverlay(pr.files);
+      apiView.setDiffOverlay(pr.baseRef, pr.files);
       showToast(
         pr.files.length > 0
           ? `PR Overlay vs ${pr.baseRef}: ${pr.files.length} changed file(s) highlighted.`
@@ -3596,11 +3790,13 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
     }
     case 'file:saved': {
       editors.markSaved(msg.payload.relativePath);
+      apiView.markStale(`saved ${msg.payload.relativePath.split('/').pop()}`);
       break;
     }
     case 'graph:stale': {
       btnRescan.classList.add('stale');
       btnRescan.title = `Workspace changed (${msg.payload.reason}: ${msg.payload.relativePath}) — click to Rescan`;
+      apiView.markStale(msg.payload.reason);
       break;
     }
     case 'editor:active': {
@@ -4079,6 +4275,8 @@ window.addEventListener('keydown', (e) => {
       closeNodeMenu(true);
     } else if (popoverPairs.some(({ panel }) => !panel.classList.contains('hidden'))) {
       closeAllPopovers();
+    } else if (!codeHealthModalBackdrop.classList.contains('hidden')) {
+      codeHealthModalBackdrop.classList.add('hidden');
     } else if (currentMode === 'db' && erdView.handleEscape()) {
       return;
     } else if (currentMode === 'api' && apiView.handleEscape()) {
@@ -4266,16 +4464,45 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
+  // Direct view-switch shortcuts: Alt+1 Code, Alt+2 DB, Alt+3 API (#13)
+  if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+    if (e.key === '1') { e.preventDefault(); setVisualizerMode('code'); return; }
+    if (e.key === '2') { e.preventDefault(); setVisualizerMode('db'); return; }
+    if (e.key === '3') { e.preventDefault(); setVisualizerMode('api'); return; }
+  }
+  // Jump focus directly into API Workbench (#18)
+  if ((e.metaKey || e.ctrlKey) && e.key === '.' && currentMode === 'api') {
+    if (apiView.handleFocusWorkbench()) { e.preventDefault(); return; }
+  }
+
+  // Guard single-key shortcuts when inside modals, menus, or workbench tablist (#15)
+  const targetEl = e.target as HTMLElement | null;
+  if (
+    currentMode === 'api' &&
+    (apiView.isModalOpen() || apiView.isMenuOpen() || targetEl?.closest('.api-wb-tabs, .bb-select-menu, .api-filters-pop'))
+  ) {
+    return;
+  }
+
   if (e.key === '/') {
     e.preventDefault();
     searchInput.focus();
     searchInput.select();
   } else if (e.key === '0') {
-    canvas.fitToView();
+    if (currentMode === 'api') apiView.handleFitToView();
+    else canvas.fitToView();
   } else if (e.key === '=' || e.key === '+') {
-    canvas.zoomBy(1.18);
+    if (currentMode === 'api') apiView.handleZoomBy(1.18);
+    else canvas.zoomBy(1.18);
   } else if (e.key === '-') {
-    canvas.zoomBy(0.85);
+    if (currentMode === 'api') apiView.handleZoomBy(0.85);
+    else canvas.zoomBy(0.85);
+  } else if (e.key === 'ArrowDown' && currentMode === 'api' && !e.altKey) {
+    e.preventDefault();
+    apiView.handleArrowNav(1);
+  } else if (e.key === 'ArrowUp' && currentMode === 'api' && !e.altKey) {
+    e.preventDefault();
+    apiView.handleArrowNav(-1);
   }
 });
 

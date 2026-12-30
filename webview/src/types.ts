@@ -256,6 +256,7 @@ export interface SavedFlow {
 export interface SavedApiView {
   name: string;
   endpointIds: string[];
+  positions?: Record<string, { x: number; y: number }>;
 }
 
 export interface WorkspaceMetadata {
