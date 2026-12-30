@@ -5,13 +5,18 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
+use bb_db::{
+    compute_db_blast_radius, compute_git_schema_diff, export_db_schema, find_table_code_usages,
+    get_db_timeline_step, scan_db_migration_timeline, scan_db_schema,
+};
 use bb_graph::{
     build_repository_graph, explode_file_symbols, remove_file_from_graph,
     trace_blast_radius_from_graph, trace_request_from_graph, update_file_in_graph,
 };
 use bb_protocol::{
-    ExplodeParams, FileMutationParams, GraphResult, JsonRpcRequest, JsonRpcResponse, PingResult,
-    ScanParams, TraceParams,
+    DbBlastRadiusParams, DbCodeUsagesParams, DbDiffParams, DbExportParams, DbScanParams,
+    DbSchemaResult, DbTimelineStepParams, ExplodeParams, FileMutationParams, GraphResult,
+    JsonRpcRequest, JsonRpcResponse, PingResult, ScanParams, TraceParams,
 };
 use bb_scanner::{normalize_canonical_path, scan_repository};
 use serde::Deserialize;
@@ -88,6 +93,7 @@ fn ok_json<T: serde::Serialize>(id: serde_json::Value, value: &T) -> JsonRpcResp
 
 struct GraphCache {
     entries: HashMap<(String, bool), GraphResult>,
+    db_entries: HashMap<String, DbSchemaResult>,
     order: VecDeque<(String, bool)>,
     generations: HashMap<String, u64>,
 }
@@ -96,6 +102,7 @@ impl GraphCache {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
+            db_entries: HashMap::new(),
             order: VecDeque::new(),
             generations: HashMap::new(),
         }
@@ -350,6 +357,7 @@ fn run_check_cli(args: &[String]) -> i32 {
             "rootPath": graph.root_path,
             "healthScore": graph.stats.health_score,
             "stats": graph.stats,
+            "frameworks": graph.frameworks,
             "cycles": cycle_files,
             "backwardsEdges": backwards_edges,
             "ruleViolations": rule_violations,
@@ -366,6 +374,17 @@ fn run_check_cli(args: &[String]) -> i32 {
             graph.routes.len(),
             graph.stats.health_score
         );
+        if !graph.frameworks.is_empty() {
+            let names: Vec<String> = graph
+                .frameworks
+                .iter()
+                .map(|f| match &f.version {
+                    Some(v) => format!("{} ({v})", f.name),
+                    None => f.name.clone(),
+                })
+                .collect();
+            println!("Frameworks ({}): {}", graph.frameworks.len(), names.join(", "));
+        }
         println!("Cycles: {} files", cycle_files.len());
         for f in &cycle_files {
             println!("  [cycle] {f}");
@@ -639,8 +658,162 @@ fn handle_line_with_cache(raw: &str, cache: &Arc<Mutex<GraphCache>>) -> Option<J
             };
             if let Ok(mut c) = cache.lock() {
                 c.invalidate_root(&params.root_path);
+                let db_key = normalize_root_key(&params.root_path);
+                c.db_entries.remove(&db_key);
             }
             JsonRpcResponse::ok(id, serde_json::json!({ "ok": true }))
+        }
+        "db/getSchema" => {
+            let params: DbScanParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    return (!is_notification).then(|| {
+                        JsonRpcResponse::err(id, INVALID_PARAMS, format!("Invalid db/getSchema params: {err}"))
+                    });
+                }
+            };
+            let key = normalize_root_key(&params.root_path);
+            if let Ok(c) = cache.lock() {
+                if let Some(hit) = c.db_entries.get(&key) {
+                    return (!is_notification).then(|| ok_json(id, hit));
+                }
+            }
+            let result = scan_db_schema(Path::new(&params.root_path));
+            if let Ok(mut c) = cache.lock() {
+                if c.db_entries.len() >= MAX_CACHE_ENTRIES {
+                    c.db_entries.clear();
+                }
+                c.db_entries.insert(key, result.clone());
+            }
+            ok_json(id, &result)
+        }
+        "db/getTimeline" => {
+            let params: DbScanParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    return (!is_notification).then(|| {
+                        JsonRpcResponse::err(id, INVALID_PARAMS, format!("Invalid db/getTimeline params: {err}"))
+                    });
+                }
+            };
+            let steps = scan_db_migration_timeline(Path::new(&params.root_path));
+            ok_json(id, &steps)
+        }
+        "db/codeUsages" => {
+            let params: DbCodeUsagesParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    return (!is_notification).then(|| {
+                        JsonRpcResponse::err(id, INVALID_PARAMS, format!("Invalid db/codeUsages params: {err}"))
+                    });
+                }
+            };
+            let key = normalize_root_key(&params.root_path);
+            let schema = cache
+                .lock()
+                .ok()
+                .and_then(|c| c.db_entries.get(&key).cloned())
+                .unwrap_or_else(|| {
+                    let s = scan_db_schema(Path::new(&params.root_path));
+                    if let Ok(mut c) = cache.lock() {
+                        c.db_entries.insert(key.clone(), s.clone());
+                    }
+                    s
+                });
+            let usages = find_table_code_usages(Path::new(&params.root_path), &schema, &params.table);
+            ok_json(id, &usages)
+        }
+        "db/blastRadius" => {
+            let params: DbBlastRadiusParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    return (!is_notification).then(|| {
+                        JsonRpcResponse::err(id, INVALID_PARAMS, format!("Invalid db/blastRadius params: {err}"))
+                    });
+                }
+            };
+            let key = normalize_root_key(&params.root_path);
+            let schema = cache
+                .lock()
+                .ok()
+                .and_then(|c| c.db_entries.get(&key).cloned())
+                .unwrap_or_else(|| {
+                    let s = scan_db_schema(Path::new(&params.root_path));
+                    if let Ok(mut c) = cache.lock() {
+                        c.db_entries.insert(key.clone(), s.clone());
+                    }
+                    s
+                });
+            let res = compute_db_blast_radius(
+                Path::new(&params.root_path),
+                &schema,
+                &params.table,
+                params.column.as_deref(),
+            );
+            ok_json(id, &res)
+        }
+        "db/diff" => {
+            let params: DbDiffParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    return (!is_notification).then(|| {
+                        JsonRpcResponse::err(id, INVALID_PARAMS, format!("Invalid db/diff params: {err}"))
+                    });
+                }
+            };
+            let key = normalize_root_key(&params.root_path);
+            let schema = cache
+                .lock()
+                .ok()
+                .and_then(|c| c.db_entries.get(&key).cloned())
+                .unwrap_or_else(|| {
+                    let s = scan_db_schema(Path::new(&params.root_path));
+                    if let Ok(mut c) = cache.lock() {
+                        c.db_entries.insert(key.clone(), s.clone());
+                    }
+                    s
+                });
+            let base_ref = params.base_ref.as_deref().unwrap_or("HEAD");
+            let res = compute_git_schema_diff(Path::new(&params.root_path), &schema, base_ref);
+            ok_json(id, &res)
+        }
+        "db/getTimelineStep" => {
+            let params: DbTimelineStepParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    return (!is_notification).then(|| {
+                        JsonRpcResponse::err(id, INVALID_PARAMS, format!("Invalid db/getTimelineStep params: {err}"))
+                    });
+                }
+            };
+            match get_db_timeline_step(Path::new(&params.root_path), params.index) {
+                Some(step) => ok_json(id, &step),
+                None => JsonRpcResponse::err(id, INVALID_PARAMS, format!("Timeline step {} not found", params.index)),
+            }
+        }
+        "db/export" => {
+            let params: DbExportParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    return (!is_notification).then(|| {
+                        JsonRpcResponse::err(id, INVALID_PARAMS, format!("Invalid db/export params: {err}"))
+                    });
+                }
+            };
+            let key = normalize_root_key(&params.root_path);
+            let schema = cache
+                .lock()
+                .ok()
+                .and_then(|c| c.db_entries.get(&key).cloned())
+                .unwrap_or_else(|| {
+                    let s = scan_db_schema(Path::new(&params.root_path));
+                    if let Ok(mut c) = cache.lock() {
+                        c.db_entries.insert(key.clone(), s.clone());
+                    }
+                    s
+                });
+            let res = export_db_schema(&schema, &params.format);
+            ok_json(id, &res)
         }
         "repo/scan" => {
             let params: ScanParams = match serde_json::from_value(req.params) {

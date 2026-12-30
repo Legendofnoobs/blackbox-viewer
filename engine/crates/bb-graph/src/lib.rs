@@ -15,8 +15,8 @@ use bb_routes::{
     extract_source_routes_with_clients, match_async_and_db_edges, match_route_edges, ClientHttpCall,
 };
 use bb_scanner::{
-    normalize_canonical_path, scan_repository, scan_single_file, strip_bom, ArchitectureRule,
-    BlackboxConfig, ScanError, MAX_LINE_COUNT_BYTES,
+    detect_frameworks, merge_route_frameworks, normalize_canonical_path, scan_repository,
+    scan_single_file, strip_bom, ArchitectureRule, BlackboxConfig, ScanError, MAX_LINE_COUNT_BYTES,
 };
 use petgraph::algo::tarjan_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
@@ -291,11 +291,15 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
         parse_duration_ms,
     };
 
+    let mut frameworks = detect_frameworks(&root_path);
+    merge_route_frameworks(&mut frameworks, &all_backend_routes);
+
     let mut result = GraphResult {
         root_path: scan.root_path,
         nodes,
         edges,
         routes: all_backend_routes,
+        frameworks,
         stats,
         warnings: scan.warnings,
     };
@@ -2277,6 +2281,7 @@ mod tests {
             nodes,
             edges,
             routes: Vec::new(),
+            frameworks: Vec::new(),
             stats: GraphStats::default(),
             warnings: Vec::new(),
         };

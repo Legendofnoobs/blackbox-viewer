@@ -7,6 +7,9 @@ use ignore::WalkBuilder;
 use serde::Deserialize;
 use thiserror::Error;
 
+pub mod frameworks;
+pub use frameworks::{detect_frameworks, merge_route_frameworks};
+
 /// Declarative architectural boundary rule from `.blackboxrc.json`.
 /// Any import or route edge matching both `from` and `to` globs is flagged as a rule violation.
 #[derive(Debug, Clone, Default, Deserialize)]

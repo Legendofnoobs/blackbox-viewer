@@ -12,6 +12,7 @@ path = "src/main.rs"
 bb-protocol.workspace = true
 bb-scanner.workspace = true
 bb-graph.workspace = true
+bb-db.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
