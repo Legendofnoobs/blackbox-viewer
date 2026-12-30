@@ -29,6 +29,26 @@
       "default": [],
       "description": "Custom HTTP client identifier names (e.g., \"httpClient\", \"api\") to detect outgoing route calls."
     },
+    "apiRules": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Declarative API governance rules checked by Blackbox API View.",
+      "properties": {
+        "pathPrefix": {
+          "type": "string",
+          "description": "Required route prefix (e.g., \"/api/\")."
+        },
+        "pathStyle": {
+          "type": "string",
+          "enum": ["kebab-case", "snake_case", "any"],
+          "default": "any"
+        },
+        "requireAuthOnMutations": { "type": "boolean", "default": false },
+        "requireValidationOnMutations": { "type": "boolean", "default": false },
+        "forbidDirectDbInRoutes": { "type": "boolean", "default": false },
+        "forbidCircularHttpCalls": { "type": "boolean", "default": false }
+      }
+    },
     "rules": {
       "type": "array",
       "default": [],

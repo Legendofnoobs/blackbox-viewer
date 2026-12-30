@@ -345,6 +345,14 @@ export class EngineClient {
     return this.request<T>('api/blastRadius', { rootPath, endpointId, includeHidden });
   }
 
+  public exportApi<T = unknown>(
+    rootPath: string,
+    format: 'openapi-json' | 'openapi-yaml' | 'http' | 'curl' | 'mermaid',
+    endpointId?: string
+  ): Promise<T> {
+    return this.request<T>('api/export', { rootPath, format, endpointId });
+  }
+
   public dispose(): void {
     this.disposed = true;
     this.cleanupPending(new Error('Engine disposed'));

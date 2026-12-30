@@ -118,6 +118,35 @@ const TOOL_DEFINITIONS = [
       },
     },
   },
+  {
+    name: 'blackbox_api_catalog',
+    description: 'Return discovered API endpoints (REST, GraphQL, gRPC, tRPC, Server Actions) with auth, contracts, callers, touched DB tables, and outbound deps.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        includeHidden: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'blackbox_api_diagnostics',
+    description: 'Return API health score, penalty breakdown, dangling client calls, PII exposure, missing auth, and outbound timeout warnings.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    name: 'blackbox_api_blast_radius',
+    description: 'Compute upstream UI/client callers, downstream services, and touched DB tables affected by changing an API endpoint.',
+    inputSchema: {
+      type: 'object',
+      required: ['endpointId'],
+      properties: {
+        endpointId: { type: 'string', description: 'Endpoint ID returned by blackbox_api_catalog.' },
+      },
+    },
+  },
 ];
 
 function isValidLocalHost(hostHeader: string | undefined, port: number): boolean {
@@ -431,6 +460,30 @@ export class BlackboxMcpServer implements vscode.Disposable {
         }
         this.hooks.onFocusDbTable?.(table);
         return { focused: table };
+      }
+      case 'blackbox_api_catalog': {
+        return await this.engine.getApiCatalog(rootPath, Boolean(args.includeHidden));
+      }
+      case 'blackbox_api_diagnostics': {
+        const cat = (await this.engine.getApiCatalog(rootPath, false)) as {
+          healthScore: number;
+          healthBreakdown: unknown[];
+          diagnostics: unknown[];
+          unmatchedCalls: unknown[];
+        };
+        return {
+          healthScore: cat.healthScore,
+          healthBreakdown: cat.healthBreakdown,
+          diagnostics: cat.diagnostics,
+          unmatchedCalls: cat.unmatchedCalls,
+        };
+      }
+      case 'blackbox_api_blast_radius': {
+        const endpointId = String(args.endpointId ?? '').trim();
+        if (!endpointId) {
+          throw new Error('endpointId is required.');
+        }
+        return await this.engine.getApiBlastRadius(rootPath, endpointId, false);
       }
       case 'blackbox_get_graph': {
         const res = await this.engine.getGraph({

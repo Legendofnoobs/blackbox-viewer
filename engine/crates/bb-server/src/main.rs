@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-use bb_api::{compute_api_blast_radius, scan_api_catalog};
+use bb_api::{compute_api_blast_radius, export_api_catalog, scan_api_catalog};
 use bb_db::{
     compute_db_blast_radius, compute_git_schema_diff, export_db_schema, find_table_code_usages,
     get_db_timeline_step, scan_db_migration_timeline, scan_db_schema,
@@ -15,7 +15,7 @@ use bb_graph::{
     trace_blast_radius_from_graph, trace_request_from_graph, update_file_in_graph,
 };
 use bb_protocol::{
-    ApiBlastRadiusParams, ApiCatalogResult, ApiScanParams,
+    ApiBlastRadiusParams, ApiCatalogResult, ApiExportParams, ApiScanParams,
     DbBlastRadiusParams, DbCodeUsagesParams, DbDiffParams, DbExportParams, DbScanParams,
     DbSchemaResult, DbTimelineStepParams, ExplodeParams, FileMutationParams, GraphResult,
     JsonRpcRequest, JsonRpcResponse, PingResult, ScanParams, TraceParams,
@@ -915,6 +915,38 @@ fn handle_line_with_cache(raw: &str, cache: &Arc<Mutex<GraphCache>>) -> Option<J
                 }
             };
             let res = compute_api_blast_radius(&catalog, &graph, &params.endpoint_id);
+            ok_json(id, &res)
+        }
+        "api/export" => {
+            let params: ApiExportParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    return (!is_notification).then(|| {
+                        JsonRpcResponse::err(id, INVALID_PARAMS, format!("Invalid api/export params: {err}"))
+                    });
+                }
+            };
+            let gkey = GraphCache::canonical_key(&params.root_path, false);
+            let root_path = Path::new(&params.root_path);
+            let catalog = match cache.lock().ok().and_then(|c| c.api_entries.get(&gkey).cloned()) {
+                Some(cat) => cat,
+                None => {
+                    let graph = match build_repository_graph(root_path, false) {
+                        Ok(g) => g,
+                        Err(err) => {
+                            return (!is_notification)
+                                .then(|| JsonRpcResponse::err(id, INTERNAL_ERROR, err.to_string()));
+                        }
+                    };
+                    let db_schema = scan_db_schema(root_path);
+                    let cat = scan_api_catalog(root_path, &graph, &db_schema);
+                    if let Ok(mut c) = cache.lock() {
+                        c.api_entries.insert(gkey, cat.clone());
+                    }
+                    cat
+                }
+            };
+            let res = export_api_catalog(&catalog, &params.format, params.endpoint_id.as_deref());
             ok_json(id, &res)
         }
         "repo/scan" => {

@@ -66,6 +66,11 @@ type WebviewMessage =
       durationMs: number;
       body: string;
     }
+  | {
+      type: 'api:export';
+      format: 'openapi-json' | 'openapi-yaml' | 'http' | 'curl' | 'mermaid';
+      endpointId?: string;
+    }
   | { type: 'file:open'; relativePath: string; line?: number }
   | { type: 'file:openInPlace'; relativePath: string; line?: number }
   | { type: 'file:read'; relativePath: string }
@@ -472,6 +477,40 @@ export class BlackboxWebviewPanel {
           msg.body
         );
         this.postMessage({ type: 'api:snapshotDiffResult', payload: diff });
+        break;
+      }
+      case 'api:export': {
+        if (!this.currentRoot) {
+          return;
+        }
+        try {
+          const res = (await this.engine.exportApi(
+            this.currentRoot,
+            msg.format,
+            msg.endpointId
+          )) as { format: string; content: string };
+          const ext =
+            msg.format === 'openapi-json'
+              ? 'openapi.json'
+              : msg.format === 'openapi-yaml'
+                ? 'openapi.yaml'
+                : msg.format === 'http'
+                  ? 'api.http'
+                  : msg.format === 'mermaid'
+                    ? 'api-sequence.mmd'
+                    : 'api-curl.sh';
+          const defaultUri = vscode.Uri.file(path.join(this.currentRoot, ext));
+          const saveUri = await vscode.window.showSaveDialog({ defaultUri });
+          if (saveUri) {
+            fs.writeFileSync(saveUri.fsPath, res.content, 'utf8');
+            vscode.window.showInformationMessage(`Exported ${path.basename(saveUri.fsPath)}`);
+          }
+        } catch (err) {
+          this.postMessage({
+            type: 'engine:error',
+            payload: { message: `API export failed: ${String(err)}` },
+          });
+        }
         break;
       }
       case 'db:timeline': {
