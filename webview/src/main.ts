@@ -6,6 +6,7 @@ import type { ScreenRect } from './canvas';
 import { CanvasMinimap } from './minimap';
 import { createFrameworkIcon } from './frameworkIcons';
 import { ErdView } from './erdView';
+import { ApiView } from './apiView';
 import type { LayoutMode } from './layout';
 import type {
   BlastRadiusResult,
@@ -76,6 +77,7 @@ const btnModePopover = document.getElementById('btn-mode-popover')!;
 const modePopover = document.getElementById('mode-popover')!;
 const modeLabel = document.getElementById('mode-label')!;
 const dbViewContainer = document.getElementById('db-view')!;
+const apiViewContainer = document.getElementById('api-view')!;
 const stackAnchor = document.getElementById('stack-anchor')!;
 const btnStackPopover = document.getElementById('btn-stack-popover')!;
 const stackPopover = document.getElementById('stack-popover')!;
@@ -1803,13 +1805,15 @@ function closeDiffModal(): void {
   diffKeyController = null;
 }
 
-type VisualizerMode = 'code' | 'db';
+type VisualizerMode = 'code' | 'db' | 'api';
 let currentMode: VisualizerMode = 'code';
 let dbLoadedOnce = false;
 let hasDbSchema = false;
+let apiLoadedOnce = false;
+let hasApiCatalog = false;
 
 function updateModeSwitcherVisibility(): void {
-  const show = hasDbSchema || currentMode === 'db';
+  const show = hasDbSchema || hasApiCatalog || currentMode === 'db' || currentMode === 'api';
   btnModePopover.classList.toggle('hidden', !show);
   if (!show) {
     modePopover.classList.add('hidden');
@@ -1880,31 +1884,76 @@ const erdView = new ErdView(dbViewContainer, {
   },
 });
 
+const apiView = new ApiView(apiViewContainer, {
+  onOpenSource: (relativePath, line) => {
+    vscode.postMessage({ type: 'file:open', relativePath, line });
+  },
+  onQuickPeek: (relativePath, _line) => {
+    vscode.postMessage({ type: 'file:read', relativePath });
+  },
+  onJumpToCode: (relativePath) => {
+    setVisualizerMode('code');
+    requestAnimationFrame(() => {
+      canvas.setSelectedPath(relativePath);
+      canvas.focusNode(relativePath);
+    });
+  },
+  onJumpToDbTable: (table) => {
+    setVisualizerMode('db');
+    requestAnimationFrame(() => erdView.focusTableByName(table));
+  },
+  onRescan: () => {
+    vscode.postMessage({ type: 'api:scan' });
+  },
+  onRequestBlastRadius: (endpointId) => {
+    vscode.postMessage({ type: 'api:blastRadius', endpointId });
+  },
+  onSaveNote: (endpointId, note) => {
+    vscode.postMessage({ type: 'api:noteSet', endpointId, note });
+  },
+  onCopyText: (text, label) => {
+    void navigator.clipboard.writeText(text).then(
+      () => showToast(`Copied ${label} to clipboard`, 'info', 2200),
+      () => showToast(`Could not copy ${label}`, 'error')
+    );
+  },
+});
+
 function setVisualizerMode(mode: VisualizerMode): void {
   currentMode = mode;
   document.body.classList.toggle('mode-db', mode === 'db');
+  document.body.classList.toggle('mode-api', mode === 'api');
   dbViewContainer.classList.toggle('hidden', mode !== 'db');
-  modeLabel.textContent = mode === 'db' ? 'DB' : 'Code';
+  apiViewContainer.classList.toggle('hidden', mode !== 'api');
+  modeLabel.textContent = mode === 'db' ? 'DB' : mode === 'api' ? 'API' : 'Code';
   modePopover.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.mode === mode);
   });
-  searchInput.placeholder = mode === 'db' ? 'Search tables' : 'Search';
+  searchInput.placeholder =
+    mode === 'db' ? 'Search tables' : mode === 'api' ? 'Search endpoints' : 'Search';
   closeAllPopovers();
   if (mode === 'db' && !dbLoadedOnce) {
     dbLoadedOnce = true;
     vscode.postMessage({ type: 'db:scan' });
   }
+  if (mode === 'api' && !apiLoadedOnce) {
+    apiLoadedOnce = true;
+    vscode.postMessage({ type: 'api:scan' });
+  }
   updateModeSwitcherVisibility();
   if (mode === 'db') {
     erdView.setSearchQuery(searchInput.value);
     requestAnimationFrame(() => erdView.fitToView());
+  } else if (mode === 'api') {
+    apiView.setSearchQuery(searchInput.value);
   }
 }
 
 modePopover.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
   btn.addEventListener('click', (e) => {
     e.stopPropagation();
-    const next = btn.dataset.mode === 'db' ? 'db' : 'code';
+    const raw = btn.dataset.mode;
+    const next: VisualizerMode = raw === 'db' ? 'db' : raw === 'api' ? 'api' : 'code';
     setVisualizerMode(next);
   });
 });
@@ -1920,6 +1969,10 @@ searchInput.addEventListener('input', () => {
       erdView.setSearchQuery(searchInput.value);
       return;
     }
+    if (currentMode === 'api') {
+      apiView.setSearchQuery(searchInput.value);
+      return;
+    }
     canvas.setSearchQuery(searchInput.value);
     updateSearchUI();
   }, 120);
@@ -1930,6 +1983,10 @@ searchInput.addEventListener('keydown', (e) => {
     e.preventDefault();
     if (currentMode === 'db') {
       erdView.focusFirstMatch();
+      return;
+    }
+    if (currentMode === 'api') {
+      apiView.focusFirstMatch();
       return;
     }
     if (searchMatches.length > 0) {
@@ -3313,6 +3370,19 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       erdView.setSchema(msg.payload);
       break;
     }
+    case 'api:catalogResult': {
+      hasApiCatalog = (msg.payload.endpoints?.length ?? 0) > 0 || (msg.payload.unmatchedCalls?.length ?? 0) > 0;
+      updateModeSwitcherVisibility();
+      btnRescan.classList.remove('spinning');
+      btnRescan.textContent = 'Rescan';
+      btnRescan.title = 'Rescan workspace';
+      apiView.setCatalog(msg.payload);
+      break;
+    }
+    case 'api:blastRadiusResult': {
+      apiView.setBlastRadius(msg.payload);
+      break;
+    }
     case 'db:timelineResult': {
       erdView.setTimeline(msg.payload);
       break;
@@ -3414,6 +3484,7 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       notesMap = msg.payload.notes ?? {};
       canvas.setNotes(notesMap);
       erdView.setMetadata(msg.payload.dbNotes ?? {}, msg.payload.dbViews ?? []);
+      apiView.setMetadata(msg.payload.apiNotes ?? {});
       renderSavedFlows(msg.payload.savedFlows ?? []);
       if (selectedInspectPath && document.activeElement?.className !== 'insp-note-box') {
         renderInspector(selectedInspectPath);
@@ -3612,9 +3683,21 @@ function rankPaletteItems(base: PaletteItem[], q: string): PaletteItem[] {
 
 function buildPaletteItems(query: string): PaletteItem[] {
   const q = query.trim().toLowerCase();
+  if (currentMode === 'api') {
+    const apiBase: PaletteItem[] = [
+      { label: 'Switch to Code view', meta: 'Mode', run: () => setVisualizerMode('code') },
+      { label: 'Switch to DB view', meta: 'Mode', run: () => setVisualizerMode('db') },
+      ...apiView.getPaletteItems().map((it) => ({ label: it.label, meta: it.detail, run: it.action })),
+      { label: 'Open settings', meta: 'Prefs', run: () => openSettingsModal() },
+    ];
+    return q
+      ? apiBase.filter((it) => `${it.label} ${it.meta}`.toLowerCase().includes(q))
+      : apiBase;
+  }
   if (currentMode === 'db') {
     const dbBase: PaletteItem[] = [
       { label: 'Switch to Code view', meta: 'Mode', run: () => setVisualizerMode('code') },
+      { label: 'Switch to API view', meta: 'Mode', run: () => setVisualizerMode('api') },
       ...erdView.getPaletteItems(),
       { label: 'Open settings', meta: 'Prefs', run: () => openSettingsModal() },
       {
@@ -3974,6 +4057,8 @@ window.addEventListener('keydown', (e) => {
       closeAllPopovers();
     } else if (currentMode === 'db' && erdView.handleEscape()) {
       return;
+    } else if (currentMode === 'api' && apiView.handleEscape()) {
+      return;
     } else if (!diffModal.classList.contains('hidden')) {
       closeDiffModal();
     } else if (!explodeModal.classList.contains('hidden')) {
@@ -4057,6 +4142,10 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     return;
   }
+  if (e.key === ' ' && currentMode === 'api' && apiView.handleSpaceQuickPeek()) {
+    e.preventDefault();
+    return;
+  }
   if (e.key === ' ' && selectedInspectPath) {
     e.preventDefault();
     openQuickPeek(selectedInspectPath);
@@ -4117,6 +4206,9 @@ window.addEventListener('keydown', (e) => {
     }
     if (k === 'b') {
       if (currentMode === 'db' && erdView.triggerBlastForSelected()) {
+        return;
+      }
+      if (currentMode === 'api' && apiView.triggerBlastForSelected()) {
         return;
       }
       vscode.postMessage({
@@ -4470,13 +4562,21 @@ function triggerRescan(): void {
     vscode.postMessage({ type: 'db:scan' });
     return;
   }
+  if (currentMode === 'api') {
+    btnRescan.classList.add('spinning');
+    btnRescan.textContent = 'Scanning…';
+    vscode.postMessage({ type: 'api:scan' });
+    return;
+  }
   isPendingRescan = true;
   dbLoadedOnce = false;
+  apiLoadedOnce = false;
   btnRescan.classList.add('spinning');
   btnRescan.textContent = 'Scanning…';
   loadingText.textContent = 'Scanning repository…';
   vscode.postMessage({ type: 'repo:rescan', includeHidden: toggleHidden.checked });
   vscode.postMessage({ type: 'db:scan' });
+  vscode.postMessage({ type: 'api:scan' });
 }
 
 toggleHidden.onChange(triggerRescan);

@@ -8,6 +8,7 @@
   <body>
     <div id="canvas-root"></div>
     <div id="db-view" class="db-view hidden" aria-label="Database ERD Visualizer"></div>
+    <div id="api-view" class="api-view hidden" aria-label="API Spine Visualizer"></div>
 
     <div id="loading-overlay" class="loading-overlay">
       <div class="loading-spinner"></div>
@@ -77,6 +78,10 @@
             <button type="button" class="mode-option" data-mode="db" role="menuitem">
               <span class="mode-option-title">DB</span>
               <span class="mode-option-desc">Schema, migrations &amp; ERD</span>
+            </button>
+            <button type="button" class="mode-option" data-mode="api" role="menuitem">
+              <span class="mode-option-title">API</span>
+              <span class="mode-option-desc">Endpoints, contracts &amp; full-stack spine</span>
             </button>
           </div>
           <span id="engine-dot" class="engine-dot dot-loading hidden" title="Connecting to Rust engine"></span>
