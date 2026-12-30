@@ -96,7 +96,7 @@ export interface SymbolInfo {
   exported: boolean;
 }
 
-export type EdgeKind = 'import' | 'routeCall';
+export type EdgeKind = 'import' | 'routeCall' | 'cochange' | 'asyncEvent' | 'dbAccess';
 
 export interface GraphEdge {
   source: string;
