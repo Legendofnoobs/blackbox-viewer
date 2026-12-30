@@ -228,6 +228,7 @@ fn run_check_cli(args: &[String]) -> i32 {
     let mut root = ".".to_string();
     let mut fail_on_cycles = false;
     let mut fail_on_backwards = false;
+    let mut fail_on_rules = false;
     let mut include_hidden = false;
     let mut json_output = false;
 
@@ -245,11 +246,12 @@ fn run_check_cli(args: &[String]) -> i32 {
             }
             "--fail-on-cycles" => fail_on_cycles = true,
             "--fail-on-backwards" => fail_on_backwards = true,
+            "--fail-on-rules" => fail_on_rules = true,
             "--include-hidden" => include_hidden = true,
             "--json" => json_output = true,
             "--help" | "-h" => {
                 println!(
-                    "Usage: blackbox-engine check [--root <path>] [--fail-on-cycles] [--fail-on-backwards] [--include-hidden] [--json]"
+                    "Usage: blackbox-engine check [--root <path>] [--fail-on-cycles] [--fail-on-backwards] [--fail-on-rules] [--include-hidden] [--json]"
                 );
                 return 0;
             }
@@ -281,23 +283,42 @@ fn run_check_cli(args: &[String]) -> i32 {
         .filter(|e| e.is_backwards_edge)
         .map(|e| format!("{} -> {}", e.source, e.target))
         .collect();
+    let rule_violations: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|e| e.is_rule_violation)
+        .map(|e| {
+            let rule = e.rule_violation.as_deref().unwrap_or("rule");
+            format!("{} -> {} ({})", e.source, e.target, rule)
+        })
+        .collect();
+    let cochange_pairs: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|e| e.kind == bb_protocol::EdgeKind::Cochange)
+        .map(|e| format!("{} <-> {} ({})", e.source, e.target, e.label))
+        .collect();
 
     if json_output {
         let payload = serde_json::json!({
             "rootPath": graph.root_path,
+            "healthScore": graph.stats.health_score,
             "stats": graph.stats,
             "cycles": cycle_files,
             "backwardsEdges": backwards_edges,
+            "ruleViolations": rule_violations,
+            "cochangePairs": cochange_pairs,
             "warnings": graph.warnings,
         });
         println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
     } else {
         println!(
-            "Blackbox check: {} files, {} edges, {} symbols, {} routes",
+            "Blackbox check: {} files, {} edges, {} symbols, {} routes (health {}/100)",
             graph.stats.total_nodes,
             graph.stats.total_edges,
             graph.stats.total_symbols,
-            graph.routes.len()
+            graph.routes.len(),
+            graph.stats.health_score
         );
         println!("Cycles: {} files", cycle_files.len());
         for f in &cycle_files {
@@ -307,6 +328,14 @@ fn run_check_cli(args: &[String]) -> i32 {
         for e in &backwards_edges {
             println!("  [backwards] {e}");
         }
+        println!("Architecture rule violations: {}", rule_violations.len());
+        for v in &rule_violations {
+            println!("  [rule] {v}");
+        }
+        println!("Temporal co-change pairs: {}", cochange_pairs.len());
+        for p in &cochange_pairs {
+            println!("  [cochange] {p}");
+        }
         for w in &graph.warnings {
             eprintln!("  [warning] {w}");
         }
@@ -314,6 +343,7 @@ fn run_check_cli(args: &[String]) -> i32 {
 
     if (fail_on_cycles && !cycle_files.is_empty())
         || (fail_on_backwards && !backwards_edges.is_empty())
+        || (fail_on_rules && !rule_violations.is_empty())
     {
         1
     } else {

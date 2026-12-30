@@ -48,7 +48,7 @@ pub fn parse_file(path: &Path, language: Language) -> Result<ParsedFile, ParseEr
     parse_source(&source, language, &path.display().to_string())
 }
 
-/// Returns true if Tree-sitter parsing is enabled for the given language.
+/// Returns true if AST/structural parsing is enabled for the given language.
 pub fn supports_language(language: Language) -> bool {
     matches!(
         language,
@@ -58,14 +58,33 @@ pub fn supports_language(language: Language) -> bool {
             | Language::Jsx
             | Language::Python
             | Language::Rust
+            | Language::Go
+            | Language::Java
+            | Language::CSharp
+            | Language::Sql
     )
 }
 
-/// Parse an in-memory source string using the appropriate Tree-sitter grammar (or HTML extractor).
+/// Parse an in-memory source string using the appropriate Tree-sitter grammar or structural extractor.
 pub fn parse_source(source: &str, language: Language, label: &str) -> Result<ParsedFile, ParseError> {
     let source = source.strip_prefix('\u{FEFF}').unwrap_or(source);
     if language == Language::Html {
         return Ok(extract_html_scripts(source));
+    }
+    if language == Language::Go {
+        return Ok(extract_go_basic(source));
+    }
+    if language == Language::Java {
+        return Ok(extract_java_basic(source));
+    }
+    if language == Language::CSharp {
+        return Ok(extract_csharp_basic(source));
+    }
+    if language == Language::Sql {
+        return Ok(extract_sql_basic(source));
+    }
+    if label.ends_with(".prisma") {
+        return Ok(extract_prisma_basic(source));
     }
 
     let ts_lang = match language {
@@ -900,6 +919,250 @@ fn extract_rust(node: Node, source: &[u8], out: &mut ParsedFile) {
         }
     }
 }
+
+fn parse_ident_after<'a>(line: &'a str, kw: &str) -> Option<&'a str> {
+    let idx = line.find(kw)?;
+    let rest = line[idx + kw.len()..].trim_start();
+    let end = rest
+        .find(|c: char| !c.is_alphanumeric() && c != '_')
+        .unwrap_or(rest.len());
+    if end > 0 {
+        Some(&rest[..end])
+    } else {
+        None
+    }
+}
+
+fn extract_go_basic(source: &str) -> ParsedFile {
+    let mut parsed = ParsedFile::default();
+    let mut in_import_block = false;
+    for (idx, raw) in source.lines().enumerate() {
+        let line_no = (idx + 1) as u32;
+        let line = raw.trim();
+        if line.starts_with("//") {
+            continue;
+        }
+        if line.starts_with("import (") {
+            in_import_block = true;
+            continue;
+        }
+        if in_import_block {
+            if line == ")" {
+                in_import_block = false;
+                continue;
+            }
+            if let Some(spec) = line.split('"').nth(1) {
+                parsed.imports.push(RawImport {
+                    specifier: spec.to_string(),
+                    line: line_no,
+                    is_type_only: false,
+                });
+            }
+            continue;
+        }
+        if line.starts_with("import ") {
+            if let Some(spec) = line.split('"').nth(1) {
+                parsed.imports.push(RawImport {
+                    specifier: spec.to_string(),
+                    line: line_no,
+                    is_type_only: false,
+                });
+            }
+        }
+        if let Some(name) = line.strip_prefix("func ").and_then(|rest| {
+            let after_recv = if rest.starts_with('(') {
+                rest.find(')').map(|i| rest[i + 1..].trim_start()).unwrap_or(rest)
+            } else {
+                rest
+            };
+            let end = after_recv
+                .find(|c: char| !c.is_alphanumeric() && c != '_')
+                .unwrap_or(after_recv.len());
+            if end > 0 { Some(&after_recv[..end]) } else { None }
+        }) {
+            let exported = name.chars().next().is_some_and(|c| c.is_uppercase());
+            parsed.symbols.push(SymbolInfo {
+                name: name.to_string(),
+                kind: SymbolKind::Function,
+                start_line: line_no,
+                end_line: line_no,
+                exported,
+            });
+        } else if let Some(name) = parse_ident_after(line, "type ") {
+            let kind = if line.contains("interface") {
+                SymbolKind::Interface
+            } else {
+                SymbolKind::Struct
+            };
+            let exported = name.chars().next().is_some_and(|c| c.is_uppercase());
+            parsed.symbols.push(SymbolInfo {
+                name: name.to_string(),
+                kind,
+                start_line: line_no,
+                end_line: line_no,
+                exported,
+            });
+        }
+    }
+    parsed
+}
+
+fn extract_java_basic(source: &str) -> ParsedFile {
+    let mut parsed = ParsedFile::default();
+    for (idx, raw) in source.lines().enumerate() {
+        let line_no = (idx + 1) as u32;
+        let line = raw.trim();
+        if line.starts_with("//") || line.starts_with('*') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("import ") {
+            let spec = rest.trim_end_matches(';').trim().to_string();
+            if !spec.is_empty() {
+                parsed.imports.push(RawImport {
+                    specifier: spec,
+                    line: line_no,
+                    is_type_only: false,
+                });
+            }
+            continue;
+        }
+        let exported = line.starts_with("public ");
+        if let Some(name) = parse_ident_after(line, "class ") {
+            parsed.symbols.push(SymbolInfo {
+                name: name.to_string(),
+                kind: SymbolKind::Class,
+                start_line: line_no,
+                end_line: line_no,
+                exported,
+            });
+        } else if let Some(name) = parse_ident_after(line, "interface ") {
+            parsed.symbols.push(SymbolInfo {
+                name: name.to_string(),
+                kind: SymbolKind::Interface,
+                start_line: line_no,
+                end_line: line_no,
+                exported,
+            });
+        } else if let Some(name) = parse_ident_after(line, "enum ") {
+            parsed.symbols.push(SymbolInfo {
+                name: name.to_string(),
+                kind: SymbolKind::Enum,
+                start_line: line_no,
+                end_line: line_no,
+                exported,
+            });
+        } else if let Some(name) = parse_ident_after(line, "record ") {
+            parsed.symbols.push(SymbolInfo {
+                name: name.to_string(),
+                kind: SymbolKind::Struct,
+                start_line: line_no,
+                end_line: line_no,
+                exported,
+            });
+        }
+    }
+    parsed
+}
+
+fn extract_csharp_basic(source: &str) -> ParsedFile {
+    let mut parsed = ParsedFile::default();
+    for (idx, raw) in source.lines().enumerate() {
+        let line_no = (idx + 1) as u32;
+        let line = raw.trim();
+        if line.starts_with("//") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("using ") {
+            let spec = rest.trim_end_matches(';').trim().to_string();
+            if !spec.is_empty() && !spec.contains('(') {
+                parsed.imports.push(RawImport {
+                    specifier: spec,
+                    line: line_no,
+                    is_type_only: false,
+                });
+            }
+            continue;
+        }
+        let exported = line.starts_with("public ");
+        for (kw, kind) in [
+            ("class ", SymbolKind::Class),
+            ("interface ", SymbolKind::Interface),
+            ("struct ", SymbolKind::Struct),
+            ("record ", SymbolKind::Struct),
+            ("enum ", SymbolKind::Enum),
+        ] {
+            if let Some(name) = parse_ident_after(line, kw) {
+                parsed.symbols.push(SymbolInfo {
+                    name: name.to_string(),
+                    kind,
+                    start_line: line_no,
+                    end_line: line_no,
+                    exported,
+                });
+                break;
+            }
+        }
+    }
+    parsed
+}
+
+fn extract_sql_basic(source: &str) -> ParsedFile {
+    let mut parsed = ParsedFile::default();
+    for (idx, raw) in source.lines().enumerate() {
+        let line_no = (idx + 1) as u32;
+        let line = raw.trim();
+        let lower = line.to_lowercase();
+        if lower.starts_with("create table ") {
+            let after = line[13..].trim_start();
+            let after = if after.to_lowercase().starts_with("if not exists ") {
+                after[14..].trim_start()
+            } else {
+                after
+            };
+            let cleaned = after.trim_start_matches(['"', '`', '[']);
+            let end = cleaned
+                .find(|c: char| !c.is_alphanumeric() && c != '_' && c != '.')
+                .unwrap_or(cleaned.len());
+            if end > 0 {
+                parsed.symbols.push(SymbolInfo {
+                    name: cleaned[..end].to_string(),
+                    kind: SymbolKind::Struct,
+                    start_line: line_no,
+                    end_line: line_no,
+                    exported: true,
+                });
+            }
+        }
+    }
+    parsed
+}
+
+fn extract_prisma_basic(source: &str) -> ParsedFile {
+    let mut parsed = ParsedFile::default();
+    for (idx, raw) in source.lines().enumerate() {
+        let line_no = (idx + 1) as u32;
+        let line = raw.trim();
+        if let Some(name) = line.strip_prefix("model ").and_then(|r| r.split_whitespace().next()) {
+            parsed.symbols.push(SymbolInfo {
+                name: name.to_string(),
+                kind: SymbolKind::Struct,
+                start_line: line_no,
+                end_line: line_no,
+                exported: true,
+            });
+        } else if let Some(name) = line.strip_prefix("enum ").and_then(|r| r.split_whitespace().next()) {
+            parsed.symbols.push(SymbolInfo {
+                name: name.to_string(),
+                kind: SymbolKind::Enum,
+                start_line: line_no,
+                end_line: line_no,
+                exported: true,
+            });
+        }
+    }
+    parsed
+}
+
 
 #[cfg(test)]
 mod tests {

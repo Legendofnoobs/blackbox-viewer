@@ -3,4 +3,4 @@
 /**
  * Kind of dependency relationship between two files/nodes.
  */
-export type EdgeKind = "import" | "routeCall";
+export type EdgeKind = "import" | "routeCall" | "cochange" | "asyncEvent" | "dbAccess";

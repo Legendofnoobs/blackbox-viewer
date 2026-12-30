@@ -157,6 +157,9 @@ pub struct SymbolInfo {
 pub enum EdgeKind {
     Import,
     RouteCall,
+    Cochange,
+    AsyncEvent,
+    DbAccess,
 }
 
 /// Directed edge between two file nodes in the code graph.
@@ -179,6 +182,10 @@ pub struct GraphEdge {
     pub is_cycle_edge: bool,
     #[serde(default)]
     pub is_backwards_edge: bool,
+    #[serde(default)]
+    pub is_rule_violation: bool,
+    #[serde(default)]
+    pub rule_violation: Option<String>,
 }
 
 /// Enriched file node returned as part of `repo/graph`.
@@ -196,6 +203,12 @@ pub struct GraphNode {
     pub in_cycle: bool,
     #[serde(default)]
     pub backwards_count: u32,
+    #[serde(default)]
+    pub rule_violation_count: u32,
+    #[serde(default)]
+    pub cochange_count: u32,
+    #[serde(default)]
+    pub hotspot_score: u32,
     #[serde(default)]
     pub is_hub: bool,
     #[serde(default)]
@@ -217,6 +230,12 @@ pub struct GraphStats {
     pub hidden_files: u32,
     pub total_edges: u32,
     pub total_symbols: u32,
+    #[serde(default)]
+    pub rule_violations: u32,
+    #[serde(default)]
+    pub cochange_pairs: u32,
+    #[serde(default)]
+    pub health_score: u32,
     pub scan_duration_ms: u32,
     pub parse_duration_ms: u32,
 }

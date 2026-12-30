@@ -3,4 +3,4 @@
 /**
  * Summary statistics for `repo/graph`.
  */
-export type GraphStats = { totalNodes: number, hiddenFiles: number, totalEdges: number, totalSymbols: number, scanDurationMs: number, parseDurationMs: number, };
+export type GraphStats = { totalNodes: number, hiddenFiles: number, totalEdges: number, totalSymbols: number, ruleViolations: number, cochangePairs: number, healthScore: number, scanDurationMs: number, parseDurationMs: number, };
