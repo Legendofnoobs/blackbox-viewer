@@ -107,7 +107,23 @@ function sliceByCols(str: string, maxCols: number): { head: string; tail: string
  * CJK, and emoji code stays readable inside cards without clipping.
  */
 export function wrapCodeLine(line: string, maxChars: number = CARD_WRAP_CHARS): string[] {
-  if (!line || visualLength(line) <= maxChars) {
+  if (!line) {
+    return [line];
+  }
+  // Fast path: skip per-codepoint width scan when line fits and is pure ASCII
+  if (line.length <= maxChars) {
+    let ascii = true;
+    for (let i = 0; i < line.length; i++) {
+      if (line.charCodeAt(i) > 127) {
+        ascii = false;
+        break;
+      }
+    }
+    if (ascii) {
+      return [line];
+    }
+  }
+  if (visualLength(line) <= maxChars) {
     return [line];
   }
   const chunks: string[] = [];

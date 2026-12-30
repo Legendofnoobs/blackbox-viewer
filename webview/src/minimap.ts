@@ -21,6 +21,12 @@ export interface MinimapState {
  */
 export class CanvasMinimap {
   private readonly ctx: CanvasRenderingContext2D;
+  private readonly cacheCanvas: HTMLCanvasElement;
+  private readonly cacheCtx: CanvasRenderingContext2D;
+  private cacheKey = '';
+  private cacheW = 0;
+  private cacheH = 0;
+  private cacheDpr = 1;
   private isDragging = false;
   private lastTransform: {
     scale: number;
@@ -35,7 +41,20 @@ export class CanvasMinimap {
     private readonly onNavigateWorld: (worldX: number, worldY: number) => void
   ) {
     this.ctx = canvas.getContext('2d')!;
+    this.cacheCanvas = document.createElement('canvas');
+    this.cacheCtx = this.cacheCanvas.getContext('2d')!;
     this.bindPointer();
+  }
+
+  public invalidateCache(): void {
+    this.cacheKey = '';
+  }
+
+  private buildSetKey(set?: Set<string>): string {
+    if (!set || set.size === 0) {
+      return '';
+    }
+    return Array.from(set).sort().join(',');
   }
 
   public render(state: MinimapState): void {
@@ -47,9 +66,11 @@ export class CanvasMinimap {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = this.canvas.clientWidth || 210;
     const h = this.canvas.clientHeight || 136;
-    if (this.canvas.width !== Math.round(w * dpr) || this.canvas.height !== Math.round(h * dpr)) {
-      this.canvas.width = Math.round(w * dpr);
-      this.canvas.height = Math.round(h * dpr);
+    const pw = Math.round(w * dpr);
+    const ph = Math.round(h * dpr);
+    if (this.canvas.width !== pw || this.canvas.height !== ph) {
+      this.canvas.width = pw;
+      this.canvas.height = ph;
     }
 
     const theme: ThemeMode =
@@ -61,6 +82,7 @@ export class CanvasMinimap {
     ctx.clearRect(0, 0, w, h);
 
     if (!state.layout || state.layout.nodes.length === 0) {
+      this.lastTransform = null;
       ctx.restore();
       return;
     }
@@ -75,40 +97,78 @@ export class CanvasMinimap {
 
     this.lastTransform = { scale, offsetX, offsetY, minX, minY };
 
-    for (const node of state.layout.nodes) {
-      const p = node.data.file.relativePath;
-      const nx = offsetX + (node.x - minX) * scale;
-      const ny = offsetY + (node.y - minY) * scale;
-      const nw = Math.max(3, node.width * scale);
-      const nh = Math.max(2, node.height * scale);
-      const isLive = state.livePaths.has(p);
-      const isErr = state.errorPaths.has(p);
+    const nextKey = [
+      state.layout.mode,
+      state.layout.nodes.length,
+      minX,
+      minY,
+      maxX,
+      maxY,
+      theme,
+      pw,
+      ph,
+      this.buildSetKey(state.errorPaths),
+      this.buildSetKey(state.livePaths),
+      this.buildSetKey(state.tracedPaths),
+      this.buildSetKey(state.searchMatchPaths),
+      state.selectedPath ?? '',
+    ].join('|');
 
-      if (isLive) {
-        ctx.fillStyle = pTheme.positive;
-      } else if (isErr) {
-        ctx.fillStyle = pTheme.negative;
-      } else if (state.tracedPaths.has(p)) {
-        ctx.fillStyle = pTheme.accent;
-      } else if (state.searchMatchPaths?.has(p)) {
-        ctx.fillStyle = pTheme.minimap.searchFill;
-      } else {
-        ctx.fillStyle = pTheme.minimap.defaultFill;
-      }
-      ctx.fillRect(nx, ny, nw, nh);
+    if (
+      nextKey !== this.cacheKey ||
+      this.cacheW !== pw ||
+      this.cacheH !== ph ||
+      this.cacheDpr !== dpr
+    ) {
+      this.cacheKey = nextKey;
+      this.cacheW = pw;
+      this.cacheH = ph;
+      this.cacheDpr = dpr;
+      this.cacheCanvas.width = pw;
+      this.cacheCanvas.height = ph;
+      const cctx = this.cacheCtx;
+      cctx.save();
+      cctx.scale(dpr, dpr);
+      cctx.clearRect(0, 0, w, h);
 
-      // Non-hue cue for colorblind users: crisp outline on errors
-      if (isErr && !isLive) {
-        ctx.strokeStyle = pTheme.textPrimary;
-        ctx.lineWidth = 0.75;
-        ctx.strokeRect(nx, ny, nw, nh);
+      for (const node of state.layout.nodes) {
+        const p = node.data.file.relativePath;
+        const nx = offsetX + (node.x - minX) * scale;
+        const ny = offsetY + (node.y - minY) * scale;
+        const nw = Math.max(3, node.width * scale);
+        const nh = Math.max(2, node.height * scale);
+        const isLive = state.livePaths.has(p);
+        const isErr = state.errorPaths.has(p);
+
+        if (isLive) {
+          cctx.fillStyle = pTheme.positive;
+        } else if (isErr) {
+          cctx.fillStyle = pTheme.negative;
+        } else if (state.tracedPaths.has(p)) {
+          cctx.fillStyle = pTheme.accent;
+        } else if (state.searchMatchPaths?.has(p)) {
+          cctx.fillStyle = pTheme.minimap.searchFill;
+        } else {
+          cctx.fillStyle = pTheme.minimap.defaultFill;
+        }
+        cctx.fillRect(nx, ny, nw, nh);
+
+        // Non-hue cue for colorblind users: crisp outline on errors
+        if (isErr && !isLive) {
+          cctx.strokeStyle = pTheme.textPrimary;
+          cctx.lineWidth = 0.75;
+          cctx.strokeRect(nx, ny, nw, nh);
+        }
+        if (state.selectedPath && p === state.selectedPath) {
+          cctx.strokeStyle = pTheme.accent;
+          cctx.lineWidth = 1.5;
+          cctx.strokeRect(nx - 1, ny - 1, nw + 2, nh + 2);
+        }
       }
-      if (state.selectedPath && p === state.selectedPath) {
-        ctx.strokeStyle = pTheme.accent;
-        ctx.lineWidth = 1.5;
-        ctx.strokeRect(nx - 1, ny - 1, nw + 2, nh + 2);
-      }
+      cctx.restore();
     }
+
+    ctx.drawImage(this.cacheCanvas, 0, 0, w, h);
 
     // Active viewport rectangle (theme-aware stroke)
     const visMinX = -state.worldX / state.zoom;

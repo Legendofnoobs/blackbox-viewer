@@ -88,6 +88,8 @@ const settingNavMode = document.getElementById('setting-nav-mode') as HTMLSelect
 const settingTheme = document.getElementById('setting-theme') as HTMLSelectElement;
 const settingFollowAi = document.getElementById('setting-follow-ai') as HTMLInputElement;
 const settingFollowEditor = document.getElementById('setting-follow-editor') as HTMLInputElement;
+const settingPerfHud = document.getElementById('setting-perf-hud') as HTMLInputElement;
+const perfHud = document.getElementById('perf-hud')!;
 const settingsBackdrop = document.getElementById('settings-backdrop')!;
 const settingsClose = document.getElementById('settings-close')!;
 const btnOpenSettings = document.getElementById('btn-open-settings')!;
@@ -157,6 +159,7 @@ let mcpRunning = false;
 let mcpPort = 4320;
 let mcpToken = '';
 let currentNodes: GraphNode[] = [];
+let currentNodesByPath = new Map<string, GraphNode>();
 let currentRoutes: HttpEndpoint[] = [];
 let currentEdges: GraphEdge[] = [];
 let lastHealthScore: number | null = null;
@@ -198,6 +201,7 @@ function showTracePanel(): void {
 }
 
 function hideTracePanel(): void {
+  historyKeyController = null;
   traceBar.classList.add('hidden');
   if (selectedInspectPath) {
     renderInspector(selectedInspectPath);
@@ -711,7 +715,7 @@ function generateScopedContextMarkdown(): string {
     '### Files',
   ];
   for (const p of paths) {
-    const node = currentNodes.find((n) => n.file.relativePath === p);
+    const node = currentNodesByPath.get(p);
     const diag = canvas.getDiagnostics(p);
     const note = notesMap[p];
     const role = node?.file.category ?? 'source';
@@ -772,7 +776,7 @@ function generateStructurizrDslFromTrace(): string {
     const id = `c${idx}`;
     idByPath.set(p, id);
     const name = (p.split('/').pop() ?? p).replace(/"/g, "'");
-    const node = currentNodes.find((n) => n.file.relativePath === p);
+    const node = currentNodesByPath.get(p);
     const role = node?.file.category ?? 'component';
     lines.push(`        ${id} = component "${name}" "${p}" "${role}"`);
   });
@@ -937,7 +941,7 @@ function startGuidedTour(paths: string[]): void {
   let idx = 0;
   const renderStep = () => {
     const p = paths[idx];
-    const node = currentNodes.find((n) => n.file.relativePath === p);
+    const node = currentNodesByPath.get(p);
     const note = notesMap[p];
     const name = p.split('/').pop() ?? p;
     const notePart = note ? ` — "${note}"` : ' (no note saved)';
@@ -1228,15 +1232,19 @@ const canvas = new BlackboxCanvas(canvasRoot, {
     edgePill.classList.toggle('error-pill', pill.variant === 'error');
     edgePill.classList.remove('hidden');
   },
-    onZoomChange: (zoom, tier: ZoomTier) => {
+  onZoomChange: (zoom, tier: ZoomTier) => {
     const pct = zoom * 100;
-    zoomLabel.textContent = pct < 10 ? `${Math.round(pct * 10) / 10}%` : `${Math.round(pct)}%`;
-    lodBadge.textContent = tier.charAt(0) + tier.slice(1).toLowerCase();
-    const crumb = tier === 'MICRO' ? canvas.getBreadcrumbForViewport() : null;
-    if (crumb) {
-      spatialBreadcrumb.textContent = crumb;
-      spatialBreadcrumb.classList.remove('hidden');
-    } else {
+    const nextLabel = pct < 10 ? `${Math.round(pct * 10) / 10}%` : `${Math.round(pct)}%`;
+    if (zoomLabel.textContent !== nextLabel) {
+      zoomLabel.textContent = nextLabel;
+    }
+    const nextTier = tier.charAt(0) + tier.slice(1).toLowerCase();
+    if (lodBadge.textContent !== nextTier) {
+      lodBadge.textContent = nextTier;
+    }
+    if (tier === 'MICRO') {
+      scheduleBreadcrumbUpdate();
+    } else if (!spatialBreadcrumb.classList.contains('hidden')) {
       spatialBreadcrumb.classList.add('hidden');
     }
   },
@@ -1571,10 +1579,67 @@ function stepSearch(delta: number): void {
   updateSearchUI();
 }
 
+let searchDebounceTimer: number | null = null;
+let breadcrumbTimer: number | null = null;
+let perfHudTimer: number | null = null;
+
+function scheduleBreadcrumbUpdate(): void {
+  if (breadcrumbTimer !== null) {
+    return;
+  }
+  breadcrumbTimer = window.setTimeout(() => {
+    breadcrumbTimer = null;
+    const crumb = canvas.getBreadcrumbForViewport();
+    if (crumb) {
+      if (spatialBreadcrumb.textContent !== crumb) {
+        spatialBreadcrumb.textContent = crumb;
+      }
+      spatialBreadcrumb.classList.remove('hidden');
+    } else {
+      spatialBreadcrumb.classList.add('hidden');
+    }
+  }, 120);
+}
+
+function updatePerfHudState(enabled: boolean): void {
+  if (perfHudTimer !== null) {
+    window.clearInterval(perfHudTimer);
+    perfHudTimer = null;
+  }
+  perfHud.classList.toggle('hidden', !enabled);
+  if (!enabled) {
+    return;
+  }
+  const tick = () => {
+    const s = canvas.getPerfStats();
+    perfHud.textContent = `${s.fps} fps · ${s.frameMs}ms · ${s.visibleCards}/${s.totalCards} cards · ${s.detailTextures} tex (~${s.estimatedVramMb} MB)`;
+  };
+  tick();
+  perfHudTimer = window.setInterval(tick, 500);
+}
+
+function closeExplodeModal(): void {
+  explodeModal.classList.add('hidden');
+  explodeModal.innerHTML = '';
+  explodeKeyController = null;
+}
+
+function closeDiffModal(): void {
+  diffModal.classList.add('hidden');
+  diffModal.innerHTML = '';
+  diffKeyController = null;
+}
+
 searchInput.addEventListener('input', () => {
   searchMatchIndex = 0;
-  canvas.setSearchQuery(searchInput.value);
-  updateSearchUI();
+  if (searchDebounceTimer !== null) {
+    window.clearTimeout(searchDebounceTimer);
+  }
+  searchDebounceTimer = window.setTimeout(() => {
+    searchDebounceTimer = null;
+    canvas.setSearchQuery(searchInput.value);
+    updateSearchUI();
+  }, 120);
 });
 
 searchInput.addEventListener('keydown', (e) => {
@@ -2035,7 +2100,7 @@ function renderExplodeModal(res: ExplodeResult): void {
   closeBtn.className = 'ex-btn';
   closeBtn.textContent = 'Close ×';
   const closeModal = () => {
-    explodeModal.classList.add('hidden');
+    closeExplodeModal();
   };
   closeBtn.addEventListener('click', closeModal);
   headerActions.appendChild(closeBtn);
@@ -2456,6 +2521,7 @@ function renderSavedFlows(flows: SavedFlow[]): void {
 }
 
 let diffKeyController: ((e: KeyboardEvent) => void) | null = null;
+let historyKeyController: ((e: KeyboardEvent) => void) | null = null;
 
 function parseCommitType(subject: string): { type: string; scope: string; rest: string } | null {
   const m = subject.match(/^([a-zA-Z]+)(?:\(([^)]+)\))?!?:\s*(.+)$/);
@@ -2491,7 +2557,9 @@ function relativeDateBucket(rel: string): string {
 
 function renderCommitsModal(relativePath: string | null, commits: GitCommitSummary[]): void {
   lastCommitsContext = { relativePath, commits };
-  diffModal.innerHTML = '';
+  // Ensure the full diff modal is closed when viewing the commits list in the right-side panel
+  closeDiffModal();
+  traceBar.innerHTML = '';
 
   const authors = Array.from(new Set(commits.map((c) => c.author))).sort();
   const typeCounts = new Map<string, number>();
@@ -2509,25 +2577,39 @@ function renderCommitsModal(relativePath: string | null, commits: GitCommitSumma
   let visibleCommits: GitCommitSummary[] = [];
   let rowElements: HTMLButtonElement[] = [];
 
-  // Header
+  // Panel Header (matches Trace / Blast / Inspector styling)
   const header = document.createElement('div');
-  header.className = 'ex-header';
+  header.className = 'insp-header';
 
-  const title = document.createElement('span');
-  title.className = 'ex-title';
+  const titleWrap = document.createElement('div');
+  titleWrap.className = 'insp-title-wrap';
+  const title = document.createElement('div');
+  title.className = 'insp-filename';
   const baseName = relativePath ? (relativePath.split('/').pop() ?? relativePath) : 'Recent commits';
-  title.textContent = `History · ${baseName} · ${commits.length} ${commits.length === 1 ? 'commit' : 'commits'}`;
-  if (relativePath) {
-    title.title = relativePath;
-  }
+  title.textContent = `History · ${commits.length}`;
+  const sub = document.createElement('div');
+  sub.className = 'insp-path';
+  sub.textContent = relativePath ?? baseName;
+  titleWrap.append(title, sub);
 
-  const headerActions = document.createElement('div');
-  headerActions.className = 'ex-header-actions';
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'insp-close';
+  closeBtn.textContent = '×';
+  closeBtn.title = 'Close History (Esc)';
+  closeBtn.setAttribute('aria-label', 'Close History');
+  closeBtn.addEventListener('click', () => {
+    historyKeyController = null;
+    hideTracePanel();
+  });
+  header.append(titleWrap, closeBtn);
 
+  // Actions row
+  const actions = document.createElement('div');
+  actions.className = 'insp-actions trace-actions-wrap';
   if (commits.length > 0) {
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';
-    copyBtn.className = 'ex-btn';
     copyBtn.textContent = 'Copy changelog';
     copyBtn.title = 'Copy visible commits as Markdown bullet list';
     copyBtn.addEventListener('click', () => {
@@ -2538,39 +2620,28 @@ function renderCommitsModal(relativePath: string | null, commits: GitCommitSumma
         copyTextWithToast(md, `${visibleCommits.length} commits`);
       }
     });
-    headerActions.appendChild(copyBtn);
+    actions.appendChild(copyBtn);
   }
 
-  const closeBtn = document.createElement('button');
-  closeBtn.type = 'button';
-  closeBtn.className = 'ex-btn';
-  closeBtn.textContent = 'Close ×';
-  closeBtn.addEventListener('click', () => diffModal.classList.add('hidden'));
-  headerActions.appendChild(closeBtn);
-  header.append(title, headerActions);
-
-  // Toolbar
+  // Compact toolbar for 320px side panel
   const toolbar = document.createElement('div');
-  toolbar.className = 'ex-toolbar';
-
-  const topRow = document.createElement('div');
-  topRow.className = 'ex-toolbar-row';
+  toolbar.className = 'hist-toolbar';
 
   const searchInputHist = document.createElement('input');
   searchInputHist.type = 'search';
-  searchInputHist.className = 'ex-search';
-  searchInputHist.placeholder = 'Search commits, author, hash (/)';
+  searchInputHist.className = 'ex-search hist-search';
+  searchInputHist.placeholder = 'Search commits (/)';
   searchInputHist.autocomplete = 'off';
   searchInputHist.addEventListener('input', () => {
     query = searchInputHist.value.trim().toLowerCase();
     activeRowIdx = -1;
     renderList();
   });
-  topRow.appendChild(searchInputHist);
+  toolbar.appendChild(searchInputHist);
 
   if (authors.length > 1) {
     const authorSel = document.createElement('select');
-    authorSel.className = 'ex-sort';
+    authorSel.className = 'ex-sort hist-author';
     authorSel.setAttribute('aria-label', 'Filter by author');
     const allOpt = document.createElement('option');
     allOpt.value = 'all';
@@ -2587,10 +2658,8 @@ function renderCommitsModal(relativePath: string | null, commits: GitCommitSumma
       activeRowIdx = -1;
       renderList();
     });
-    topRow.appendChild(authorSel);
+    toolbar.appendChild(authorSel);
   }
-
-  toolbar.appendChild(topRow);
 
   if (availableTypes.length > 2) {
     const chipsRow = document.createElement('div');
@@ -2617,7 +2686,7 @@ function renderCommitsModal(relativePath: string | null, commits: GitCommitSumma
 
   // Body
   const list = document.createElement('div');
-  list.className = 'ex-body';
+  list.className = 'insp-body trace-steps hist-body';
 
   const openDiff = (hash: string, scopeToFile: boolean) => {
     vscode.postMessage({
@@ -2691,31 +2760,37 @@ function renderCommitsModal(relativePath: string | null, commits: GitCommitSumma
       for (const c of items) {
         const row = document.createElement('button');
         row.type = 'button';
-        row.className = 'commit-row';
+        row.className = 'commit-row hist-commit-row';
         row.dataset.hash = c.hash;
 
-        const left = document.createElement('div');
-        left.className = 'commit-left';
+        const top = document.createElement('div');
+        top.className = 'hist-commit-top';
 
         const parsed = parseCommitType(c.subject);
         if (parsed) {
           const badge = document.createElement('span');
           badge.className = `commit-type-badge type-${parsed.type}`;
           badge.textContent = parsed.scope ? `${parsed.type}(${parsed.scope})` : parsed.type;
-          left.appendChild(badge);
+          top.appendChild(badge);
           const subj = document.createElement('span');
-          subj.className = 'commit-subject';
+          subj.className = 'commit-subject hist-commit-subject';
           subj.textContent = parsed.rest;
-          left.appendChild(subj);
+          subj.title = c.subject;
+          top.appendChild(subj);
         } else {
           const subj = document.createElement('span');
-          subj.className = 'commit-subject';
+          subj.className = 'commit-subject hist-commit-subject';
           subj.textContent = c.subject;
-          left.appendChild(subj);
+          subj.title = c.subject;
+          top.appendChild(subj);
         }
 
-        const right = document.createElement('div');
-        right.className = 'commit-right';
+        const bottom = document.createElement('div');
+        bottom.className = 'hist-commit-bottom';
+
+        const meta = document.createElement('span');
+        meta.className = 'commit-meta hist-commit-meta';
+        meta.textContent = `${c.shortHash} · ${c.author} · ${c.relativeDate}`;
 
         const rowActions = document.createElement('span');
         rowActions.className = 'commit-hover-actions';
@@ -2724,7 +2799,7 @@ function renderCommitsModal(relativePath: string | null, commits: GitCommitSumma
           const fullBtn = document.createElement('button');
           fullBtn.type = 'button';
           fullBtn.className = 'ex-call-chip';
-          fullBtn.textContent = 'Full commit';
+          fullBtn.textContent = 'Full';
           fullBtn.title = 'View all files changed in this commit';
           fullBtn.addEventListener('click', (e) => {
             e.stopPropagation();
@@ -2744,12 +2819,8 @@ function renderCommitsModal(relativePath: string | null, commits: GitCommitSumma
         });
         rowActions.appendChild(copyHashBtn);
 
-        const meta = document.createElement('span');
-        meta.className = 'commit-meta';
-        meta.textContent = `${c.shortHash} · ${c.author} · ${c.relativeDate}`;
-
-        right.append(rowActions, meta);
-        row.append(left, right);
+        bottom.append(meta, rowActions);
+        row.append(top, bottom);
         row.addEventListener('click', () => openDiff(c.hash, true));
 
         rowElements.push(row);
@@ -2760,8 +2831,8 @@ function renderCommitsModal(relativePath: string | null, commits: GitCommitSumma
     }
   };
 
-  diffKeyController = (e: KeyboardEvent) => {
-    if (diffModal.classList.contains('hidden')) {
+  historyKeyController = (e: KeyboardEvent) => {
+    if (traceBar.classList.contains('hidden') || !diffModal.classList.contains('hidden')) {
       return;
     }
     if (e.key === '/' && document.activeElement !== searchInputHist) {
@@ -2794,8 +2865,12 @@ function renderCommitsModal(relativePath: string | null, commits: GitCommitSumma
   };
 
   renderList();
-  diffModal.append(header, toolbar, list);
-  diffModal.classList.remove('hidden');
+  traceBar.append(header);
+  if (actions.childElementCount > 0) {
+    traceBar.append(actions);
+  }
+  traceBar.append(toolbar, list);
+  showTracePanel();
 }
 
 function renderDiffModal(res: GitDiffResult): void {
@@ -2860,7 +2935,7 @@ function renderDiffModal(res: GitDiffResult): void {
   closeBtn.type = 'button';
   closeBtn.className = 'ex-btn';
   closeBtn.textContent = 'Close ×';
-  closeBtn.addEventListener('click', () => diffModal.classList.add('hidden'));
+  closeBtn.addEventListener('click', () => closeDiffModal());
   actions.appendChild(closeBtn);
   header.append(left, actions);
 
@@ -2919,6 +2994,7 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       isInitialGraphLoad = false;
       isPendingRescan = false;
       currentNodes = nodes;
+      currentNodesByPath = new Map(nodes.map((n) => [n.file.relativePath, n]));
       currentRoutes = routes;
       currentEdges = edges;
       lastHealthScore = typeof stats.healthScore === 'number' ? stats.healthScore : null;
@@ -3114,6 +3190,10 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
         canvas.fitPaths(targets);
         showToast(`${links.length} LSP links for ${symbolName}`, 'info', 2600);
       }
+      break;
+    }
+    case 'canvas:visibility': {
+      canvas.setHostVisible(msg.payload.visible);
       break;
     }
     case 'canvas:restoreCamera': {
@@ -3528,9 +3608,9 @@ window.addEventListener('keydown', (e) => {
     } else if (popoverPairs.some(({ panel }) => !panel.classList.contains('hidden'))) {
       closeAllPopovers();
     } else if (!diffModal.classList.contains('hidden')) {
-      diffModal.classList.add('hidden');
+      closeDiffModal();
     } else if (!explodeModal.classList.contains('hidden')) {
-      explodeModal.classList.add('hidden');
+      closeExplodeModal();
     } else if (editors.isOpen()) {
       editors.close();
     } else if (canvas.hasLspLinks()) {
@@ -3585,6 +3665,18 @@ window.addEventListener('keydown', (e) => {
     promptBackdrop.classList.contains('hidden')
   ) {
     explodeKeyController(e);
+    if (e.defaultPrevented) {
+      return;
+    }
+  }
+
+  if (
+    !traceBar.classList.contains('hidden') &&
+    diffModal.classList.contains('hidden') &&
+    historyKeyController &&
+    !anyModalOpen
+  ) {
+    historyKeyController(e);
     if (e.defaultPrevented) {
       return;
     }
@@ -3924,6 +4016,11 @@ settingFollowEditor.addEventListener('change', () => {
   saveUiState({ followEditor });
 });
 
+settingPerfHud.addEventListener('change', () => {
+  updatePerfHudState(settingPerfHud.checked);
+  saveUiState({ showPerfHud: settingPerfHud.checked });
+});
+
 rootSelect.addEventListener('change', () => {
   // Cleanly clear all stale state & overlays from previous workspace root
   isPendingRescan = false;
@@ -4086,7 +4183,7 @@ btnMinimapToggle.addEventListener('click', () => {
 
 // Keep overlays cleanly positioned below wrapped top HUD at any split-pane width
 const hudResizeObserver = new ResizeObserver(() => {
-  const h = Math.round(hudTop.getBoundingClientRect().height + 12);
+  const h = Math.round(hudTop.getBoundingClientRect().height);
   document.documentElement.style.setProperty('--hud-height', `${h}px`);
 });
 hudResizeObserver.observe(hudTop);
@@ -4126,6 +4223,10 @@ if (typeof persistedState.edgeMode === 'string') {
   });
   toggleEdges.checked = em !== 'off';
   canvas.setEdgeMode(em);
+}
+if (persistedState.showPerfHud === true) {
+  settingPerfHud.checked = true;
+  updatePerfHudState(true);
 }
 if (persistedState.minimapCollapsed === true) {
   minimapWrap.classList.add('collapsed');
