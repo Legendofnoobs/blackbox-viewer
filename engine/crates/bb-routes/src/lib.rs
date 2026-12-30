@@ -156,6 +156,15 @@ pub fn extract_source_routes_with_clients(
             extract_rust_client_calls(source, &file.relative_path, &mut info.client_calls);
             extract_rust_routes(source, &file.relative_path, &mut info.backend_routes);
         }
+        Language::Go => {
+            extract_go_routes(source, &file.relative_path, &mut info.backend_routes);
+        }
+        Language::Java => {
+            extract_java_routes(source, &file.relative_path, &mut info.backend_routes);
+        }
+        Language::CSharp => {
+            extract_csharp_routes(source, &file.relative_path, &mut info.backend_routes);
+        }
         _ => {}
     }
 
@@ -586,6 +595,82 @@ fn extract_js_ts_backend_routes(source: &str, file_path: &str, out: &mut Vec<Htt
         }
     }
 
+    // SvelteKit endpoints: `.../src/routes/**/+server.ts` (strip `(group)` segments)
+    if lower_path.ends_with("/+server.ts") || lower_path.ends_with("/+server.js") {
+        let svelte_suffix = "/+server.ts".len();
+        let route_raw = if let Some(routes_idx) = lower_path.find("/routes/") {
+            let after_routes =
+                &file_path[routes_idx + "/routes".len()..file_path.len() - svelte_suffix];
+            strip_nextjs_route_groups(after_routes)
+        } else {
+            "/".to_string()
+        };
+        for (idx, line) in source.lines().enumerate() {
+            if is_comment_line(line, false) {
+                continue;
+            }
+            if let Some(cap) = re_next_handler.captures(line) {
+                let method = parse_method(&cap[1]);
+                out.push(HttpEndpoint {
+                    method,
+                    raw_path: route_raw.clone(),
+                    normalized_path: normalize_route_path(&route_raw),
+                    file_path: file_path.to_string(),
+                    line: idx as u32 + 1,
+                    handler_name: cap[1].to_string(),
+                    framework: "sveltekit".to_string(),
+                });
+            }
+        }
+    }
+
+    // Remix resource routes: `.../routes/*.ts(x)` exporting `loader` / `action`
+    let is_remix_file = source.contains("@remix-run/");
+    if is_remix_file && lower_path.contains("/routes/") {
+        static RE_REMIX_EXPORT: OnceLock<Regex> = OnceLock::new();
+        let re_remix = RE_REMIX_EXPORT.get_or_init(|| {
+            Regex::new(r#"export\s+(?:async\s+)?(?:function|const)\s+(loader|action)\b"#).unwrap()
+        });
+        let routes_idx = lower_path.find("/routes/").unwrap();
+        let after = &file_path[routes_idx + "/routes".len()..];
+        let trimmed = after
+            .rsplit_once('.')
+            .map(|(stem, _)| stem)
+            .unwrap_or(after)
+            .replace('.', "/");
+        let route_raw = if trimmed.ends_with("/_index") || trimmed == "/_index" {
+            "/".to_string()
+        } else {
+            trimmed.replace('$', ":")
+        };
+        for (idx, line) in source.lines().enumerate() {
+            if is_comment_line(line, false) {
+                continue;
+            }
+            if let Some(cap) = re_remix.captures(line) {
+                let method = if &cap[1] == "loader" {
+                    RouteMethod::Get
+                } else {
+                    RouteMethod::Post
+                };
+                out.push(HttpEndpoint {
+                    method,
+                    raw_path: route_raw.clone(),
+                    normalized_path: normalize_route_path(&route_raw),
+                    file_path: file_path.to_string(),
+                    line: idx as u32 + 1,
+                    handler_name: cap[1].to_string(),
+                    framework: "remix".to_string(),
+                });
+            }
+        }
+    }
+
+    let is_hono = source.contains("from 'hono'")
+        || source.contains("from \"hono\"")
+        || source.contains("new Hono(");
+    let express_or_hono = if is_hono { "hono" } else { "express/fastify" };
+
     // Collect Express/Fastify `app.use('/prefix', router)` mount prefixes declared in the same file
     static RE_USE_MOUNT: OnceLock<Regex> = OnceLock::new();
     let re_use_mount = RE_USE_MOUNT.get_or_init(|| {
@@ -638,7 +723,7 @@ fn extract_js_ts_backend_routes(source: &str, file_path: &str, out: &mut Vec<Htt
                 file_path: file_path.to_string(),
                 line: line_no,
                 handler_name: handler,
-                framework: "express/fastify".to_string(),
+                framework: express_or_hono.to_string(),
             });
         }
 
@@ -824,6 +909,168 @@ fn extract_rust_routes(source: &str, file_path: &str, out: &mut Vec<HttpEndpoint
                 line: line_no,
                 handler_name: next_rust_fn_name(&lines, idx + 1),
                 framework: "actix".to_string(),
+            });
+        }
+    }
+}
+
+fn extract_go_routes(source: &str, file_path: &str, out: &mut Vec<HttpEndpoint>) {
+    static RE_GIN: OnceLock<Regex> = OnceLock::new();
+    static RE_CHI: OnceLock<Regex> = OnceLock::new();
+
+    let re_gin = RE_GIN.get_or_init(|| {
+        Regex::new(r#"\.\b(GET|POST|PUT|PATCH|DELETE)\(\s*"([^"]+)"(?:\s*,\s*([a-zA-Z0-9_.]+))?"#)
+            .unwrap()
+    });
+    let re_chi = RE_CHI.get_or_init(|| {
+        Regex::new(r#"\.\b(Get|Post|Put|Patch|Delete)\(\s*"([^"]+)"(?:\s*,\s*([a-zA-Z0-9_.]+))?"#)
+            .unwrap()
+    });
+
+    for (idx, line) in source.lines().enumerate() {
+        if is_comment_line(line, false) {
+            continue;
+        }
+        let line_no = idx as u32 + 1;
+        for cap in re_gin.captures_iter(line) {
+            let raw = cap[2].to_string();
+            if !looks_like_route(&raw) {
+                continue;
+            }
+            out.push(HttpEndpoint {
+                method: parse_method(&cap[1]),
+                normalized_path: normalize_route_path(&raw),
+                raw_path: raw,
+                file_path: file_path.to_string(),
+                line: line_no,
+                handler_name: cap.get(3).map(|m| m.as_str().to_string()).unwrap_or_else(|| "handler".to_string()),
+                framework: "gin".to_string(),
+            });
+        }
+        for cap in re_chi.captures_iter(line) {
+            let raw = cap[2].to_string();
+            if !looks_like_route(&raw) {
+                continue;
+            }
+            out.push(HttpEndpoint {
+                method: parse_method(&cap[1]),
+                normalized_path: normalize_route_path(&raw),
+                raw_path: raw,
+                file_path: file_path.to_string(),
+                line: line_no,
+                handler_name: cap.get(3).map(|m| m.as_str().to_string()).unwrap_or_else(|| "handler".to_string()),
+                framework: "chi".to_string(),
+            });
+        }
+    }
+}
+
+fn extract_java_routes(source: &str, file_path: &str, out: &mut Vec<HttpEndpoint>) {
+    static RE_REQ_MAP: OnceLock<Regex> = OnceLock::new();
+    static RE_VERB_MAP: OnceLock<Regex> = OnceLock::new();
+    static RE_JAVA_METHOD: OnceLock<Regex> = OnceLock::new();
+
+    let re_req_map = RE_REQ_MAP.get_or_init(|| {
+        Regex::new(r#"@RequestMapping\(\s*(?:value\s*=\s*|path\s*=\s*)?"([^"]*)""#).unwrap()
+    });
+    let re_verb_map = RE_VERB_MAP.get_or_init(|| {
+        Regex::new(r#"@(Get|Post|Put|Patch|Delete)Mapping\(\s*(?:(?:value|path)\s*=\s*)?"([^"]*)""#)
+            .unwrap()
+    });
+    let re_java_method = RE_JAVA_METHOD
+        .get_or_init(|| Regex::new(r#"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\("#).unwrap());
+
+    let mut class_prefix = String::new();
+    let lines: Vec<&str> = source.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        if is_comment_line(line, false) {
+            continue;
+        }
+        let line_no = idx as u32 + 1;
+        if let Some(cap) = re_req_map.captures(line) {
+            class_prefix = cap[1].trim().to_string();
+            continue;
+        }
+        if let Some(cap) = re_verb_map.captures(line) {
+            let sub = cap[2].trim();
+            let raw = join_route_prefix(&class_prefix, sub);
+            let handler = lines
+                .iter()
+                .skip(idx + 1)
+                .take(4)
+                .find_map(|l| {
+                    let t = l.trim();
+                    if t.starts_with('@') || t.is_empty() {
+                        None
+                    } else {
+                        re_java_method.captures(t).map(|c| c[1].to_string())
+                    }
+                })
+                .unwrap_or_else(|| "handler".to_string());
+            out.push(HttpEndpoint {
+                method: parse_method(&cap[1]),
+                normalized_path: normalize_route_path(&raw),
+                raw_path: raw,
+                file_path: file_path.to_string(),
+                line: line_no,
+                handler_name: handler,
+                framework: "spring".to_string(),
+            });
+        }
+    }
+}
+
+fn extract_csharp_routes(source: &str, file_path: &str, out: &mut Vec<HttpEndpoint>) {
+    static RE_ROUTE_ATTR: OnceLock<Regex> = OnceLock::new();
+    static RE_HTTP_ATTR: OnceLock<Regex> = OnceLock::new();
+    static RE_MINIMAL: OnceLock<Regex> = OnceLock::new();
+
+    let re_route_attr = RE_ROUTE_ATTR
+        .get_or_init(|| Regex::new(r#"\[Route\(\s*"([^"]+)"\s*\)\]"#).unwrap());
+    let re_http_attr = RE_HTTP_ATTR.get_or_init(|| {
+        Regex::new(r#"\[Http(Get|Post|Put|Patch|Delete)(?:\(\s*"([^"]*)"\s*\))?\]"#).unwrap()
+    });
+    let re_minimal = RE_MINIMAL.get_or_init(|| {
+        Regex::new(r#"\.Map(Get|Post|Put|Patch|Delete)\(\s*"([^"]+)""#).unwrap()
+    });
+
+    let mut ctrl_prefix = String::new();
+    for (idx, line) in source.lines().enumerate() {
+        if is_comment_line(line, false) {
+            continue;
+        }
+        let line_no = idx as u32 + 1;
+        if let Some(cap) = re_route_attr.captures(line) {
+            ctrl_prefix = cap[1].trim().to_string();
+            continue;
+        }
+        if let Some(cap) = re_http_attr.captures(line) {
+            let sub = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+            let raw = join_route_prefix(&ctrl_prefix, sub);
+            out.push(HttpEndpoint {
+                method: parse_method(&cap[1]),
+                normalized_path: normalize_route_path(&raw),
+                raw_path: raw,
+                file_path: file_path.to_string(),
+                line: line_no,
+                handler_name: format!("Http{}", &cap[1]),
+                framework: "aspnet".to_string(),
+            });
+            continue;
+        }
+        for cap in re_minimal.captures_iter(line) {
+            let raw = cap[2].to_string();
+            if !looks_like_route(&raw) {
+                continue;
+            }
+            out.push(HttpEndpoint {
+                method: parse_method(&cap[1]),
+                normalized_path: normalize_route_path(&raw),
+                raw_path: raw,
+                file_path: file_path.to_string(),
+                line: line_no,
+                handler_name: format!("Map{}", &cap[1]),
+                framework: "aspnet".to_string(),
             });
         }
     }
@@ -1086,5 +1333,61 @@ router.post('/api/v1/orders', orderController.create);
         let py_info = extract_source_routes("requests.post('http://localhost:3000/api/login')\n", &py_file);
         assert_eq!(py_info.client_calls.len(), 1);
         assert_eq!(py_info.client_calls[0].normalized_path, "/api/login");
+    }
+
+    #[test]
+    fn extracts_hono_sveltekit_remix_gin_chi_spring_and_aspnet() {
+        let hono = extract_source_routes(
+            "import { Hono } from 'hono';\nconst app = new Hono();\napp.get('/api/ping', (c) => c.text('ok'));\n",
+            &dummy_file("src/index.ts", Language::TypeScript),
+        );
+        assert_eq!(hono.backend_routes.len(), 1);
+        assert_eq!(hono.backend_routes[0].framework, "hono");
+
+        let svelte = extract_source_routes(
+            "export async function GET() { return new Response('ok'); }\n",
+            &dummy_file("src/routes/(app)/api/items/+server.ts", Language::TypeScript),
+        );
+        assert_eq!(svelte.backend_routes.len(), 1);
+        assert_eq!(svelte.backend_routes[0].framework, "sveltekit");
+        assert_eq!(svelte.backend_routes[0].normalized_path, "/api/items");
+
+        let remix = extract_source_routes(
+            "import { json } from '@remix-run/node';\nexport async function loader() { return json({}); }\n",
+            &dummy_file("app/routes/users.$id.tsx", Language::Tsx),
+        );
+        assert_eq!(remix.backend_routes.len(), 1);
+        assert_eq!(remix.backend_routes[0].framework, "remix");
+        assert_eq!(remix.backend_routes[0].normalized_path, "/users/:param");
+
+        let gin = extract_source_routes(
+            "r.GET(\"/api/health\", healthHandler)\n",
+            &dummy_file("main.go", Language::Go),
+        );
+        assert_eq!(gin.backend_routes.len(), 1);
+        assert_eq!(gin.backend_routes[0].framework, "gin");
+
+        let chi = extract_source_routes(
+            "r.Post(\"/api/orders\", createOrder)\n",
+            &dummy_file("routes.go", Language::Go),
+        );
+        assert_eq!(chi.backend_routes.len(), 1);
+        assert_eq!(chi.backend_routes[0].framework, "chi");
+
+        let spring = extract_source_routes(
+            "@RequestMapping(\"/api/orders\")\npublic class OrderCtrl {\n  @GetMapping(\"/{id}\")\n  public Order getOrder() { return null; }\n}\n",
+            &dummy_file("OrderCtrl.java", Language::Java),
+        );
+        assert_eq!(spring.backend_routes.len(), 1);
+        assert_eq!(spring.backend_routes[0].framework, "spring");
+        assert_eq!(spring.backend_routes[0].normalized_path, "/api/orders/:param");
+
+        let aspnet = extract_source_routes(
+            "[Route(\"api/users\")]\npublic class UsersController {\n  [HttpGet(\"{id}\")]\n  public IActionResult Get() => Ok();\n}\n",
+            &dummy_file("UsersController.cs", Language::CSharp),
+        );
+        assert_eq!(aspnet.backend_routes.len(), 1);
+        assert_eq!(aspnet.backend_routes[0].framework, "aspnet");
+        assert_eq!(aspnet.backend_routes[0].normalized_path, "/api/users/:param");
     }
 }
