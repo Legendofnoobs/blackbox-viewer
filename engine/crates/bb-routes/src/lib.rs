@@ -402,6 +402,28 @@ fn extract_js_ts_client_calls(
                 });
             }
         }
+
+        // Generic fetch wrapper helpers: e.g. `request<Project>('/api/projects', { method: 'POST' })`,
+        // `apiFetch('/api/users')`, `fetchJson('/api/tasks')`, `fetcher('/api/items')`
+        static RE_WRAPPER: OnceLock<Regex> = OnceLock::new();
+        let re_wrapper = RE_WRAPPER.get_or_init(|| {
+            Regex::new(r#"\b(?:request|apiFetch|fetchJson|httpRequest|httpFetch|apiCall|apiRequest|fetcher)(?:<[^>\n]+>)?\(\s*['"`]([^'"`]+)['"`]"#).unwrap()
+        });
+        for cap in re_wrapper.captures_iter(line) {
+            let raw = cap[1].to_string();
+            if !looks_like_route(&raw) {
+                continue;
+            }
+            let call_start = cap.get(0).map(|m| m.start()).unwrap_or(0);
+            let method = extract_fetch_method(&lines, idx, call_start, re_method);
+            out.push(ClientHttpCall {
+                method,
+                normalized_path: normalize_route_path(&raw),
+                raw_path: raw,
+                file_path: file_path.to_string(),
+                line: line_no,
+            });
+        }
     }
 }
 
@@ -1253,6 +1275,29 @@ mod tests {
             category: FileCategory::Source,
             visibility: FileVisibility::Shown,
         }
+    }
+
+    #[test]
+    fn extracts_generic_fetch_wrapper_calls() {
+        let src = r#"
+export const api = {
+  getProjects: () => request<Project[]>('/api/projects'),
+  createProject: (d: unknown) => request<Project>('/api/projects', { method: 'POST', body: JSON.stringify(d) }),
+  updateProject: (id: string, d: unknown) => request<Project>(`/api/projects/${id}`, {
+    method: 'PATCH',
+    body: JSON.stringify(d),
+  }),
+  deleteProject: (id: string) => apiFetch<void>(`/api/projects/${id}`, { method: 'DELETE' }),
+};
+"#;
+        let info = extract_source_routes(src, &dummy_file("client/src/api.ts", Language::TypeScript));
+        assert_eq!(info.client_calls.len(), 4);
+        assert_eq!(info.client_calls[0].method, RouteMethod::Get);
+        assert_eq!(info.client_calls[0].normalized_path, "/api/projects");
+        assert_eq!(info.client_calls[1].method, RouteMethod::Post);
+        assert_eq!(info.client_calls[2].method, RouteMethod::Patch);
+        assert_eq!(info.client_calls[2].normalized_path, "/api/projects/:param");
+        assert_eq!(info.client_calls[3].method, RouteMethod::Delete);
     }
 
     #[test]
