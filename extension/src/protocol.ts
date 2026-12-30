@@ -135,11 +135,32 @@ export interface GraphStats {
   parseDurationMs: number;
 }
 
+export type FrameworkKind =
+  | 'frontend'
+  | 'backend'
+  | 'fullstack'
+  | 'mobile'
+  | 'orm'
+  | 'testing'
+  | 'buildTool'
+  | 'styling'
+  | 'other';
+
+export interface DetectedFramework {
+  id: string;
+  name: string;
+  kind: FrameworkKind;
+  ecosystem: string;
+  source: string;
+  version?: string | null;
+}
+
 export interface GraphResult {
   rootPath: string;
   nodes: GraphNode[];
   edges: GraphEdge[];
   routes: HttpEndpoint[];
+  frameworks?: DetectedFramework[];
   stats: GraphStats;
   warnings?: string[];
 }

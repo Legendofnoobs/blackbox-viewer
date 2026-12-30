@@ -76,6 +76,7 @@ export class DocumentSyncManager implements vscode.Disposable {
   private readonly headBaselines = new Map<string, string | null>();
   private headBaselinesBytes = 0;
   private readonly headBaselineInFlight = new Map<string, Promise<string | undefined>>();
+  private readonly newFilePaths = new Set<string>();
   private readonly editorDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly diskDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private watcher: vscode.FileSystemWatcher | undefined;
@@ -179,6 +180,7 @@ export class DocumentSyncManager implements vscode.Disposable {
     this.headBaselines.clear();
     this.headBaselinesBytes = 0;
     this.headBaselineInFlight.clear();
+    this.newFilePaths.clear();
     this.applyingInFlight.clear();
     this.postSaveSuppressUntil.clear();
     for (const t of this.editorDebounceTimers.values()) {
@@ -273,7 +275,12 @@ export class DocumentSyncManager implements vscode.Disposable {
           if (this.headBaselines.has(rel)) {
             const baseline = this.headBaselines.get(rel) ?? prevContent;
             if (baseline === undefined) {
-              this.emitLiveEdit(rel, 0, 0, [], 'editor', nextContent);
+              if (this.newFilePaths.has(rel)) {
+                const diff = computeNewFileDiff(nextContent);
+                this.emitLiveEdit(rel, diff.addedLines, diff.removedLines, diff.changedLines, 'editor', nextContent, diff.diffRows);
+              } else {
+                this.emitLiveEdit(rel, 0, 0, [], 'editor', nextContent);
+              }
               return;
             }
             const diff = computeLineDiff(baseline, nextContent);
@@ -287,7 +294,12 @@ export class DocumentSyncManager implements vscode.Disposable {
               return;
             }
             if (baseline === undefined) {
-              this.emitLiveEdit(rel, 0, 0, [], 'editor', nextContent);
+              if (this.newFilePaths.has(rel)) {
+                const diff = computeNewFileDiff(nextContent);
+                this.emitLiveEdit(rel, diff.addedLines, diff.removedLines, diff.changedLines, 'editor', nextContent, diff.diffRows);
+              } else {
+                this.emitLiveEdit(rel, 0, 0, [], 'editor', nextContent);
+              }
               return;
             }
             const diff = computeLineDiff(baseline, nextContent);
@@ -372,10 +384,13 @@ export class DocumentSyncManager implements vscode.Disposable {
 
     this.watcher.onDidChange(scheduleDiskChange);
     this.watcher.onDidCreate((uri) => {
-      scheduleDiskChange(uri);
       const rel = toRelativePosix(this.rootPath, uri.fsPath);
       if (rel && !isNoisePath(rel)) {
+        this.newFilePaths.add(rel);
+        scheduleDiskChange(uri);
         this.emitStale(rel, 'create');
+      } else {
+        scheduleDiskChange(uri);
       }
     });
     this.watcher.onDidDelete((uri) => {
@@ -383,6 +398,7 @@ export class DocumentSyncManager implements vscode.Disposable {
       if (!rel || isNoisePath(rel)) {
         return;
       }
+      this.newFilePaths.delete(rel);
       this.lastSnapshots.delete(rel);
       this.headBaselines.delete(rel);
       this.emitStale(rel, 'delete');
@@ -414,7 +430,12 @@ export class DocumentSyncManager implements vscode.Disposable {
       this.setSnapshot(rel, nextContent);
       const baseline = await this.getOrLoadHeadBaseline(rel, prevContent);
       if (baseline === undefined) {
-        this.emitLiveEdit(rel, 0, 0, [], 'disk', nextContent);
+        if (this.newFilePaths.has(rel)) {
+          const diff = computeNewFileDiff(nextContent);
+          this.emitLiveEdit(rel, diff.addedLines, diff.removedLines, diff.changedLines, 'disk', nextContent, diff.diffRows);
+        } else {
+          this.emitLiveEdit(rel, 0, 0, [], 'disk', nextContent);
+        }
         return;
       }
       const diff = computeLineDiff(baseline, nextContent);
@@ -427,9 +448,13 @@ export class DocumentSyncManager implements vscode.Disposable {
     }
   }
 
-  public async pushInitialDiffs(relativePaths: string[]): Promise<void> {
+  public async pushInitialDiffs(relativePaths: string[], newFilePaths: string[] = []): Promise<void> {
     if (!this.rootPath || relativePaths.length === 0) {
       return;
+    }
+    this.newFilePaths.clear();
+    for (const np of newFilePaths) {
+      this.newFilePaths.add(np);
     }
     const entries: { relativePath: string; changedLines: ChangedLine[]; diffRows?: DiffRow[] }[] = [];
     for (const rel of relativePaths.slice(0, 60)) {
@@ -450,12 +475,16 @@ export class DocumentSyncManager implements vscode.Disposable {
           continue;
         }
         const nextContent = normalizeLf(rawBuf.toString('utf8'));
-        const baseline = await this.getOrLoadHeadBaseline(rel);
-        if (baseline === undefined) {
-          continue;
-        }
-        const diff = computeLineDiff(baseline, nextContent);
-        if (diff.changedLines.length > 0 || (diff.diffRows && diff.diffRows.length > 0)) {
+        const baseline = this.newFilePaths.has(rel)
+          ? undefined
+          : await this.getOrLoadHeadBaseline(rel);
+        const diff =
+          baseline === undefined
+            ? this.newFilePaths.has(rel)
+              ? computeNewFileDiff(nextContent)
+              : undefined
+            : computeLineDiff(baseline, nextContent);
+        if (diff && (diff.changedLines.length > 0 || (diff.diffRows && diff.diffRows.length > 0))) {
           entries.push({
             relativePath: rel,
             changedLines: diff.changedLines,
@@ -673,6 +702,29 @@ function computeInlineSpan(oldText: string, newText: string): { oldSpan?: [numbe
   return {
     oldSpan: oldEnd > pre ? [pre, oldEnd] : undefined,
     newSpan: newEnd > pre ? [pre, newEnd] : undefined,
+  };
+}
+
+export function computeNewFileDiff(
+  next: string
+): { addedLines: number; removedLines: number; changedLines: ChangedLine[]; diffRows?: DiffRow[] } {
+  if (next.length === 0) {
+    return { addedLines: 0, removedLines: 0, changedLines: [] };
+  }
+  const lines = next.split('\n');
+  const changedLines: ChangedLine[] = [];
+  for (let i = 0; i < lines.length && changedLines.length < 120; i++) {
+    changedLines.push({ line: i + 1, kind: 'added' });
+  }
+  const diffRows: DiffRow[] | undefined =
+    lines.length <= 1200
+      ? lines.map((text, idx) => ({ kind: 'add' as const, text, newLine: idx + 1 }))
+      : undefined;
+  return {
+    addedLines: lines.length,
+    removedLines: 0,
+    changedLines,
+    diffRows,
   };
 }
 

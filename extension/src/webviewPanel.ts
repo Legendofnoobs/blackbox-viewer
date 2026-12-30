@@ -10,11 +10,28 @@ import { resolveSymbolLinks } from './lspBridge';
 import { BlackboxMcpServer } from './mcpServer';
 import { getChangedFilesAgainstBase, getDiffForRef, listRecentCommits } from './gitDiff';
 import { writeProjectIndex } from './projectIndex';
+import { isDbSchemaFile, scanDbMigrationTimeline, scanDbSchema, type DbSchemaResult } from './dbSchema';
+import { computeGitSchemaDiff } from './dbDiff';
+import { computeDbBlastRadius, findTableCodeUsages } from './dbCodeBridge';
+import { introspectLiveDb, previewLiveTableRows } from './dbLiveClient';
 import { normalizePathCase, resolveWithinRoot, toRelativePosix } from './pathUtils';
 
 type WebviewMessage =
   | { type: 'webview:ready' }
   | { type: 'repo:rescan'; includeHidden: boolean }
+  | { type: 'db:scan' }
+  | { type: 'db:timeline' }
+  | { type: 'db:diff'; baseRef?: string }
+  | { type: 'db:codeUsages'; table: string }
+  | { type: 'db:blastRadius'; table: string; column?: string }
+  | { type: 'db:noteSet'; table: string; note: string }
+  | { type: 'db:viewSave'; name: string; tables: string[]; positions?: Record<string, { x: number; y: number }> }
+  | { type: 'db:viewDelete'; name: string }
+  | { type: 'db:exportFile'; defaultName: string; content: string; isBase64?: boolean }
+  | { type: 'db:createMigration'; fileName: string; sql: string }
+  | { type: 'db:liveConnect'; prompt?: boolean }
+  | { type: 'db:liveDisconnect' }
+  | { type: 'db:livePreview'; table: string }
   | { type: 'file:open'; relativePath: string; line?: number }
   | { type: 'file:openInPlace'; relativePath: string; line?: number }
   | { type: 'file:read'; relativePath: string }
@@ -58,6 +75,10 @@ export class BlackboxWebviewPanel {
   private initialGraphReady = false;
   private pendingTraceUri: vscode.Uri | undefined;
   private disposed = false;
+  private autoRescanTimer: ReturnType<typeof setTimeout> | undefined;
+  private dbRescanTimer: ReturnType<typeof setTimeout> | undefined;
+  private lastDbSchema: DbSchemaResult | null = null;
+  private lastGraphFiles: string[] = [];
   private scanGeneration = 0;
   private traceGeneration = 0;
   private blastGeneration = 0;
@@ -76,7 +97,7 @@ export class BlackboxWebviewPanel {
       enableScripts: true,
       localResourceRoots: [webviewDist],
     };
-    BlackboxWebviewPanel.current = new BlackboxWebviewPanel(panel, webviewDist, engine, output);
+    BlackboxWebviewPanel.current = new BlackboxWebviewPanel(panel, webviewDist, engine, output, context.secrets);
   }
 
   public static createOrShow(
@@ -104,14 +125,15 @@ export class BlackboxWebviewPanel {
       }
     );
 
-    BlackboxWebviewPanel.current = new BlackboxWebviewPanel(panel, webviewDist, engine, output);
+    BlackboxWebviewPanel.current = new BlackboxWebviewPanel(panel, webviewDist, engine, output, context.secrets);
   }
 
   private constructor(
     panel: vscode.WebviewPanel,
     private readonly webviewDist: vscode.Uri,
     private readonly engine: EngineClient,
-    private readonly output: vscode.OutputChannel
+    private readonly output: vscode.OutputChannel,
+    private readonly secrets: vscode.SecretStorage
   ) {
     this.panel = panel;
     this.currentRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '';
@@ -128,11 +150,17 @@ export class BlackboxWebviewPanel {
           this.diagnosticsBridge.scheduleProjectCheck();
         }
       },
-      () => {
+      (relativePath, reason) => {
         if (this.currentRoot) {
           this.engine.invalidateRepo(this.currentRoot);
         }
         this.diagnosticsBridge.scheduleProjectCheck();
+        if (reason === 'create' || reason === 'delete') {
+          this.scheduleAutoRescan();
+        }
+        if (relativePath === '*' || isDbSchemaFile(relativePath)) {
+          this.scheduleDbRescan();
+        }
       }
     );
     this.diagnosticsBridge = new DiagnosticsBridge(this.currentRoot, (msg) =>
@@ -145,12 +173,21 @@ export class BlackboxWebviewPanel {
       },
       (agentEvent) => {
         this.postMessage({ type: 'agent:activity', payload: agentEvent });
+      },
+      (dbQuery) => {
+        this.postMessage({ type: 'db:queryEvent', payload: dbQuery });
+      },
+      (nPlusOne) => {
+        this.postMessage({ type: 'db:nPlusOneAlert', payload: nPlusOne });
       }
     );
     this.mcpServer = new BlackboxMcpServer(this.engine, this.metadataStore, {
       getRootPath: () => this.currentRoot,
       onFocusFile: (relativePath) => {
         this.postMessage({ type: 'canvas:focusFile', payload: { relativePath } });
+      },
+      onFocusDbTable: (tableName) => {
+        this.postMessage({ type: 'db:focusTable', payload: { table: tableName } });
       },
       onMetadataChanged: () => {
         this.postMessage({
@@ -319,6 +356,182 @@ export class BlackboxWebviewPanel {
       case 'repo:rescan': {
         this.includeHidden = Boolean(msg.includeHidden);
         await this.scan(this.includeHidden);
+        break;
+      }
+      case 'db:scan': {
+        void this.pushDbSchema();
+        break;
+      }
+      case 'db:timeline': {
+        if (!this.currentRoot) {
+          return;
+        }
+        try {
+          const steps = await this.engine.getDbTimeline(this.currentRoot);
+          this.postMessage({ type: 'db:timelineResult', payload: steps });
+        } catch {
+          const steps = scanDbMigrationTimeline(this.currentRoot);
+          this.postMessage({ type: 'db:timelineResult', payload: steps });
+        }
+        break;
+      }
+      case 'db:diff': {
+        if (!this.currentRoot) {
+          return;
+        }
+        if (!vscode.workspace.isTrusted) {
+          this.postMessage({
+            type: 'engine:error',
+            payload: { message: 'Trust this workspace to run git schema diff.' },
+          });
+          return;
+        }
+        const baseRef = msg.baseRef || 'HEAD';
+        try {
+          const diff = await this.engine.diffDbSchema(this.currentRoot, baseRef);
+          this.postMessage({ type: 'db:diffResult', payload: diff });
+        } catch {
+          const schema = this.lastDbSchema ?? scanDbSchema(this.currentRoot);
+          const diff = await computeGitSchemaDiff(this.currentRoot, schema, baseRef);
+          this.postMessage({ type: 'db:diffResult', payload: diff });
+        }
+        break;
+      }
+      case 'db:codeUsages': {
+        if (!this.currentRoot) {
+          return;
+        }
+        try {
+          const usages = await this.engine.getDbCodeUsages(this.currentRoot, msg.table);
+          this.postMessage({ type: 'db:codeUsagesResult', payload: { table: msg.table, usages } });
+        } catch {
+          const schema = this.lastDbSchema ?? scanDbSchema(this.currentRoot);
+          const usages = findTableCodeUsages(this.currentRoot, schema, msg.table, this.lastGraphFiles);
+          this.postMessage({ type: 'db:codeUsagesResult', payload: { table: msg.table, usages } });
+        }
+        break;
+      }
+      case 'db:blastRadius': {
+        if (!this.currentRoot) {
+          return;
+        }
+        try {
+          const blast = await this.engine.getDbBlastRadius(this.currentRoot, msg.table, msg.column);
+          this.postMessage({ type: 'db:blastRadiusResult', payload: blast });
+        } catch {
+          const schema = this.lastDbSchema ?? scanDbSchema(this.currentRoot);
+          const blast = computeDbBlastRadius(
+            this.currentRoot,
+            schema,
+            msg.table,
+            this.lastGraphFiles,
+            msg.column
+          );
+          this.postMessage({ type: 'db:blastRadiusResult', payload: blast });
+        }
+        break;
+      }
+      case 'db:noteSet': {
+        const updated = this.metadataStore.setDbNote(msg.table, msg.note);
+        this.postMessage({ type: 'workspace:metadata', payload: updated });
+        break;
+      }
+      case 'db:viewSave': {
+        const updated = this.metadataStore.upsertDbView({
+          name: msg.name,
+          tables: msg.tables,
+          positions: msg.positions,
+        });
+        this.postMessage({ type: 'workspace:metadata', payload: updated });
+        break;
+      }
+      case 'db:viewDelete': {
+        const updated = this.metadataStore.deleteDbView(msg.name);
+        this.postMessage({ type: 'workspace:metadata', payload: updated });
+        break;
+      }
+      case 'db:exportFile': {
+        const defaultUri = this.currentRoot
+          ? vscode.Uri.file(path.join(this.currentRoot, msg.defaultName))
+          : undefined;
+        const dest = await vscode.window.showSaveDialog({ defaultUri });
+        if (!dest) {
+          return;
+        }
+        if (msg.isBase64) {
+          const b64 = msg.content.replace(/^data:[^;]+;base64,/, '');
+          await fs.promises.writeFile(dest.fsPath, Buffer.from(b64, 'base64'));
+        } else {
+          await fs.promises.writeFile(dest.fsPath, msg.content, 'utf8');
+        }
+        vscode.window.showInformationMessage(`Exported ${path.basename(dest.fsPath)}`);
+        break;
+      }
+      case 'db:createMigration': {
+        if (!this.currentRoot) {
+          return;
+        }
+        const safeName = msg.fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
+        const dir = path.join(this.currentRoot, 'migrations');
+        const destPath = path.join(dir, safeName.endsWith('.sql') ? safeName : `${safeName}.sql`);
+        const resolved = resolveWithinRoot(this.currentRoot, path.relative(this.currentRoot, destPath));
+        if (!resolved) {
+          return;
+        }
+        await fs.promises.mkdir(path.dirname(resolved), { recursive: true });
+        await fs.promises.writeFile(resolved, msg.sql, 'utf8');
+        const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(resolved));
+        await vscode.window.showTextDocument(doc, vscode.ViewColumn.Beside);
+        this.pushDbSchema();
+        break;
+      }
+      case 'db:liveConnect': {
+        if (!vscode.workspace.isTrusted) {
+          this.postMessage({
+            type: 'engine:error',
+            payload: { message: 'Trust this workspace to connect to a live database.' },
+          });
+          return;
+        }
+        const secretKey = `blackbox.dbUrl.${this.currentRoot}`;
+        let url = await this.secrets.get(secretKey);
+        if (msg.prompt || !url) {
+          const entered = await vscode.window.showInputBox({
+            prompt: 'Enter a read-only database connection URL (postgres:// or SQLite file path)',
+            placeHolder: 'postgresql://user:pass@localhost:5432/mydb',
+            password: true,
+            ignoreFocusOut: true,
+          });
+          if (!entered) {
+            return;
+          }
+          url = entered.trim();
+          await this.secrets.store(secretKey, url);
+        }
+        const schema = this.lastDbSchema ?? scanDbSchema(this.currentRoot);
+        const res = await introspectLiveDb(url, schema);
+        this.postMessage({ type: 'db:liveResult', payload: res });
+        break;
+      }
+      case 'db:liveDisconnect': {
+        await this.secrets.delete(`blackbox.dbUrl.${this.currentRoot}`);
+        this.postMessage({ type: 'db:liveResult', payload: null });
+        break;
+      }
+      case 'db:livePreview': {
+        if (!vscode.workspace.isTrusted) {
+          return;
+        }
+        const url = await this.secrets.get(`blackbox.dbUrl.${this.currentRoot}`);
+        if (!url) {
+          this.postMessage({
+            type: 'engine:error',
+            payload: { message: 'Connect a live read-only database first.' },
+          });
+          return;
+        }
+        const preview = await previewLiveTableRows(url, msg.table);
+        this.postMessage({ type: 'db:livePreviewResult', payload: preview });
         break;
       }
       case 'file:open': {
@@ -639,7 +852,67 @@ export class BlackboxWebviewPanel {
     await this.scan(includeHidden);
   }
 
+  private scheduleAutoRescan(): void {
+    if (this.disposed || !this.initialGraphReady || !this.currentRoot) {
+      return;
+    }
+    if (this.autoRescanTimer) {
+      clearTimeout(this.autoRescanTimer);
+    }
+    this.autoRescanTimer = setTimeout(() => {
+      this.autoRescanTimer = undefined;
+      if (this.disposed || !this.currentRoot) {
+        return;
+      }
+      void this.scan(this.includeHidden).catch((err) => {
+        const message = err instanceof Error ? err.message : String(err);
+        this.output.appendLine(`[Blackbox] Auto-rescan error: ${message}`);
+      });
+    }, 400);
+  }
+
+  private scheduleDbRescan(): void {
+    if (this.disposed || !this.currentRoot) {
+      return;
+    }
+    if (this.dbRescanTimer) {
+      clearTimeout(this.dbRescanTimer);
+    }
+    this.dbRescanTimer = setTimeout(() => {
+      this.dbRescanTimer = undefined;
+      if (this.disposed || !this.currentRoot) {
+        return;
+      }
+      this.pushDbSchema();
+    }, 350);
+  }
+
+  private async pushDbSchema(): Promise<void> {
+    if (this.disposed || !this.currentRoot) {
+      return;
+    }
+    try {
+      const result = await this.engine.getDbSchema<DbSchemaResult>(this.currentRoot);
+      if (this.disposed) return;
+      this.lastDbSchema = result;
+      this.postMessage({ type: 'db:schemaResult', payload: result });
+    } catch {
+      const result = scanDbSchema(this.currentRoot);
+      if (this.disposed) return;
+      this.lastDbSchema = result;
+      this.postMessage({ type: 'db:schemaResult', payload: result });
+    }
+  }
+
   private async scan(includeHidden: boolean, explicitRoot?: string): Promise<void> {
+    if (this.autoRescanTimer) {
+      clearTimeout(this.autoRescanTimer);
+      this.autoRescanTimer = undefined;
+    }
+    if (this.dbRescanTimer) {
+      clearTimeout(this.dbRescanTimer);
+      this.dbRescanTimer = undefined;
+    }
     this.currentRoot =
       explicitRoot || this.currentRoot || (vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '');
     this.documentSync.setRootPath(this.currentRoot);
@@ -666,14 +939,23 @@ export class BlackboxWebviewPanel {
         this.output.appendLine(`[Blackbox] Warning: ${w}`);
       }
     }
+    this.lastGraphFiles = result.nodes.map((n) => n.file.relativePath);
     this.postMessage({ type: 'repo:graphResult', payload: result });
-    const modifiedFiles = result.nodes
-      .filter((n) => Boolean(n.gitStatus))
-      .map((n) => n.file.relativePath);
-    if (modifiedFiles.length > 0) {
-      void this.documentSync.pushInitialDiffs(modifiedFiles);
+    const modifiedNodes = result.nodes.filter((n) => Boolean(n.gitStatus));
+    if (modifiedNodes.length > 0) {
+      const modifiedFiles = modifiedNodes.map((n) => n.file.relativePath);
+      const newFiles = modifiedNodes
+        .filter((n) => n.gitStatus === '?' || n.gitStatus === 'A')
+        .map((n) => n.file.relativePath);
+      void this.documentSync.pushInitialDiffs(modifiedFiles, newFiles);
     }
     this.diagnosticsBridge.warmUpWorkspace(result.nodes.map((n) => n.file.relativePath));
+    // Pre-warm DB schema in the background so switching to DB view is instant
+    setTimeout(() => {
+      if (!this.disposed && this.currentRoot) {
+        void this.pushDbSchema();
+      }
+    }, 150);
     void writeProjectIndex(this.currentRoot, result).catch((err) => {
       this.output.appendLine(`[Blackbox] Failed to write project-index.json: ${String(err)}`);
     });
@@ -719,6 +1001,14 @@ export class BlackboxWebviewPanel {
       return;
     }
     this.disposed = true;
+    if (this.autoRescanTimer) {
+      clearTimeout(this.autoRescanTimer);
+      this.autoRescanTimer = undefined;
+    }
+    if (this.dbRescanTimer) {
+      clearTimeout(this.dbRescanTimer);
+      this.dbRescanTimer = undefined;
+    }
     BlackboxWebviewPanel.current = undefined;
     if (this.currentRoot) {
       this.engine.invalidateRepo(this.currentRoot);
