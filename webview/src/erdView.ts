@@ -1,3 +1,4 @@
+import { CustomSelect, CustomSlider } from './controls';
 import { exportToDbml, exportToMermaid, exportToSqlDdl } from './erdExport';
 import { checkIndexCoverage, findShortestJoinPath, type JoinPathResult } from './erdQueries';
 import { cloneSchemaForDraft, generateDraftMigrationSql } from './erdScratchpad';
@@ -322,47 +323,39 @@ export class ErdView {
     });
 
     // Focus depth selector
-    const depthSel = document.createElement('select');
-    depthSel.className = 'root-select erd-tool-select';
-    depthSel.title = 'Focus neighborhood depth';
-    for (const opt of [
-      { v: 'all', l: 'Depth: All' },
-      { v: '1', l: '1-hop' },
-      { v: '2', l: '2-hop' },
-    ]) {
-      const o = document.createElement('option');
-      o.value = opt.v;
-      o.textContent = opt.l;
-      o.selected = this.focusDepth === opt.v;
-      depthSel.appendChild(o);
-    }
-    depthSel.addEventListener('change', () => {
-      this.focusDepth = depthSel.value as 'all' | '1' | '2';
+    const depthSel = new CustomSelect({
+      className: 'erd-tool-select',
+      title: 'Focus neighborhood depth',
+      ariaLabel: 'Focus neighborhood depth',
+      value: this.focusDepth,
+      options: [
+        { value: 'all', label: 'Depth: All' },
+        { value: '1', label: '1-hop' },
+        { value: '2', label: '2-hop' },
+      ],
+    }).onChange((v) => {
+      this.focusDepth = v as 'all' | '1' | '2';
       this.applyHighlight();
     });
 
     // Filter selector
-    const filterSel = document.createElement('select');
-    filterSel.className = 'root-select erd-tool-select';
-    filterSel.title = 'Filter tables by health or security issue';
-    for (const opt of [
-      { v: 'all', l: 'Filter: All' },
-      { v: 'missing-fk-index', l: 'Missing FK Index' },
-      { v: 'missing-pk', l: 'No Primary Key' },
-      { v: 'orphan-table', l: 'Orphans' },
-      { v: 'cascade-chain', l: 'Cascade Risk' },
-      { v: 'pii-column', l: 'PII Surface' },
-      { v: 'missing-rls', l: 'No RLS' },
-      { v: 'migration', l: 'Migration Risks' },
-    ]) {
-      const o = document.createElement('option');
-      o.value = opt.v;
-      o.textContent = opt.l;
-      o.selected = this.activeFilter === opt.v;
-      filterSel.appendChild(o);
-    }
-    filterSel.addEventListener('change', () => {
-      this.activeFilter = filterSel.value as DbFilterKind;
+    const filterSel = new CustomSelect({
+      className: 'erd-tool-select',
+      title: 'Filter tables by health or security issue',
+      ariaLabel: 'Filter tables',
+      value: this.activeFilter,
+      options: [
+        { value: 'all', label: 'Filter: All' },
+        { value: 'missing-fk-index', label: 'Missing FK Index' },
+        { value: 'missing-pk', label: 'No Primary Key' },
+        { value: 'orphan-table', label: 'Orphans' },
+        { value: 'cascade-chain', label: 'Cascade Risk' },
+        { value: 'pii-column', label: 'PII Surface' },
+        { value: 'missing-rls', label: 'No RLS' },
+        { value: 'migration', label: 'Migration Risks' },
+      ],
+    }).onChange((v) => {
+      this.activeFilter = v as DbFilterKind;
       this.applyHighlight();
     });
 
@@ -379,47 +372,38 @@ export class ErdView {
     });
 
     // Git diff selector
-    const diffSel = document.createElement('select');
-    diffSel.className = 'root-select erd-tool-select';
-    diffSel.title = 'Compare schema against git ref';
-    for (const opt of [
-      { v: '', l: 'Diff: Off' },
-      { v: 'HEAD', l: 'vs HEAD' },
-      { v: 'main', l: 'vs main' },
-    ]) {
-      const o = document.createElement('option');
-      o.value = opt.v;
-      o.textContent = opt.l;
-      o.selected = (this.schemaDiff?.baseRef ?? '') === opt.v;
-      diffSel.appendChild(o);
-    }
-    diffSel.addEventListener('change', () => {
-      if (!diffSel.value) {
+    const diffSel = new CustomSelect({
+      className: 'erd-tool-select',
+      title: 'Compare schema against git ref',
+      ariaLabel: 'Compare schema against git ref',
+      value: this.schemaDiff?.baseRef ?? '',
+      options: [
+        { value: '', label: 'Diff: Off' },
+        { value: 'HEAD', label: 'vs HEAD' },
+        { value: 'main', label: 'vs main' },
+      ],
+    }).onChange((v) => {
+      if (!v) {
         this.schemaDiff = null;
         this.renderAll();
       } else {
-        this.callbacks.onRequestDiff(diffSel.value);
+        this.callbacks.onRequestDiff(v);
       }
     });
 
     // Saved sub-diagram views
-    const viewSel = document.createElement('select');
-    viewSel.className = 'root-select erd-tool-select';
-    viewSel.title = 'Switch saved DB sub-diagram';
-    const allOpt = document.createElement('option');
-    allOpt.value = '';
-    allOpt.textContent = 'View: All Tables';
-    viewSel.appendChild(allOpt);
-    for (const v of this.dbViews) {
-      const o = document.createElement('option');
-      o.value = v.name;
-      o.textContent = v.name;
-      o.selected = this.activeViewName === v.name;
-      viewSel.appendChild(o);
-    }
-    viewSel.addEventListener('change', () => {
-      this.activeViewName = viewSel.value || null;
-      const view = this.dbViews.find((v) => v.name === this.activeViewName);
+    const viewSel = new CustomSelect({
+      className: 'erd-tool-select',
+      title: 'Switch saved DB sub-diagram',
+      ariaLabel: 'Saved DB sub-diagram',
+      value: this.activeViewName ?? '',
+      options: [
+        { value: '', label: 'View: All Tables' },
+        ...this.dbViews.map((v) => ({ value: v.name, label: v.name })),
+      ],
+    }).onChange((v) => {
+      this.activeViewName = v || null;
+      const view = this.dbViews.find((item) => item.name === this.activeViewName);
       if (view?.positions) {
         for (const [k, p] of Object.entries(view.positions)) {
           this.positions.set(k, { x: p.x, y: p.y });
@@ -437,24 +421,20 @@ export class ErdView {
     btnSaveView.addEventListener('click', () => this.openSaveViewModal());
 
     // Export selector
-    const expSel = document.createElement('select');
-    expSel.className = 'root-select erd-tool-select';
-    expSel.title = 'Export ERD';
-    for (const opt of [
-      { v: '', l: 'Export…' },
-      { v: 'mermaid', l: 'Mermaid (.mmd)' },
-      { v: 'dbml', l: 'DBML (.dbml)' },
-      { v: 'sql', l: 'SQL DDL (.sql)' },
-      { v: 'copy-mermaid', l: 'Copy Mermaid' },
-    ]) {
-      const o = document.createElement('option');
-      o.value = opt.v;
-      o.textContent = opt.l;
-      expSel.appendChild(o);
-    }
-    expSel.addEventListener('change', () => {
-      const mode = expSel.value;
-      expSel.value = '';
+    const expSel = new CustomSelect({
+      className: 'erd-tool-select',
+      title: 'Export ERD',
+      ariaLabel: 'Export ERD',
+      value: '',
+      options: [
+        { value: '', label: 'Export…' },
+        { value: 'mermaid', label: 'Mermaid (.mmd)' },
+        { value: 'dbml', label: 'DBML (.dbml)' },
+        { value: 'sql', label: 'SQL DDL (.sql)' },
+        { value: 'copy-mermaid', label: 'Copy Mermaid' },
+      ],
+    }).onChange((mode) => {
+      expSel.setValue('', true);
       if (!this.activeSchema || !mode) return;
       if (mode === 'mermaid') this.callbacks.onExportFile('schema.mmd', exportToMermaid(this.activeSchema));
       else if (mode === 'copy-mermaid') this.callbacks.onCopyText(exportToMermaid(this.activeSchema), 'Mermaid ERD');
@@ -486,7 +466,7 @@ export class ErdView {
     btnDraft.title = 'Visual schema scratchpad — add tables/columns and generate migration SQL';
     btnDraft.addEventListener('click', () => this.toggleDraftMode());
 
-    this.toolbar.append(btnCompact, depthSel, filterSel, btnEnums, diffSel, viewSel, btnSaveView, expSel, btnLive, btnDraft);
+    this.toolbar.append(btnCompact, depthSel.el, filterSel.el, btnEnums, diffSel.el, viewSel.el, btnSaveView, expSel.el, btnLive, btnDraft);
 
     if (this.draftMode) {
       const btnAddTable = document.createElement('button');
@@ -1016,13 +996,14 @@ export class ErdView {
     btnPrev.disabled = idx === 0;
     btnPrev.addEventListener('click', () => this.applyTimelineStep(idx - 1));
 
-    const slider = document.createElement('input');
-    slider.type = 'range';
-    slider.min = '0';
-    slider.max = String(this.migrationSteps.length - 1);
-    slider.value = String(idx);
-    slider.className = 'erd-timeline-slider';
-    slider.addEventListener('input', () => this.applyTimelineStep(Number(slider.value)));
+    const slider = new CustomSlider({
+      className: 'erd-timeline-slider',
+      min: 0,
+      max: this.migrationSteps.length - 1,
+      step: 1,
+      value: idx,
+      ariaLabel: 'Migration timeline step',
+    }).onInput((val) => this.applyTimelineStep(val));
 
     const btnNext = document.createElement('button');
     btnNext.type = 'button';
@@ -1090,7 +1071,7 @@ export class ErdView {
       this.renderTimelineBar();
     });
 
-    this.timelineBar.append(btnPrev, slider, btnNext, btnPlay, label, btnRollback, btnClose);
+    this.timelineBar.append(btnPrev, slider.el, btnNext, btnPlay, label, btnRollback, btnClose);
     this.timelineBar.classList.remove('hidden');
   }
 
@@ -1787,31 +1768,27 @@ export class ErdView {
     const joinSec = document.createElement('div');
     joinSec.className = 'insp-section';
     joinSec.innerHTML = `<div class="insp-sec-title">Join Path Finder</div>`;
-    const joinSel = document.createElement('select');
-    joinSel.className = 'root-select';
-    joinSel.style.width = '100%';
-    const placeholder = document.createElement('option');
-    placeholder.value = '';
-    placeholder.textContent = `Join ${table.name} to…`;
-    joinSel.appendChild(placeholder);
-    for (const t of this.activeSchema.tables) {
-      if (t.name === table.name) continue;
-      const o = document.createElement('option');
-      o.value = t.name;
-      o.textContent = t.name;
-      joinSel.appendChild(o);
-    }
-    joinSel.addEventListener('change', () => {
-      if (!joinSel.value || !this.activeSchema) {
+    const joinSel = new CustomSelect({
+      className: 'bb-select-full',
+      ariaLabel: `Join ${table.name} to table`,
+      value: '',
+      options: [
+        { value: '', label: `Join ${table.name} to…` },
+        ...this.activeSchema.tables
+          .filter((t) => t.name !== table.name)
+          .map((t) => ({ value: t.name, label: t.name })),
+      ],
+    }).onChange((target) => {
+      if (!target || !this.activeSchema) {
         this.activeJoinPath = null;
         this.applyHighlight();
         return;
       }
-      const res = findShortestJoinPath(this.activeSchema, table.name, joinSel.value);
+      const res = findShortestJoinPath(this.activeSchema, table.name, target);
       this.activeJoinPath = res;
       this.applyHighlight();
       if (!res) {
-        this.openModal('Join Path', document.createTextNode(`No FK path found between ${table.name} and ${joinSel.value}.`), []);
+        this.openModal('Join Path', document.createTextNode(`No FK path found between ${table.name} and ${target}.`), []);
         return;
       }
       const pre = document.createElement('pre');
@@ -1824,7 +1801,7 @@ export class ErdView {
         { label: 'Copy', primary: true, run: () => this.callbacks.onCopyText(pre.textContent ?? '', 'Join snippet') },
       ]);
     });
-    joinSec.appendChild(joinSel);
+    joinSec.appendChild(joinSel.el);
     this.inspectorBody.appendChild(joinSec);
 
     // Index Coverage Simulator
@@ -1835,15 +1812,12 @@ export class ErdView {
       const row = document.createElement('div');
       row.style.display = 'flex';
       row.style.gap = '4px';
-      const whereSel = document.createElement('select');
-      whereSel.className = 'root-select';
-      whereSel.style.flex = '1';
-      for (const c of table.columns) {
-        const o = document.createElement('option');
-        o.value = c.name;
-        o.textContent = `WHERE ${c.name}`;
-        whereSel.appendChild(o);
-      }
+      const whereSel = new CustomSelect({
+        className: 'bb-select-flex',
+        ariaLabel: 'Column to check index coverage',
+        value: table.columns[0].name,
+        options: table.columns.map((c) => ({ value: c.name, label: `WHERE ${c.name}` })),
+      });
       const checkBtn = document.createElement('button');
       checkBtn.type = 'button';
       checkBtn.textContent = 'Check';
@@ -1868,7 +1842,7 @@ export class ErdView {
           }
         }
       });
-      row.append(whereSel, checkBtn);
+      row.append(whereSel.el, checkBtn);
       idxCheckSec.append(row, resultEl);
       this.inspectorBody.appendChild(idxCheckSec);
     }

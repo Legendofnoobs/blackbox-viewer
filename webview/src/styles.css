@@ -372,7 +372,7 @@ textarea:focus-visible {
 .health-pill {
   height: 26px;
   padding: 0 9px;
-  border-radius: 999px;
+  border-radius: var(--r-md);
   font-family: inherit;
   font-variant-numeric: tabular-nums;
   font-size: 12px;
@@ -516,7 +516,7 @@ textarea:focus-visible {
   min-width: 18px;
   height: 18px;
   padding: 0 4px;
-  border-radius: 4px;
+  border-radius: var(--r-sm);
   font-family: var(--font-mono);
   font-size: 10px;
   color: var(--text-muted);
@@ -571,7 +571,7 @@ textarea:focus-visible {
   font-size: 12px;
   font-weight: 500;
   padding: 0 9px;
-  border-radius: 6px;
+  border-radius: var(--r-sm);
 }
 
 .layout-switch button:hover {
@@ -727,18 +727,12 @@ textarea:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
   min-height: 28px;
   font-size: 13px;
   color: var(--text-primary);
   cursor: pointer;
   user-select: none;
-}
-
-.switch-row input[type="checkbox"] {
-  accent-color: var(--accent);
-  width: 14px;
-  height: 14px;
-  cursor: pointer;
 }
 
 .setting-number {
@@ -758,7 +752,7 @@ textarea:focus-visible {
   font-family: var(--font-mono);
   font-size: 10.5px;
   padding: 1px 5px;
-  border-radius: 4px;
+  border-radius: var(--r-sm);
   background: var(--bg-card);
   border: 1px solid var(--hairline);
   color: var(--text-secondary);
@@ -1059,7 +1053,7 @@ body.minimap-collapsed .inspector {
   height: 22px;
   padding: 0 6px;
   border: none;
-  border-radius: 5px;
+  border-radius: var(--r-sm);
   background: transparent;
   color: var(--text-muted);
   font-size: 11px;
@@ -1975,7 +1969,7 @@ body.minimap-collapsed .trace-bar {
   height: 24px;
   padding: 0 10px;
   border: none;
-  border-radius: 4px;
+  border-radius: var(--r-sm);
   background: transparent;
   color: var(--text-muted);
   font-size: 12px;
@@ -2133,7 +2127,7 @@ body.minimap-collapsed .trace-bar {
 .ex-call-chip {
   height: 20px;
   padding: 0 6px;
-  border-radius: 4px;
+  border-radius: var(--r-sm);
   font-family: var(--font-mono);
   font-size: 11px;
   line-height: 1;
@@ -2161,7 +2155,7 @@ body.minimap-collapsed .trace-bar {
 .ex-refs-btn {
   height: 22px;
   padding: 0 8px;
-  border-radius: 4px;
+  border-radius: var(--r-sm);
   font-size: 11px;
   background: var(--bg-deep);
   border: 1px solid var(--hairline);
@@ -2423,7 +2417,7 @@ body.minimap-collapsed .trace-bar {
 .commit-type-badge {
   flex-shrink: 0;
   padding: 2px 6px;
-  border-radius: 4px;
+  border-radius: var(--r-sm);
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 500;
@@ -2851,7 +2845,7 @@ body.mode-db #trace-bar {
   font-family: var(--font-mono);
   letter-spacing: 0.02em;
   text-align: center;
-  border-radius: 3px;
+  border-radius: var(--r-sm);
   line-height: 15px;
 }
 
@@ -3050,7 +3044,7 @@ body.mode-db #trace-bar {
 .erd-health-pill {
   height: 24px;
   padding: 0 9px;
-  border-radius: 999px;
+  border-radius: var(--r-md);
   font-size: 11px;
   font-weight: 600;
   display: inline-flex;
@@ -3282,7 +3276,7 @@ body.mode-db #trace-bar {
   font-weight: 600;
   font-family: var(--font-mono);
   padding: 1px 4px;
-  border-radius: 3px;
+  border-radius: var(--r-sm);
   line-height: 1.3;
 }
 
@@ -3343,7 +3337,7 @@ body.mode-db #trace-bar {
   align-self: flex-start;
   padding: 2px 6px;
   font-size: 10.5px;
-  border-radius: 3px;
+  border-radius: var(--r-sm);
   color: var(--accent);
   border: 1px solid rgba(56, 189, 248, 0.35);
   background: var(--accent-soft);
@@ -3412,4 +3406,325 @@ body.mode-db #trace-bar {
   top: 0;
   background: var(--bg-raised);
   color: var(--text-primary);
+}
+
+/* ==========================================================================
+   Custom Form Controls (no native select / checkbox / range / number chrome)
+   ========================================================================== */
+
+/* Custom Select */
+.bb-select {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  max-width: 180px;
+  min-width: 0;
+}
+
+.bb-select.bb-select-full {
+  width: 100%;
+  max-width: none;
+}
+
+.bb-select.bb-select-flex {
+  flex: 1;
+  min-width: 0;
+  max-width: none;
+}
+
+.bb-select-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  height: 28px;
+  padding: 0 8px 0 10px;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+  background: var(--bg-card);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-md);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms var(--ease), border-color 120ms var(--ease);
+}
+
+.bb-select.erd-tool-select,
+.bb-select.ex-sort {
+  border: none;
+  padding: 0;
+  background: transparent;
+  height: auto;
+}
+
+.bb-select.erd-tool-select .bb-select-trigger {
+  height: 26px;
+  font-size: 11.5px;
+  background: var(--bg-page);
+  color: var(--text-secondary);
+  border-radius: var(--r-sm);
+}
+
+.bb-select.ex-sort .bb-select-trigger {
+  height: 28px;
+  font-size: 12px;
+  background: var(--bg-card);
+  color: var(--text-primary);
+}
+
+.bb-select-trigger:hover {
+  background: var(--bg-raised);
+  border-color: var(--hairline-strong);
+  color: var(--text-primary);
+}
+
+.bb-select.open .bb-select-trigger,
+.bb-select-trigger:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  background: var(--bg-raised);
+  color: var(--text-primary);
+}
+
+.bb-select-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bb-select-chevron {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  transition: transform 140ms var(--ease), color 140ms var(--ease);
+}
+
+.bb-select.open .bb-select-chevron {
+  transform: rotate(180deg);
+  color: var(--text-primary);
+}
+
+.bb-select-menu {
+  position: fixed;
+  z-index: 200;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  background: var(--bg-page);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-lg);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+:root[data-theme="light"] .bb-select-menu {
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.14);
+}
+
+.bb-select-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 8px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 100ms var(--ease), color 100ms var(--ease);
+}
+
+.bb-select-option-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bb-select-option .bb-select-check {
+  flex-shrink: 0;
+  opacity: 0;
+  color: var(--accent);
+}
+
+.bb-select-option.is-active,
+.bb-select-option:hover {
+  background: var(--bg-raised);
+  color: var(--text-primary);
+}
+
+.bb-select-option.is-selected {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.bb-select-option.is-selected .bb-select-check {
+  opacity: 1;
+}
+
+/* Custom Switch (replaces native checkbox) */
+.bb-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  width: 34px;
+  height: 20px;
+  padding: 2px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-sm);
+  background: var(--bg-card);
+  cursor: pointer;
+  transition: background-color 140ms var(--ease), border-color 140ms var(--ease);
+}
+
+.bb-switch:hover {
+  border-color: var(--text-muted);
+}
+
+.bb-switch:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.bb-switch-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: var(--r-sm);
+  background: var(--text-secondary);
+  transition: transform 140ms var(--ease), background-color 140ms var(--ease);
+}
+
+.bb-switch.is-checked {
+  background: var(--accent-soft);
+  border-color: rgba(56, 189, 248, 0.55);
+}
+
+.bb-switch.is-checked .bb-switch-thumb {
+  transform: translateX(14px);
+  background: var(--accent);
+}
+
+/* Custom Slider (replaces native range input) */
+.bb-slider {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 132px;
+  height: 22px;
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+}
+
+.bb-slider.bb-slider-replay {
+  width: 180px;
+}
+
+.bb-slider.erd-timeline-slider {
+  flex: 1;
+  min-width: 100px;
+}
+
+.bb-slider:focus-visible {
+  outline: none;
+}
+
+.bb-slider-track {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  border-radius: var(--r-sm);
+  background: var(--bg-card);
+  border: 1px solid var(--hairline-strong);
+  overflow: hidden;
+}
+
+.bb-slider-fill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  border-radius: var(--r-sm);
+  background: var(--accent);
+}
+
+.bb-slider-thumb {
+  position: absolute;
+  top: 50%;
+  width: 12px;
+  height: 16px;
+  border-radius: var(--r-sm);
+  background: var(--text-primary);
+  border: 1px solid var(--hairline-strong);
+  transform: translate(-50%, -50%);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  transition: transform 100ms var(--ease), border-color 100ms var(--ease), background-color 100ms var(--ease);
+}
+
+.bb-slider:hover .bb-slider-thumb,
+.bb-slider:focus-visible .bb-slider-thumb {
+  border-color: var(--accent);
+  background: var(--accent);
+  transform: translate(-50%, -50%) scale(1.08);
+}
+
+/* Custom Number Stepper (replaces native number input) */
+.bb-stepper {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  background: var(--bg-card);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-md);
+  overflow: hidden;
+}
+
+.bb-stepper:focus-within {
+  border-color: var(--accent);
+}
+
+.bb-stepper-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 100%;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 100ms var(--ease), color 100ms var(--ease);
+}
+
+.bb-stepper-btn:hover {
+  background: var(--bg-raised);
+  color: var(--text-primary);
+}
+
+.bb-stepper-input {
+  width: 52px;
+  height: 100%;
+  border: none;
+  border-left: 1px solid var(--hairline);
+  border-right: 1px solid var(--hairline);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  text-align: center;
+  outline: none;
 }

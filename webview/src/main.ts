@@ -1,5 +1,6 @@
 import './styles.css';
 import { BlackboxCanvas, type EdgeMode, type NavMode, type QuickFilter, type ZoomTier } from './canvas';
+import { CustomSelect, CustomSlider, CustomStepper, CustomSwitch } from './controls';
 import type { EditorPortal } from './editorPortal';
 import type { ScreenRect } from './canvas';
 import { CanvasMinimap } from './minimap';
@@ -63,7 +64,13 @@ const inspClose = document.getElementById('insp-close')!;
 const inspBody = document.getElementById('insp-body')!;
 
 const engineDot = document.getElementById('engine-dot')!;
-const rootSelect = document.getElementById('root-select') as HTMLSelectElement;
+const rootSelect = new CustomSelect({
+  id: 'root-select',
+  className: 'hidden',
+  ariaLabel: 'Workspace root',
+  title: 'Switch workspace folder',
+  mount: document.getElementById('root-select'),
+});
 const healthPills = document.getElementById('health-pills')!;
 const btnModePopover = document.getElementById('btn-mode-popover')!;
 const modePopover = document.getElementById('mode-popover')!;
@@ -86,33 +93,115 @@ const searchNext = document.getElementById('search-next')!;
 const btnViewPopover = document.getElementById('btn-view-popover')!;
 const viewPopover = document.getElementById('view-popover')!;
 const activeFilterDot = document.getElementById('active-filter-dot')!;
-const toggleEdges = document.getElementById('toggle-edges') as HTMLInputElement;
-const toggleFold = document.getElementById('toggle-fold') as HTMLInputElement;
-const toggleHeatmap = document.getElementById('toggle-heatmap') as HTMLInputElement;
+let edgesEnabled = true;
+const toggleFold = new CustomSwitch({
+  id: 'toggle-fold',
+  ariaLabel: 'Fold All Cards',
+  mount: document.getElementById('toggle-fold'),
+});
+const toggleHeatmap = new CustomSwitch({
+  id: 'toggle-heatmap',
+  ariaLabel: 'Churn Heatmap',
+  mount: document.getElementById('toggle-heatmap'),
+});
 const heatmapLegend = document.getElementById('heatmap-legend')!;
-const toggleHidden = document.getElementById('toggle-hidden') as HTMLInputElement;
+const toggleHidden = new CustomSwitch({
+  id: 'toggle-hidden',
+  ariaLabel: 'Configs & Tests',
+  mount: document.getElementById('toggle-hidden'),
+});
 const hudTop = document.getElementById('hud-top')!;
 const dockBottomLeft = document.getElementById('dock-bottom-left')!;
 const edgeModeSwitch = document.getElementById('edge-mode-switch')!;
 const btnSettingsDock = document.getElementById('btn-settings-dock')!;
 const spatialBreadcrumb = document.getElementById('spatial-breadcrumb')!;
-const settingNavMode = document.getElementById('setting-nav-mode') as HTMLSelectElement;
-const settingTheme = document.getElementById('setting-theme') as HTMLSelectElement;
-const settingFollowAi = document.getElementById('setting-follow-ai') as HTMLInputElement;
-const settingFollowEditor = document.getElementById('setting-follow-editor') as HTMLInputElement;
-const settingPerfHud = document.getElementById('setting-perf-hud') as HTMLInputElement;
+const settingNavMode = new CustomSelect({
+  id: 'setting-nav-mode',
+  ariaLabel: 'Navigation mode',
+  value: 'auto',
+  options: [
+    { value: 'auto', label: 'Auto' },
+    { value: 'trackpad', label: 'Trackpad' },
+    { value: 'mouse', label: 'Mouse' },
+  ],
+  mount: document.getElementById('setting-nav-mode'),
+});
+const settingTheme = new CustomSelect({
+  id: 'setting-theme',
+  ariaLabel: 'Theme',
+  value: 'dark',
+  options: [
+    { value: 'dark', label: 'Dark' },
+    { value: 'light', label: 'Light' },
+    { value: 'vscode', label: 'Match VS Code' },
+  ],
+  mount: document.getElementById('setting-theme'),
+});
+const settingFollowAi = new CustomSwitch({
+  id: 'setting-follow-ai',
+  ariaLabel: 'Follow AI edits',
+  mount: document.getElementById('setting-follow-ai'),
+});
+const settingFollowEditor = new CustomSwitch({
+  id: 'setting-follow-editor',
+  ariaLabel: 'Follow active editor',
+  mount: document.getElementById('setting-follow-editor'),
+});
+const settingPerfHud = new CustomSwitch({
+  id: 'setting-perf-hud',
+  ariaLabel: 'Show performance HUD',
+  mount: document.getElementById('setting-perf-hud'),
+});
 const perfHud = document.getElementById('perf-hud')!;
 const settingsBackdrop = document.getElementById('settings-backdrop')!;
 const settingsClose = document.getElementById('settings-close')!;
 const btnOpenSettings = document.getElementById('btn-open-settings')!;
-const settingMaxZoom = document.getElementById('setting-max-zoom') as HTMLInputElement;
+const settingMaxZoom = new CustomSlider({
+  id: 'setting-max-zoom',
+  min: 1.5,
+  max: 5,
+  step: 0.5,
+  value: 3.5,
+  ariaLabel: 'Max zoom',
+  mount: document.getElementById('setting-max-zoom'),
+});
 const maxZoomVal = document.getElementById('max-zoom-val')!;
-const settingLenses = document.getElementById('setting-lenses') as HTMLInputElement;
-const settingLineLimit = document.getElementById('setting-line-limit') as HTMLSelectElement;
+const settingLenses = new CustomSwitch({
+  id: 'setting-lenses',
+  ariaLabel: 'Symbol outlines (lenses)',
+  mount: document.getElementById('setting-lenses'),
+});
+const settingLineLimit = new CustomSelect({
+  id: 'setting-line-limit',
+  ariaLabel: 'Lines per node',
+  value: 'all',
+  options: [
+    { value: 'all', label: 'All lines' },
+    { value: '30', label: '30 lines' },
+    { value: '60', label: '60 lines' },
+    { value: '100', label: '100 lines' },
+    { value: '150', label: '150 lines' },
+    { value: '250', label: '250 lines' },
+    { value: 'custom', label: 'Custom…' },
+  ],
+  mount: document.getElementById('setting-line-limit'),
+});
 const settingLineLimitCustomRow = document.getElementById('setting-line-limit-custom-row')!;
-const settingLineLimitCustom = document.getElementById('setting-line-limit-custom') as HTMLInputElement;
+const settingLineLimitCustom = new CustomStepper({
+  id: 'setting-line-limit-custom',
+  min: 10,
+  max: 5000,
+  step: 10,
+  value: 60,
+  ariaLabel: 'Custom line count',
+  mount: document.getElementById('setting-line-limit-custom'),
+});
 const settingLineLimitHint = document.getElementById('setting-line-limit-hint')!;
-const settingCardScroll = document.getElementById('setting-card-scroll') as HTMLInputElement;
+const settingCardScroll = new CustomSwitch({
+  id: 'setting-card-scroll',
+  ariaLabel: 'Scroll card without Shift',
+  mount: document.getElementById('setting-card-scroll'),
+});
 const hiddenToggleLabel = document.getElementById('hidden-toggle-label')!;
 const quickFilterChips = document.getElementById('quick-filter-chips')!;
 const languageFilterChips = document.getElementById('language-filter-chips')!;
@@ -1717,6 +1806,18 @@ function closeDiffModal(): void {
 type VisualizerMode = 'code' | 'db';
 let currentMode: VisualizerMode = 'code';
 let dbLoadedOnce = false;
+let hasDbSchema = false;
+
+function updateModeSwitcherVisibility(): void {
+  const show = hasDbSchema || currentMode === 'db';
+  btnModePopover.classList.toggle('hidden', !show);
+  if (!show) {
+    modePopover.classList.add('hidden');
+    btnModePopover.setAttribute('aria-expanded', 'false');
+  }
+}
+
+updateModeSwitcherVisibility();
 const erdView = new ErdView(dbViewContainer, {
   onOpenSource: (relativePath, line) => {
     vscode.postMessage({ type: 'file:open', relativePath, line });
@@ -1793,6 +1894,7 @@ function setVisualizerMode(mode: VisualizerMode): void {
     dbLoadedOnce = true;
     vscode.postMessage({ type: 'db:scan' });
   }
+  updateModeSwitcherVisibility();
   if (mode === 'db') {
     erdView.setSearchQuery(searchInput.value);
     requestAnimationFrame(() => erdView.fitToView());
@@ -2329,21 +2431,17 @@ function renderExplodeModal(res: ExplodeResult): void {
   callsBtn.addEventListener('click', () => setView('calls'));
   viewToggle.append(listBtn, callsBtn);
 
-  const sortSelect = document.createElement('select');
-  sortSelect.className = 'ex-sort';
-  sortSelect.setAttribute('aria-label', 'Sort symbols');
-  for (const opt of [
-    { value: 'line', label: 'Sort: Line' },
-    { value: 'name', label: 'Sort: Name' },
-    { value: 'degree', label: 'Sort: Most connected' },
-  ] as const) {
-    const o = document.createElement('option');
-    o.value = opt.value;
-    o.textContent = opt.label;
-    sortSelect.appendChild(o);
-  }
-  sortSelect.addEventListener('change', () => {
-    sortMode = sortSelect.value as 'line' | 'name' | 'degree';
+  const sortSelect = new CustomSelect({
+    className: 'ex-sort',
+    ariaLabel: 'Sort symbols',
+    value: sortMode,
+    options: [
+      { value: 'line', label: 'Sort: Line' },
+      { value: 'name', label: 'Sort: Name' },
+      { value: 'degree', label: 'Sort: Most connected' },
+    ],
+  }).onChange((v) => {
+    sortMode = v as 'line' | 'name' | 'degree';
     activeRowIdx = -1;
     renderRows();
   });
@@ -2359,7 +2457,7 @@ function renderExplodeModal(res: ExplodeResult): void {
     renderRows();
   });
 
-  topRow.append(searchInputEx, viewToggle, sortSelect, exportedToggle);
+  topRow.append(searchInputEx, viewToggle, sortSelect.el, exportedToggle);
 
   const chipsRow = document.createElement('div');
   chipsRow.className = 'ex-chips';
@@ -2825,25 +2923,20 @@ function renderCommitsModal(relativePath: string | null, commits: GitCommitSumma
   toolbar.appendChild(searchInputHist);
 
   if (authors.length > 1) {
-    const authorSel = document.createElement('select');
-    authorSel.className = 'ex-sort hist-author';
-    authorSel.setAttribute('aria-label', 'Filter by author');
-    const allOpt = document.createElement('option');
-    allOpt.value = 'all';
-    allOpt.textContent = `All authors (${authors.length})`;
-    authorSel.appendChild(allOpt);
-    for (const a of authors) {
-      const o = document.createElement('option');
-      o.value = a;
-      o.textContent = a;
-      authorSel.appendChild(o);
-    }
-    authorSel.addEventListener('change', () => {
-      activeAuthor = authorSel.value;
+    const authorSel = new CustomSelect({
+      className: 'ex-sort hist-author',
+      ariaLabel: 'Filter by author',
+      value: 'all',
+      options: [
+        { value: 'all', label: `All authors (${authors.length})` },
+        ...authors.map((a) => ({ value: a, label: a })),
+      ],
+    }).onChange((v) => {
+      activeAuthor = v;
       activeRowIdx = -1;
       renderList();
     });
-    toolbar.appendChild(authorSel);
+    toolbar.appendChild(authorSel.el);
   }
 
   if (availableTypes.length > 2) {
@@ -3204,10 +3297,16 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       if (selectedInspectPath) {
         renderInspector(selectedInspectPath);
       }
+      if (wasInitialLoad && !dbLoadedOnce) {
+        dbLoadedOnce = true;
+        vscode.postMessage({ type: 'db:scan' });
+      }
       break;
     }
     case 'db:schemaResult': {
       dbLoadedOnce = true;
+      hasDbSchema = (msg.payload.tables?.length ?? 0) > 0;
+      updateModeSwitcherVisibility();
       btnRescan.classList.remove('spinning');
       btnRescan.textContent = 'Rescan';
       btnRescan.title = 'Rescan workspace';
@@ -3249,6 +3348,10 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       if (msg.payload?.error) {
         showToast(msg.payload.error, 'error');
       } else if (msg.payload) {
+        if (msg.payload.tables.length > 0) {
+          hasDbSchema = true;
+          updateModeSwitcherVisibility();
+        }
         showToast(`Connected live ${msg.payload.dialect} (${msg.payload.tables.length} tables, ${msg.payload.drift.length} drift)`, 'info', 3600);
       }
       break;
@@ -3387,15 +3490,9 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
     }
     case 'workspace:roots': {
       const { roots, activeRoot } = msg.payload;
-      rootSelect.innerHTML = '';
-      for (const r of roots) {
-        const opt = document.createElement('option');
-        opt.value = r.path;
-        opt.textContent = r.name;
-        opt.selected = r.path === activeRoot;
-        rootSelect.appendChild(opt);
-      }
-      rootSelect.classList.toggle('hidden', roots.length <= 1);
+      rootSelect.setOptions(roots.map((r) => ({ value: r.path, label: r.name })));
+      rootSelect.setValue(activeRoot, true);
+      rootSelect.el.classList.toggle('hidden', roots.length <= 1);
       break;
     }
     case 'config:sync': {
@@ -3544,10 +3641,10 @@ function buildPaletteItems(query: string): PaletteItem[] {
     { label: 'View working tree diff', meta: 'Git', run: () => vscode.postMessage({ type: 'git:diff' }) },
     { label: 'View branch diff vs main', meta: 'Git', run: () => vscode.postMessage({ type: 'git:diff', ref: 'branch' }) },
     { label: 'Browse recent commits', meta: 'Git', run: () => vscode.postMessage({ type: 'git:commits' }) },
-    { label: 'Toggle dependency edges', meta: 'Overlay', run: () => toggleCheckbox(toggleEdges) },
-    { label: 'Toggle churn heatmap', meta: 'Overlay', run: () => toggleCheckbox(toggleHeatmap) },
-    { label: 'Toggle fold all cards', meta: 'Overlay', run: () => toggleCheckbox(toggleFold) },
-    { label: 'Toggle symbol outlines (lenses)', meta: 'Overlay', run: () => toggleCheckbox(settingLenses) },
+    { label: 'Toggle dependency edges', meta: 'Overlay', run: () => setEdgesEnabled(!edgesEnabled) },
+    { label: 'Toggle churn heatmap', meta: 'Overlay', run: () => toggleHeatmap.toggle() },
+    { label: 'Toggle fold all cards', meta: 'Overlay', run: () => toggleFold.toggle() },
+    { label: 'Toggle symbol outlines (lenses)', meta: 'Overlay', run: () => settingLenses.toggle() },
     { label: 'Reset card positions', meta: 'Layout', run: () => canvas.resetCardPositions() },
     {
       label: 'Isolate connected island (selected file)',
@@ -3655,7 +3752,7 @@ function buildPaletteItems(query: string): PaletteItem[] {
       },
     },
     { label: 'Open settings', meta: 'Prefs', run: () => openSettingsModal() },
-    { label: 'Toggle configs & tests', meta: 'Filter', run: () => toggleCheckbox(toggleHidden) },
+    { label: 'Toggle configs & tests', meta: 'Filter', run: () => toggleHidden.toggle() },
     { label: 'Filter: Modified files', meta: 'Filter', run: () => setFilterState('changed') },
     { label: 'Filter: Errors', meta: 'Filter', run: () => setFilterState('errors') },
     { label: 'Filter: Cycles', meta: 'Filter', run: () => setFilterState('cycles') },
@@ -3707,9 +3804,14 @@ function buildPaletteItems(query: string): PaletteItem[] {
   return rankPaletteItems(base, q);
 }
 
-function toggleCheckbox(el: HTMLInputElement): void {
-  el.checked = !el.checked;
-  el.dispatchEvent(new Event('change'));
+function setEdgesEnabled(enabled: boolean): void {
+  edgesEnabled = enabled;
+  const nextMode: EdgeMode = enabled ? 'always' : 'off';
+  edgeModeSwitch.querySelectorAll<HTMLButtonElement>('button').forEach((b) => {
+    b.classList.toggle('active', b.dataset.edgeMode === nextMode);
+  });
+  canvas.setEdgeMode(nextMode);
+  saveUiState({ edgeMode: nextMode });
 }
 
 function switchLayout(mode: LayoutMode): void {
@@ -4061,30 +4163,53 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-toggleHeatmap.addEventListener('change', () => {
-  canvas.setHeatmapMode(toggleHeatmap.checked);
-  heatmapLegend.classList.toggle('hidden', !toggleHeatmap.checked);
+toggleHeatmap.onChange((checked) => {
+  canvas.setHeatmapMode(checked);
+  heatmapLegend.classList.toggle('hidden', !checked);
 });
 
-const toggleHotspots = document.getElementById('toggle-hotspots') as HTMLInputElement | null;
-toggleHotspots?.addEventListener('change', () => {
-  canvas.setHotspotMode(toggleHotspots.checked);
-});
+const toggleHotspotsMount = document.getElementById('toggle-hotspots');
+if (toggleHotspotsMount) {
+  new CustomSwitch({
+    id: 'toggle-hotspots',
+    ariaLabel: 'Hotspots Score',
+    mount: toggleHotspotsMount,
+  }).onChange((checked) => {
+    canvas.setHotspotMode(checked);
+  });
+}
 
-const toggleAgentHeatmap = document.getElementById('toggle-agent-heatmap') as HTMLInputElement | null;
-toggleAgentHeatmap?.addEventListener('change', () => {
-  canvas.setAgentHeatmapMode(toggleAgentHeatmap.checked);
-});
+const toggleAgentHeatmapMount = document.getElementById('toggle-agent-heatmap');
+if (toggleAgentHeatmapMount) {
+  new CustomSwitch({
+    id: 'toggle-agent-heatmap',
+    ariaLabel: 'Agent Heatmap',
+    mount: toggleAgentHeatmapMount,
+  }).onChange((checked) => {
+    canvas.setAgentHeatmapMode(checked);
+  });
+}
 
-const prBaseSelect = document.getElementById('pr-base-select') as HTMLSelectElement | null;
-prBaseSelect?.addEventListener('change', () => {
-  const baseRef = prBaseSelect.value;
-  if (!baseRef) {
-    canvas.setPrOverlay([]);
-    return;
-  }
-  vscode.postMessage({ type: 'pr:overlay', baseRef });
-});
+const prBaseSelectMount = document.getElementById('pr-base-select');
+if (prBaseSelectMount) {
+  new CustomSelect({
+    id: 'pr-base-select',
+    ariaLabel: 'PR / Diff Overlay',
+    value: '',
+    options: [
+      { value: '', label: 'Off' },
+      { value: 'main', label: 'vs main' },
+      { value: 'HEAD', label: 'vs HEAD' },
+    ],
+    mount: prBaseSelectMount,
+  }).onChange((baseRef) => {
+    if (!baseRef) {
+      canvas.setPrOverlay([]);
+      return;
+    }
+    vscode.postMessage({ type: 'pr:overlay', baseRef });
+  });
+}
 
 interface ReplayEntry {
   label: string;
@@ -4093,7 +4218,19 @@ interface ReplayEntry {
 const MAX_REPLAY_ENTRIES = 120;
 const replayEntries: ReplayEntry[] = [];
 const replayBar = document.getElementById('replay-bar') as HTMLElement | null;
-const replaySlider = document.getElementById('replay-slider') as HTMLInputElement | null;
+const replaySliderMount = document.getElementById('replay-slider');
+const replaySlider = replaySliderMount
+  ? new CustomSlider({
+      id: 'replay-slider',
+      className: 'bb-slider-replay',
+      min: 0,
+      max: 0,
+      step: 1,
+      value: 0,
+      ariaLabel: 'Execution replay timeline',
+      mount: replaySliderMount,
+    })
+  : null;
 const replayLabel = document.getElementById('replay-label') as HTMLElement | null;
 const replayPrev = document.getElementById('replay-prev') as HTMLButtonElement | null;
 const replayNext = document.getElementById('replay-next') as HTMLButtonElement | null;
@@ -4105,7 +4242,7 @@ function pushReplayEntry(entry: ReplayEntry): void {
     replayEntries.shift();
   }
   if (replaySlider) {
-    replaySlider.max = String(Math.max(0, replayEntries.length - 1));
+    replaySlider.max = Math.max(0, replayEntries.length - 1);
   }
 }
 
@@ -4118,7 +4255,7 @@ function showReplayAt(index: number): void {
     return;
   }
   const clamped = Math.max(0, Math.min(replayEntries.length - 1, index));
-  replaySlider.value = String(clamped);
+  replaySlider.value = clamped;
   const item = replayEntries[clamped];
   replayLabel.textContent = `${clamped + 1}/${replayEntries.length}: ${item.label}`;
   if (item.filePath) {
@@ -4127,22 +4264,13 @@ function showReplayAt(index: number): void {
   }
 }
 
-replaySlider?.addEventListener('input', () => showReplayAt(Number(replaySlider.value)));
-replayPrev?.addEventListener('click', () => showReplayAt(Number(replaySlider?.value ?? 0) - 1));
-replayNext?.addEventListener('click', () => showReplayAt(Number(replaySlider?.value ?? 0) + 1));
+replaySlider?.onInput((val) => showReplayAt(val));
+replayPrev?.addEventListener('click', () => showReplayAt((replaySlider?.value ?? 0) - 1));
+replayNext?.addEventListener('click', () => showReplayAt((replaySlider?.value ?? 0) + 1));
 replayClose?.addEventListener('click', () => replayBar?.classList.add('hidden'));
 
-toggleFold.addEventListener('change', () => {
-  canvas.setGlobalFold(toggleFold.checked);
-});
-
-toggleEdges.addEventListener('change', () => {
-  const nextMode: EdgeMode = toggleEdges.checked ? 'always' : 'off';
-  edgeModeSwitch.querySelectorAll<HTMLButtonElement>('button').forEach((b) => {
-    b.classList.toggle('active', b.dataset.edgeMode === nextMode);
-  });
-  canvas.setEdgeMode(nextMode);
-  saveUiState({ edgeMode: nextMode });
+toggleFold.onChange((checked) => {
+  canvas.setGlobalFold(checked);
 });
 
 edgeModeSwitch.querySelectorAll<HTMLButtonElement>('button').forEach((btn) => {
@@ -4150,7 +4278,7 @@ edgeModeSwitch.querySelectorAll<HTMLButtonElement>('button').forEach((btn) => {
     const mode = (btn.dataset.edgeMode as EdgeMode) ?? 'always';
     edgeModeSwitch.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b === btn));
     canvas.setEdgeMode(mode);
-    toggleEdges.checked = mode !== 'off';
+    edgesEnabled = mode !== 'off';
     saveUiState({ edgeMode: mode });
   });
 });
@@ -4199,27 +4327,26 @@ settingsBackdrop.addEventListener('click', (e) => {
   }
 });
 
-settingMaxZoom.addEventListener('input', () => {
-  const val = Number(settingMaxZoom.value);
+settingMaxZoom.onInput((val) => {
   maxZoomVal.textContent = `${val.toFixed(1)}x`;
   canvas.setMaxZoom(val);
   saveUiState({ maxZoom: val });
 });
 
-settingNavMode.addEventListener('change', () => {
-  const mode = settingNavMode.value as NavMode;
+settingNavMode.onChange((val) => {
+  const mode = val as NavMode;
   canvas.setNavMode(mode);
   saveUiState({ navMode: mode });
 });
 
-settingTheme.addEventListener('change', () => {
-  applyTheme(settingTheme.value);
-  saveUiState({ theme: settingTheme.value });
+settingTheme.onChange((val) => {
+  applyTheme(val);
+  saveUiState({ theme: val });
 });
 
-settingLenses.addEventListener('change', () => {
-  canvas.setShowLenses(settingLenses.checked);
-  saveUiState({ showLenses: settingLenses.checked });
+settingLenses.onChange((checked) => {
+  canvas.setShowLenses(checked);
+  saveUiState({ showLenses: checked });
 });
 
 const PRESET_LINE_LIMITS = new Set([30, 60, 100, 150, 250]);
@@ -4237,14 +4364,13 @@ function syncLineLimitUi(limit: number | null, preferCustom = false): void {
     settingLineLimitCustomRow.classList.add('hidden');
   } else {
     settingLineLimit.value = 'custom';
-    settingLineLimitCustom.value = String(clamped);
+    settingLineLimitCustom.value = clamped;
     settingLineLimitCustomRow.classList.remove('hidden');
   }
   settingLineLimitHint.classList.remove('hidden');
 }
 
-settingLineLimit.addEventListener('change', () => {
-  const raw = settingLineLimit.value;
+settingLineLimit.onChange((raw) => {
   if (raw === 'all') {
     syncLineLimitUi(null);
     canvas.setMaxCardLines(null);
@@ -4252,12 +4378,11 @@ settingLineLimit.addEventListener('change', () => {
     return;
   }
   if (raw === 'custom') {
-    const val = Math.max(10, Math.min(5000, Math.round(Number(settingLineLimitCustom.value) || 60)));
+    const val = Math.max(10, Math.min(5000, Math.round(settingLineLimitCustom.value || 60)));
     syncLineLimitUi(val, true);
     canvas.setMaxCardLines(val);
     saveUiState({ maxCardLines: val });
-    settingLineLimitCustom.focus();
-    settingLineLimitCustom.select();
+    settingLineLimitCustom.focusAndSelect();
     return;
   }
   const val = Math.max(10, Math.min(5000, Math.round(Number(raw) || 60)));
@@ -4266,34 +4391,34 @@ settingLineLimit.addEventListener('change', () => {
   saveUiState({ maxCardLines: val });
 });
 
-settingLineLimitCustom.addEventListener('change', () => {
-  const val = Math.max(10, Math.min(5000, Math.round(Number(settingLineLimitCustom.value) || 60)));
-  settingLineLimitCustom.value = String(val);
+settingLineLimitCustom.onChange((rawVal) => {
+  const val = Math.max(10, Math.min(5000, Math.round(rawVal || 60)));
+  settingLineLimitCustom.value = val;
   canvas.setMaxCardLines(val);
   saveUiState({ maxCardLines: val });
 });
 
-settingCardScroll.addEventListener('change', () => {
-  canvas.setScrollCardWithoutShift(settingCardScroll.checked);
-  saveUiState({ scrollCardWithoutShift: settingCardScroll.checked });
+settingCardScroll.onChange((checked) => {
+  canvas.setScrollCardWithoutShift(checked);
+  saveUiState({ scrollCardWithoutShift: checked });
 });
 
-settingFollowAi.addEventListener('change', () => {
-  followAi = settingFollowAi.checked;
+settingFollowAi.onChange((checked) => {
+  followAi = checked;
   saveUiState({ followAi });
 });
 
-settingFollowEditor.addEventListener('change', () => {
-  followEditor = settingFollowEditor.checked;
+settingFollowEditor.onChange((checked) => {
+  followEditor = checked;
   saveUiState({ followEditor });
 });
 
-settingPerfHud.addEventListener('change', () => {
-  updatePerfHudState(settingPerfHud.checked);
-  saveUiState({ showPerfHud: settingPerfHud.checked });
+settingPerfHud.onChange((checked) => {
+  updatePerfHudState(checked);
+  saveUiState({ showPerfHud: checked });
 });
 
-rootSelect.addEventListener('change', () => {
+rootSelect.onChange(() => {
   // Cleanly clear all stale state & overlays from previous workspace root
   isPendingRescan = false;
   isInitialGraphLoad = true;
@@ -4313,10 +4438,10 @@ rootSelect.addEventListener('change', () => {
   loadingText.textContent = 'Scanning workspace folder…';
   loadingOverlay.classList.remove('hidden');
   dbLoadedOnce = false;
+  hasDbSchema = false;
+  updateModeSwitcherVisibility();
   vscode.postMessage({ type: 'workspace:selectRoot', rootPath: rootSelect.value });
-  if (currentMode === 'db') {
-    vscode.postMessage({ type: 'db:scan' });
-  }
+  vscode.postMessage({ type: 'db:scan' });
 });
 
 // Interactive Guide: clicking a guide item opens/highlights the real control
@@ -4346,13 +4471,15 @@ function triggerRescan(): void {
     return;
   }
   isPendingRescan = true;
+  dbLoadedOnce = false;
   btnRescan.classList.add('spinning');
   btnRescan.textContent = 'Scanning…';
   loadingText.textContent = 'Scanning repository…';
   vscode.postMessage({ type: 'repo:rescan', includeHidden: toggleHidden.checked });
+  vscode.postMessage({ type: 'db:scan' });
 }
 
-toggleHidden.addEventListener('change', triggerRescan);
+toggleHidden.onChange(triggerRescan);
 btnRescan.addEventListener('click', triggerRescan);
 
 function matchNormalizedRoute(routePattern: string, runtimePath: string): boolean {
@@ -4480,7 +4607,7 @@ if (typeof persistedState.navMode === 'string') {
   canvas.setNavMode(persistedState.navMode as NavMode);
 }
 if (typeof persistedState.maxZoom === 'number') {
-  settingMaxZoom.value = String(persistedState.maxZoom);
+  settingMaxZoom.value = persistedState.maxZoom;
   maxZoomVal.textContent = `${persistedState.maxZoom.toFixed(1)}x`;
   canvas.setMaxZoom(persistedState.maxZoom);
 }
@@ -4503,7 +4630,7 @@ if (typeof persistedState.edgeMode === 'string') {
   edgeModeSwitch.querySelectorAll<HTMLButtonElement>('button').forEach((b) => {
     b.classList.toggle('active', b.dataset.edgeMode === em);
   });
-  toggleEdges.checked = em !== 'off';
+  edgesEnabled = em !== 'off';
   canvas.setEdgeMode(em);
 }
 if (persistedState.showPerfHud === true) {
