@@ -712,12 +712,43 @@ export interface ApiBlastRadiusResult {
   affectedUiComponents: string[];
 }
 
+export interface ApiRunResponsePayload {
+  endpointId: string;
+  ok: boolean;
+  status: number;
+  statusText: string;
+  durationMs: number;
+  headers: Record<string, string>;
+  body: string;
+  error?: string;
+}
+
+export interface ApiSnapshotDiffEntry {
+  path: string;
+  kind: 'added' | 'removed' | 'changed';
+  before?: unknown;
+  after?: unknown;
+}
+
+export interface ApiSnapshotDiffResult {
+  endpointId: string;
+  hasSnapshot: boolean;
+  statusChanged: boolean;
+  beforeStatus?: number;
+  afterStatus?: number;
+  latencyDeltaMs?: number;
+  entries: ApiSnapshotDiffEntry[];
+}
+
 export type HostMessage =
   | { type: 'engine:status'; payload: PingResult }
   | { type: 'repo:graphResult'; payload: GraphResult }
   | { type: 'db:schemaResult'; payload: DbSchemaResult }
   | { type: 'api:catalogResult'; payload: ApiCatalogResult }
   | { type: 'api:blastRadiusResult'; payload: ApiBlastRadiusResult }
+  | { type: 'api:runResponse'; payload: ApiRunResponsePayload }
+  | { type: 'api:snapshotSaved'; payload: { endpointId: string } }
+  | { type: 'api:snapshotDiffResult'; payload: ApiSnapshotDiffResult }
   | { type: 'db:timelineResult'; payload: DbMigrationStep[] }
   | { type: 'db:diffResult'; payload: DbSchemaDiffResult }
   | { type: 'db:codeUsagesResult'; payload: { table: string; usages: TableCodeUsage[] } }

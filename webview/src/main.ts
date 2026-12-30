@@ -1911,6 +1911,15 @@ const apiView = new ApiView(apiViewContainer, {
   onSaveNote: (endpointId, note) => {
     vscode.postMessage({ type: 'api:noteSet', endpointId, note });
   },
+  onRunRequest: (req) => {
+    vscode.postMessage({ type: 'api:runRequest', ...req });
+  },
+  onSaveSnapshot: (snap) => {
+    vscode.postMessage({ type: 'api:saveSnapshot', ...snap });
+  },
+  onDiffSnapshot: (req) => {
+    vscode.postMessage({ type: 'api:diffSnapshot', ...req });
+  },
   onCopyText: (text, label) => {
     void navigator.clipboard.writeText(text).then(
       () => showToast(`Copied ${label} to clipboard`, 'info', 2200),
@@ -3383,6 +3392,18 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       apiView.setBlastRadius(msg.payload);
       break;
     }
+    case 'api:runResponse': {
+      apiView.setRunResponse(msg.payload);
+      break;
+    }
+    case 'api:snapshotSaved': {
+      showToast('Saved golden API snapshot', 'info', 2200);
+      break;
+    }
+    case 'api:snapshotDiffResult': {
+      apiView.setSnapshotDiff(msg.payload);
+      break;
+    }
     case 'db:timelineResult': {
       erdView.setTimeline(msg.payload);
       break;
@@ -4600,6 +4621,7 @@ function matchNormalizedRoute(routePattern: string, runtimePath: string): boolea
 }
 
 function handleRuntimeRequest(ev: RuntimeRequestEvent): void {
+  apiView.recordRuntimeEvent(ev);
   const matchedRoutes = currentRoutes.filter(
     (r) =>
       matchNormalizedRoute(r.normalizedPath, ev.normalizedPath) &&

@@ -3,7 +3,10 @@ import type {
   ApiCatalogResult,
   ApiDiagnostic,
   ApiEndpoint,
+  ApiRunResponsePayload,
+  ApiSnapshotDiffResult,
   OutboundApiDep,
+  RuntimeRequestEvent,
 } from './types';
 
 export interface ApiViewCallbacks {
@@ -14,6 +17,28 @@ export interface ApiViewCallbacks {
   onRescan: () => void;
   onRequestBlastRadius: (endpointId: string) => void;
   onSaveNote: (endpointId: string, note: string) => void;
+  onRunRequest: (req: {
+    endpointId: string;
+    method: string;
+    url: string;
+    body?: string;
+    webhookSecret?: string;
+    webhookStyle?: 'hmac' | 'github' | 'stripe';
+  }) => void;
+  onSaveSnapshot: (snap: {
+    endpointId: string;
+    method: string;
+    url: string;
+    status: number;
+    durationMs: number;
+    body: string;
+  }) => void;
+  onDiffSnapshot: (req: {
+    endpointId: string;
+    status: number;
+    durationMs: number;
+    body: string;
+  }) => void;
   onCopyText: (text: string, label: string) => void;
 }
 
@@ -94,6 +119,10 @@ export class ApiView {
   private catalog: ApiCatalogResult | null = null;
   private apiNotes: Record<string, string> = {};
   private activeBlast: ApiBlastRadiusResult | null = null;
+  private lastResponses = new Map<string, ApiRunResponsePayload>();
+  private lastDiffs = new Map<string, ApiSnapshotDiffResult>();
+  private runtimeMetrics = new Map<string, { count: number; totalMs: number; errors: number; lastStatus: number }>();
+  private baseUrl = 'http://127.0.0.1:3000';
   private subView: ApiSubView = 'spine';
   private activeFilter: ApiFilter = 'all';
   private serviceFilter = 'all';
@@ -173,6 +202,35 @@ export class ApiView {
     if (this.selectedId === blast.endpointId) {
       this.renderInspector();
     }
+  }
+
+  public setRunResponse(res: ApiRunResponsePayload): void {
+    this.lastResponses.set(res.endpointId, res);
+    if (this.selectedId === res.endpointId) {
+      this.renderInspector();
+    }
+  }
+
+  public setSnapshotDiff(diff: ApiSnapshotDiffResult): void {
+    this.lastDiffs.set(diff.endpointId, diff);
+    if (this.selectedId === diff.endpointId) {
+      this.renderInspector();
+    }
+  }
+
+  public recordRuntimeEvent(ev: RuntimeRequestEvent): void {
+    const key = `${ev.method.toUpperCase()} ${ev.normalizedPath}`;
+    const prev = this.runtimeMetrics.get(key) ?? { count: 0, totalMs: 0, errors: 0, lastStatus: 200 };
+    prev.count += 1;
+    prev.totalMs += ev.durationMs;
+    if (ev.status >= 400) prev.errors += 1;
+    prev.lastStatus = ev.status;
+    this.runtimeMetrics.set(key, prev);
+    this.renderContent();
+  }
+
+  private getMetricForEndpoint(ep: ApiEndpoint) {
+    return this.runtimeMetrics.get(`${ep.method.toUpperCase()} ${ep.normalizedPath}`) ?? null;
   }
 
   public setSearchQuery(query: string): void {
@@ -566,6 +624,11 @@ export class ApiView {
       if (ep.touchedTables.length > 0) bits.push(`${ep.touchedTables.length} table${ep.touchedTables.length === 1 ? '' : 's'}`);
       if (ep.outboundDeps.length > 0) bits.push(`${ep.outboundDeps.length} ext`);
       if (ep.deprecated) bits.push('deprecated');
+      const mStat = this.getMetricForEndpoint(ep);
+      if (mStat) {
+        const avg = Math.round(mStat.totalMs / mStat.count);
+        bits.push(`live ${mStat.count} req · ${avg}ms${mStat.errors > 0 ? ` · ${mStat.errors} err` : ''}`);
+      }
       meta.textContent = bits.join(' · ');
 
       card.append(top, meta);
@@ -853,6 +916,112 @@ export class ApiView {
       }
       this.inspectorBody.appendChild(dbSec);
     }
+
+    // Try It & Golden Snapshots
+    const trySec = document.createElement('div');
+    trySec.className = 'insp-section';
+    const tryTitle = document.createElement('div');
+    tryTitle.className = 'insp-sec-title';
+    tryTitle.textContent = 'Try It & Snapshot';
+    trySec.appendChild(tryTitle);
+
+    const urlInput = document.createElement('input');
+    urlInput.type = 'text';
+    urlInput.className = 'api-input';
+    urlInput.value = ep.rawPath.startsWith('/') ? `${this.baseUrl}${ep.rawPath}` : `${this.baseUrl}/${ep.rawPath}`;
+    trySec.appendChild(urlInput);
+
+    let bodyArea: HTMLTextAreaElement | null = null;
+    if (ep.method !== 'GET' && ep.method !== 'DELETE') {
+      bodyArea = document.createElement('textarea');
+      bodyArea.className = 'insp-note-box api-body-box';
+      const sampleObj: Record<string, unknown> = {};
+      for (const f of ep.contract.requestBody?.fields ?? []) {
+        const ft = f.fieldType.toLowerCase();
+        sampleObj[f.name] = ft.includes('num') || ft.includes('int') ? 0 : ft.includes('bool') ? false : '';
+      }
+      bodyArea.value = Object.keys(sampleObj).length > 0 ? JSON.stringify(sampleObj, null, 2) : '{}';
+      trySec.appendChild(bodyArea);
+    }
+
+    const sendRow = document.createElement('div');
+    sendRow.className = 'api-insp-actions';
+    sendRow.style.marginTop = '6px';
+    const sendBtn = document.createElement('button');
+    sendBtn.type = 'button';
+    sendBtn.className = 'erd-tool-btn api-send-btn';
+    sendBtn.textContent = `Send ${ep.method}`;
+    sendBtn.addEventListener('click', () => {
+      this.cb.onRunRequest({
+        endpointId: ep.id,
+        method: ep.method === 'ANY' ? 'GET' : ep.method,
+        url: urlInput.value.trim(),
+        body: bodyArea?.value,
+      });
+    });
+    sendRow.appendChild(sendBtn);
+
+    const lastRes = this.lastResponses.get(ep.id);
+    if (lastRes) {
+      const saveSnapBtn = document.createElement('button');
+      saveSnapBtn.type = 'button';
+      saveSnapBtn.className = 'erd-tool-btn';
+      saveSnapBtn.textContent = 'Save Snap';
+      saveSnapBtn.addEventListener('click', () => {
+        this.cb.onSaveSnapshot({
+          endpointId: ep.id,
+          method: ep.method,
+          url: urlInput.value.trim(),
+          status: lastRes.status,
+          durationMs: lastRes.durationMs,
+          body: lastRes.body,
+        });
+      });
+
+      const diffSnapBtn = document.createElement('button');
+      diffSnapBtn.type = 'button';
+      diffSnapBtn.className = 'erd-tool-btn';
+      diffSnapBtn.textContent = 'Diff Snap';
+      diffSnapBtn.addEventListener('click', () => {
+        this.cb.onDiffSnapshot({
+          endpointId: ep.id,
+          status: lastRes.status,
+          durationMs: lastRes.durationMs,
+          body: lastRes.body,
+        });
+      });
+      sendRow.append(saveSnapBtn, diffSnapBtn);
+    }
+    trySec.appendChild(sendRow);
+
+    if (lastRes) {
+      const resBox = document.createElement('pre');
+      resBox.className = `api-res-box ${lastRes.ok ? 'ok' : 'err'}`;
+      let pretty = lastRes.body;
+      try {
+        pretty = JSON.stringify(JSON.parse(lastRes.body), null, 2);
+      } catch {
+        // leave plain text
+      }
+      const head = lastRes.error
+        ? `ERROR · ${lastRes.durationMs}ms\n${lastRes.error}`
+        : `${lastRes.status} ${lastRes.statusText} · ${lastRes.durationMs}ms\n${pretty.slice(0, 1500)}`;
+      resBox.textContent = head;
+      trySec.appendChild(resBox);
+    }
+
+    const lastDiff = this.lastDiffs.get(ep.id);
+    if (lastDiff) {
+      const dBox = document.createElement('div');
+      dBox.className = 'api-insp-kv';
+      dBox.textContent = !lastDiff.hasSnapshot
+        ? 'No saved snapshot yet — click Save Snap first.'
+        : lastDiff.entries.length === 0 && !lastDiff.statusChanged
+          ? `Matches snapshot (${lastDiff.afterStatus}, Δ${lastDiff.latencyDeltaMs ?? 0}ms)`
+          : `Diff vs snapshot: status ${lastDiff.beforeStatus}→${lastDiff.afterStatus}, ${lastDiff.entries.length} field change(s)`;
+      trySec.appendChild(dBox);
+    }
+    this.inspectorBody.appendChild(trySec);
 
     // Notes
     const nSec = document.createElement('div');
