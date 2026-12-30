@@ -14,6 +14,12 @@ import { isDbSchemaFile, scanDbMigrationTimeline, scanDbSchema, type DbSchemaRes
 import { computeGitSchemaDiff } from './dbDiff';
 import { computeDbBlastRadius, findTableCodeUsages } from './dbCodeBridge';
 import { introspectLiveDb, previewLiveTableRows } from './dbLiveClient';
+import {
+  diffAgainstSnapshot,
+  executeApiRequest,
+  loadApiSnapshot,
+  saveApiSnapshot,
+} from './apiRunner';
 import { normalizePathCase, resolveWithinRoot, toRelativePosix } from './pathUtils';
 
 type WebviewMessage =
@@ -35,6 +41,31 @@ type WebviewMessage =
   | { type: 'api:scan' }
   | { type: 'api:blastRadius'; endpointId: string }
   | { type: 'api:noteSet'; endpointId: string; note: string }
+  | {
+      type: 'api:runRequest';
+      endpointId: string;
+      method: string;
+      url: string;
+      body?: string;
+      webhookSecret?: string;
+      webhookStyle?: 'hmac' | 'github' | 'stripe';
+    }
+  | {
+      type: 'api:saveSnapshot';
+      endpointId: string;
+      method: string;
+      url: string;
+      status: number;
+      durationMs: number;
+      body: string;
+    }
+  | {
+      type: 'api:diffSnapshot';
+      endpointId: string;
+      status: number;
+      durationMs: number;
+      body: string;
+    }
   | { type: 'file:open'; relativePath: string; line?: number }
   | { type: 'file:openInPlace'; relativePath: string; line?: number }
   | { type: 'file:read'; relativePath: string }
@@ -388,6 +419,59 @@ export class BlackboxWebviewPanel {
       case 'api:noteSet': {
         const updated = this.metadataStore.setApiNote(msg.endpointId, msg.note);
         this.postMessage({ type: 'workspace:metadata', payload: updated });
+        break;
+      }
+      case 'api:runRequest': {
+        if (!vscode.workspace.isTrusted) {
+          this.postMessage({
+            type: 'engine:error',
+            payload: { message: 'Trust this workspace to send HTTP requests from Try It.' },
+          });
+          return;
+        }
+        const res = await executeApiRequest({
+          endpointId: msg.endpointId,
+          method: msg.method,
+          url: msg.url,
+          body: msg.body,
+          webhookSecret: msg.webhookSecret,
+          webhookStyle: msg.webhookStyle,
+        });
+        this.postMessage({ type: 'api:runResponse', payload: res });
+        break;
+      }
+      case 'api:saveSnapshot': {
+        if (!this.currentRoot) {
+          return;
+        }
+        saveApiSnapshot(this.currentRoot, {
+          endpointId: msg.endpointId,
+          method: msg.method,
+          url: msg.url,
+          status: msg.status,
+          durationMs: msg.durationMs,
+          body: msg.body,
+          savedAt: new Date().toISOString(),
+        });
+        this.postMessage({
+          type: 'api:snapshotSaved',
+          payload: { endpointId: msg.endpointId },
+        });
+        break;
+      }
+      case 'api:diffSnapshot': {
+        if (!this.currentRoot) {
+          return;
+        }
+        const snap = loadApiSnapshot(this.currentRoot, msg.endpointId);
+        const diff = diffAgainstSnapshot(
+          msg.endpointId,
+          snap,
+          msg.status,
+          msg.durationMs,
+          msg.body
+        );
+        this.postMessage({ type: 'api:snapshotDiffResult', payload: diff });
         break;
       }
       case 'db:timeline': {
