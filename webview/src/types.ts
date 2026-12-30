@@ -111,11 +111,32 @@ export interface GraphStats {
   parseDurationMs: number;
 }
 
+export type FrameworkKind =
+  | 'frontend'
+  | 'backend'
+  | 'fullstack'
+  | 'mobile'
+  | 'orm'
+  | 'testing'
+  | 'buildTool'
+  | 'styling'
+  | 'other';
+
+export interface DetectedFramework {
+  id: string;
+  name: string;
+  kind: FrameworkKind;
+  ecosystem: string;
+  source: string;
+  version?: string | null;
+}
+
 export interface GraphResult {
   rootPath: string;
   nodes: GraphNode[];
   edges: GraphEdge[];
   routes: HttpEndpoint[];
+  frameworks?: DetectedFramework[];
   stats: GraphStats;
 }
 
@@ -235,6 +256,8 @@ export interface SavedFlow {
 export interface WorkspaceMetadata {
   savedFlows: SavedFlow[];
   notes: Record<string, string>;
+  dbNotes?: Record<string, string>;
+  dbViews?: SavedDbView[];
 }
 
 export interface RuntimeRequestEvent {
@@ -280,9 +303,227 @@ export interface GitDiffResult {
   totalLines?: number;
 }
 
+export interface DbPolicy {
+  name: string;
+  command?: string;
+  using?: string;
+}
+
+export interface DbHealthPenalty {
+  kind: string;
+  label: string;
+  count: number;
+  penalty: number;
+  cap: number;
+}
+
+export interface DbDiagnostic {
+  id: string;
+  kind: string;
+  severity: 'error' | 'warning' | 'info';
+  table?: string;
+  column?: string;
+  sourcePath: string;
+  line: number;
+  message: string;
+  fixSql?: string;
+}
+
+export interface DbColumn {
+  name: string;
+  type: string;
+  nullable: boolean;
+  primaryKey: boolean;
+  unique: boolean;
+  defaultValue?: string;
+  piiCategory?: string;
+  foreignKey?: {
+    table: string;
+    column: string;
+    onDelete?: string;
+  };
+}
+
+export interface DbIndex {
+  name?: string;
+  columns: string[];
+  unique: boolean;
+}
+
+export interface DbTable {
+  name: string;
+  sourcePath: string;
+  line: number;
+  columns: DbColumn[];
+  primaryKey: string[];
+  indexes: DbIndex[];
+  comment?: string;
+  schemaNamespace?: string;
+  isJoinTable?: boolean;
+  rlsEnabled?: boolean;
+  policies?: DbPolicy[];
+}
+
+export interface DbRelation {
+  id: string;
+  name?: string;
+  fromTable: string;
+  fromColumns: string[];
+  toTable: string;
+  toColumns: string[];
+  cardinality: '1:1' | '1:N' | 'N:1';
+  onDelete?: string;
+  sourcePath: string;
+  line: number;
+}
+
+export interface DbEnum {
+  name: string;
+  values: string[];
+  sourcePath: string;
+  line: number;
+}
+
+export type DbSourceKind =
+  | 'prisma'
+  | 'sql'
+  | 'drizzle'
+  | 'typeorm'
+  | 'mongoose'
+  | 'sequelize'
+  | 'sqlalchemy'
+  | 'django'
+  | 'activerecord'
+  | 'diesel'
+  | 'gorm';
+
+export interface DbSourceFile {
+  relativePath: string;
+  kind: DbSourceKind;
+  isMigration: boolean;
+}
+
+export interface DbMigrationStep {
+  index: number;
+  relativePath: string;
+  label: string;
+  addedTables: string[];
+  droppedTables: string[];
+  modifiedTables: string[];
+  rollbackSql: string;
+  snapshot: DbSchemaResult;
+}
+
+export interface DbTableDiff {
+  table: string;
+  status: 'added' | 'removed' | 'modified' | 'unchanged';
+  addedColumns: string[];
+  removedColumns: string[];
+  modifiedColumns: string[];
+  destructive: boolean;
+}
+
+export interface DbSchemaDiffResult {
+  baseRef: string;
+  tables: DbTableDiff[];
+  summary: { added: number; removed: number; modified: number; destructive: number };
+}
+
+export interface TableCodeUsage {
+  relativePath: string;
+  lines: number[];
+  accessKind: 'read' | 'write' | 'both' | 'schema';
+}
+
+export interface DbBlastRadiusResult {
+  table: string;
+  column?: string;
+  dependentTables: Array<{ table: string; viaColumn: string; onDelete?: string; depth: number }>;
+  affectedFiles: TableCodeUsage[];
+}
+
+export interface SavedDbView {
+  name: string;
+  tables: string[];
+  positions?: Record<string, { x: number; y: number }>;
+}
+
+export interface DbQueryEvent {
+  table: string;
+  operation: 'SELECT' | 'INSERT' | 'UPDATE' | 'DELETE' | 'OTHER';
+  durationMs: number;
+  statement?: string;
+  traceId?: string;
+  route?: string;
+  timestamp: number;
+}
+
+export interface DbNPlusOneAlert {
+  table: string;
+  count: number;
+  totalMs: number;
+  traceId?: string;
+  route?: string;
+  timestamp: number;
+}
+
+export interface LiveTableInfo {
+  name: string;
+  rowCount: number;
+  sizeBytes?: number;
+  columns: Array<{ name: string; type: string; nullable: boolean }>;
+}
+
+export interface LiveDriftEntry {
+  table: string;
+  status: 'missing-in-db' | 'extra-in-db' | 'drifted';
+  missingColumns: string[];
+  extraColumns: string[];
+  typeMismatches: Array<{ column: string; schemaType: string; liveType: string }>;
+}
+
+export interface LiveDbIntrospectionResult {
+  dialect: 'postgresql' | 'sqlite' | 'mysql';
+  tables: LiveTableInfo[];
+  drift: LiveDriftEntry[];
+  error?: string;
+}
+
+export interface LivePreviewResult {
+  table: string;
+  columns: string[];
+  rows: Record<string, unknown>[];
+  error?: string;
+}
+
+export interface DbSchemaResult {
+  rootPath: string;
+  dialect: string | null;
+  sources: DbSourceFile[];
+  tables: DbTable[];
+  relations: DbRelation[];
+  enums: DbEnum[];
+  warnings: string[];
+  scanDurationMs: number;
+  healthScore?: number;
+  healthBreakdown?: DbHealthPenalty[];
+  diagnostics?: DbDiagnostic[];
+  migrationCount?: number;
+}
+
 export type HostMessage =
   | { type: 'engine:status'; payload: PingResult }
   | { type: 'repo:graphResult'; payload: GraphResult }
+  | { type: 'db:schemaResult'; payload: DbSchemaResult }
+  | { type: 'db:timelineResult'; payload: DbMigrationStep[] }
+  | { type: 'db:diffResult'; payload: DbSchemaDiffResult }
+  | { type: 'db:codeUsagesResult'; payload: { table: string; usages: TableCodeUsage[] } }
+  | { type: 'db:blastRadiusResult'; payload: DbBlastRadiusResult }
+  | { type: 'db:queryEvent'; payload: DbQueryEvent }
+  | { type: 'db:nPlusOneAlert'; payload: DbNPlusOneAlert }
+  | { type: 'db:focusTable'; payload: { table: string } }
+  | { type: 'db:liveResult'; payload: LiveDbIntrospectionResult | null }
+  | { type: 'db:livePreviewResult'; payload: LivePreviewResult }
   | { type: 'file:content'; payload: FileContentPayload }
   | { type: 'live:edit'; payload: LiveEditPayload }
   | { type: 'live:diffs'; payload: { relativePath: string; changedLines: ChangedLine[]; diffRows?: DiffRow[] }[] }

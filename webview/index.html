@@ -7,6 +7,7 @@
   </head>
   <body>
     <div id="canvas-root"></div>
+    <div id="db-view" class="db-view hidden" aria-label="Database ERD Visualizer"></div>
 
     <div id="loading-overlay" class="loading-overlay">
       <div class="loading-spinner"></div>
@@ -56,11 +57,51 @@
 
     <header id="hud-top">
       <div class="hud-group hud-left">
-        <span class="brand">
-          <span id="engine-dot" class="engine-dot dot-loading" title="Connecting to Rust engine"></span>
-          Blackbox
-        </span>
+        <div id="mode-anchor" class="popover-anchor">
+          <button
+            id="btn-mode-popover"
+            type="button"
+            class="mode-trigger"
+            aria-expanded="false"
+            aria-haspopup="menu"
+            title="Switch visualizer mode (Code / DB)"
+          >
+            <span id="mode-label">Code</span>
+            <span class="stack-chevron" aria-hidden="true">▾</span>
+          </button>
+          <div id="mode-popover" class="popover-panel popover-left mode-popover hidden" role="menu" aria-label="Visualizer mode">
+            <button type="button" class="mode-option active" data-mode="code" role="menuitem">
+              <span class="mode-option-title">Code</span>
+              <span class="mode-option-desc">Dependency graph &amp; live diffs</span>
+            </button>
+            <button type="button" class="mode-option" data-mode="db" role="menuitem">
+              <span class="mode-option-title">DB</span>
+              <span class="mode-option-desc">Schema, migrations &amp; ERD</span>
+            </button>
+          </div>
+          <span id="engine-dot" class="engine-dot dot-loading hidden" title="Connecting to Rust engine"></span>
+        </div>
         <select id="root-select" class="root-select hidden" aria-label="Workspace root" title="Switch workspace folder"></select>
+        <div id="stack-anchor" class="popover-anchor hidden">
+          <button
+            id="btn-stack-popover"
+            type="button"
+            class="stack-trigger"
+            aria-expanded="false"
+            aria-haspopup="true"
+            aria-label="Tech stack"
+            title="Tech stack"
+          >
+            <span id="stack-icons" class="stack-icons"></span>
+            <span class="stack-chevron" aria-hidden="true">▾</span>
+          </button>
+          <div id="stack-popover" class="popover-panel popover-left hidden" role="dialog" aria-label="Tech Stack">
+            <div class="popover-section">
+              <div class="popover-title">Tech Stack</div>
+              <div id="stack-popover-list" class="stack-popover-list"></div>
+            </div>
+          </div>
+        </div>
       </div>
 
       <div class="hud-group hud-right">
@@ -79,92 +120,6 @@
         </div>
 
         <span class="hud-sep" aria-hidden="true"></span>
-
-        <div class="layout-switch" role="group" aria-label="Canvas layout mode">
-          <button type="button" data-layout="auto" class="active" title="Connected dependency islands">Auto</button>
-          <button type="button" data-layout="flow" title="Left-to-right architectural layers">Flow</button>
-          <button type="button" data-layout="groups" title="Grouped by app / folder">Groups</button>
-          <button type="button" data-layout="treemap" title="Area-weighted by file size">Map</button>
-        </div>
-
-        <span class="hud-sep" aria-hidden="true"></span>
-
-        <div class="popover-anchor">
-          <button id="btn-view-popover" type="button" class="hud-btn" aria-expanded="false" aria-haspopup="true" title="View, filters, and saved flows">
-            Filters <span id="active-filter-dot" class="filter-dot hidden"></span>
-          </button>
-          <div id="view-popover" class="popover-panel hidden" role="dialog" aria-label="View and Filters">
-            <div class="popover-section">
-              <div class="popover-title">Dependency Edges</div>
-              <div class="seg-control" id="edge-mode-switch" role="group" aria-label="Edge display mode">
-                <button type="button" data-edge-mode="always" class="active">Always</button>
-                <button type="button" data-edge-mode="focus">Focus</button>
-                <button type="button" data-edge-mode="off">Off</button>
-              </div>
-              <input id="toggle-edges" type="checkbox" checked class="hidden" aria-hidden="true" />
-              <label class="switch-row">
-                <span>Fold All Cards</span>
-                <input id="toggle-fold" type="checkbox" />
-              </label>
-              <label class="switch-row">
-                <span>Churn Heatmap</span>
-                <input id="toggle-heatmap" type="checkbox" />
-              </label>
-              <label class="switch-row">
-                <span>Hotspots Score</span>
-                <input id="toggle-hotspots" type="checkbox" />
-              </label>
-              <label class="switch-row">
-                <span>Agent Heatmap</span>
-                <input id="toggle-agent-heatmap" type="checkbox" />
-              </label>
-              <label class="switch-row">
-                <span>PR / Diff Overlay</span>
-                <select id="pr-base-select" class="root-select">
-                  <option value="">Off</option>
-                  <option value="main">vs main</option>
-                  <option value="HEAD">vs HEAD</option>
-                </select>
-              </label>
-              <div id="heatmap-legend" class="heatmap-legend hidden">
-                <span class="leg-item"><span class="leg-dot" style="background:#38bdf8"></span>1–2</span>
-                <span class="leg-item"><span class="leg-dot" style="background:#f59e0b"></span>3–5</span>
-                <span class="leg-item"><span class="leg-dot" style="background:#ef4444"></span>6+</span>
-                <span class="leg-label">commits (30d)</span>
-              </div>
-              <label class="switch-row">
-                <span id="hidden-toggle-label">Configs &amp; Tests</span>
-                <input id="toggle-hidden" type="checkbox" />
-              </label>
-            </div>
-
-            <div class="popover-sep"></div>
-            <div class="popover-section">
-              <div class="popover-title">Health &amp; Quick Filter</div>
-              <div id="health-pills" class="health-pills health-pills-menu"></div>
-              <div class="chip-grid" id="quick-filter-chips">
-                <button type="button" class="chip active" data-filter="none">All</button>
-                <button type="button" class="chip" data-filter="changed">Modified</button>
-                <button type="button" class="chip" data-filter="errors">Errors</button>
-                <button type="button" class="chip" data-filter="cycles">Cycles</button>
-                <button type="button" class="chip" data-filter="backwards">Backwards</button>
-                <button type="button" class="chip" data-filter="rules">Rules</button>
-                <button type="button" class="chip" data-filter="deadcode">Dead Code</button>
-                <button type="button" class="chip" data-filter="routes">Routes</button>
-                <button type="button" class="chip" data-filter="unused">Unused</button>
-              </div>
-              <div id="language-filter-chips" class="chip-grid hidden"></div>
-            </div>
-
-            <div id="saved-flows-section" class="hidden">
-              <div class="popover-sep"></div>
-              <div class="popover-section">
-                <div class="popover-title">Saved Flows</div>
-                <div id="saved-flows-list" class="saved-flows-list"></div>
-              </div>
-            </div>
-          </div>
-        </div>
 
         <div class="popover-anchor">
           <button id="btn-live-popover" type="button" class="btn-runtime" aria-expanded="false" aria-haspopup="true" title="Runtime HTTP / OTLP listener and MCP AI server">
@@ -199,6 +154,92 @@
         <button id="btn-rescan" type="button" class="hud-btn" title="Rescan workspace">Rescan</button>
       </div>
     </header>
+
+    <div id="code-toolbar" class="view-subtoolbar" role="toolbar" aria-label="Code view tools">
+      <div class="layout-switch" role="group" aria-label="Canvas layout mode">
+        <button type="button" data-layout="auto" class="active" title="Connected dependency islands">Auto</button>
+        <button type="button" data-layout="flow" title="Left-to-right architectural layers">Flow</button>
+        <button type="button" data-layout="groups" title="Grouped by app / folder">Groups</button>
+        <button type="button" data-layout="treemap" title="Area-weighted by file size">Map</button>
+      </div>
+
+      <div class="popover-anchor">
+        <button id="btn-view-popover" type="button" class="erd-tool-btn" aria-expanded="false" aria-haspopup="true" title="View, filters, and saved flows">
+          Filters <span id="active-filter-dot" class="filter-dot hidden"></span>
+        </button>
+        <div id="view-popover" class="popover-panel popover-left hidden" role="dialog" aria-label="View and Filters">
+          <div class="popover-section">
+            <div class="popover-title">Dependency Edges</div>
+            <div class="seg-control" id="edge-mode-switch" role="group" aria-label="Edge display mode">
+              <button type="button" data-edge-mode="always" class="active">Always</button>
+              <button type="button" data-edge-mode="focus">Focus</button>
+              <button type="button" data-edge-mode="off">Off</button>
+            </div>
+            <input id="toggle-edges" type="checkbox" checked class="hidden" aria-hidden="true" />
+            <label class="switch-row">
+              <span>Fold All Cards</span>
+              <input id="toggle-fold" type="checkbox" />
+            </label>
+            <label class="switch-row">
+              <span>Churn Heatmap</span>
+              <input id="toggle-heatmap" type="checkbox" />
+            </label>
+            <label class="switch-row">
+              <span>Hotspots Score</span>
+              <input id="toggle-hotspots" type="checkbox" />
+            </label>
+            <label class="switch-row">
+              <span>Agent Heatmap</span>
+              <input id="toggle-agent-heatmap" type="checkbox" />
+            </label>
+            <label class="switch-row">
+              <span>PR / Diff Overlay</span>
+              <select id="pr-base-select" class="root-select">
+                <option value="">Off</option>
+                <option value="main">vs main</option>
+                <option value="HEAD">vs HEAD</option>
+              </select>
+            </label>
+            <div id="heatmap-legend" class="heatmap-legend hidden">
+              <span class="leg-item"><span class="leg-dot" style="background:#38bdf8"></span>1–2</span>
+              <span class="leg-item"><span class="leg-dot" style="background:#f59e0b"></span>3–5</span>
+              <span class="leg-item"><span class="leg-dot" style="background:#ef4444"></span>6+</span>
+              <span class="leg-label">commits (30d)</span>
+            </div>
+            <label class="switch-row">
+              <span id="hidden-toggle-label">Configs &amp; Tests</span>
+              <input id="toggle-hidden" type="checkbox" />
+            </label>
+          </div>
+
+          <div class="popover-sep"></div>
+          <div class="popover-section">
+            <div class="popover-title">Health &amp; Quick Filter</div>
+            <div id="health-pills" class="health-pills health-pills-menu"></div>
+            <div class="chip-grid" id="quick-filter-chips">
+              <button type="button" class="chip active" data-filter="none">All</button>
+              <button type="button" class="chip" data-filter="changed">Modified</button>
+              <button type="button" class="chip" data-filter="errors">Errors</button>
+              <button type="button" class="chip" data-filter="cycles">Cycles</button>
+              <button type="button" class="chip" data-filter="backwards">Backwards</button>
+              <button type="button" class="chip" data-filter="rules">Rules</button>
+              <button type="button" class="chip" data-filter="deadcode">Dead Code</button>
+              <button type="button" class="chip" data-filter="routes">Routes</button>
+              <button type="button" class="chip" data-filter="unused">Unused</button>
+            </div>
+            <div id="language-filter-chips" class="chip-grid hidden"></div>
+          </div>
+
+          <div id="saved-flows-section" class="hidden">
+            <div class="popover-sep"></div>
+            <div class="popover-section">
+              <div class="popover-title">Saved Flows</div>
+              <div id="saved-flows-list" class="saved-flows-list"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
 
     <div id="toast" class="toast hidden" role="status" aria-live="polite">
       <span id="toast-text"></span>
