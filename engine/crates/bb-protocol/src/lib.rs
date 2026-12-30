@@ -746,6 +746,410 @@ pub struct DbExportResult {
     pub content: String,
 }
 
+// ---------------------------------------------------------------------------
+// API View & Engine Types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ApiProtocol {
+    Rest,
+    Graphql,
+    Trpc,
+    Grpc,
+    ServerAction,
+    Websocket,
+    Sse,
+    Webhook,
+    AsyncQueue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ApiAuthLevel {
+    Public,
+    Authenticated,
+    RoleRestricted,
+    ApiKey,
+    WebhookSigned,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApiAuthInfo {
+    pub level: ApiAuthLevel,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub middlewares: Vec<String>,
+    #[serde(default)]
+    pub validated: bool,
+    #[serde(default)]
+    pub rate_limited: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApiSourceRef {
+    pub file_path: String,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApiSchemaField {
+    pub name: String,
+    pub field_type: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub nullable: bool,
+    #[serde(default)]
+    pub nested: Vec<ApiSchemaField>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ref: Option<ApiSourceRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApiSchemaShape {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub source: String,
+    #[serde(default)]
+    pub fields: Vec<ApiSchemaField>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApiResponseShape {
+    pub status: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<ApiSchemaShape>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApiStatusEmit {
+    pub status: u16,
+    pub file_path: String,
+    pub line: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApiContract {
+    #[serde(default)]
+    pub path_params: Vec<ApiSchemaField>,
+    #[serde(default)]
+    pub query_params: Vec<ApiSchemaField>,
+    #[serde(default)]
+    pub headers: Vec<ApiSchemaField>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body: Option<ApiSchemaShape>,
+    #[serde(default)]
+    pub responses: Vec<ApiResponseShape>,
+    #[serde(default)]
+    pub status_codes: Vec<ApiStatusEmit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_api_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApiCallerRef {
+    pub file_path: String,
+    pub line: u32,
+    pub method: RouteMethod,
+    #[serde(default)]
+    pub handles_errors: bool,
+    #[serde(default)]
+    pub accessed_fields: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApiTableAccess {
+    pub table: String,
+    pub operation: String,
+    #[serde(default)]
+    pub has_pii: bool,
+    #[serde(default)]
+    pub pii_columns: Vec<String>,
+    pub file_path: String,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApiHop {
+    pub from: String,
+    pub to: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApiEndpoint {
+    pub id: String,
+    pub method: RouteMethod,
+    pub raw_path: String,
+    pub normalized_path: String,
+    pub file_path: String,
+    pub line: u32,
+    pub handler_name: String,
+    pub framework: String,
+    pub protocol: ApiProtocol,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub deprecated: bool,
+    pub service_scope: String,
+    pub auth: ApiAuthInfo,
+    pub contract: ApiContract,
+    #[serde(default)]
+    pub callers: Vec<ApiCallerRef>,
+    #[serde(default)]
+    pub touched_tables: Vec<ApiTableAccess>,
+    #[serde(default)]
+    pub outbound_deps: Vec<String>,
+    #[serde(default)]
+    pub hop_chain: Vec<ApiHop>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UnmatchedClientCall {
+    pub method: RouteMethod,
+    pub raw_path: String,
+    pub normalized_path: String,
+    pub file_path: String,
+    pub line: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OutboundApiDep {
+    pub id: String,
+    pub provider: String,
+    pub base_url: String,
+    pub method: RouteMethod,
+    pub path: String,
+    pub file_path: String,
+    pub line: u32,
+    #[serde(default)]
+    pub has_timeout: bool,
+    #[serde(default)]
+    pub has_retry: bool,
+    #[serde(default)]
+    pub has_error_handling: bool,
+    #[serde(default)]
+    pub called_by_endpoints: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApiAsyncFlow {
+    pub id: String,
+    pub key: String,
+    pub kind: String,
+    pub producer_file: String,
+    pub producer_line: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumer_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumer_line: Option<u32>,
+    #[serde(default)]
+    pub touched_tables: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApiVersionSummary {
+    pub version: String,
+    pub endpoint_count: u32,
+    pub deprecated_count: u32,
+    pub caller_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApiHealthPenalty {
+    pub kind: String,
+    pub label: String,
+    pub count: u32,
+    pub penalty: u32,
+    pub cap: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApiDiagnostic {
+    pub id: String,
+    pub kind: String,
+    pub severity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_id: Option<String>,
+    pub file_path: String,
+    pub line: u32,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub related_table: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApiCatalogResult {
+    pub root_path: String,
+    pub endpoints: Vec<ApiEndpoint>,
+    #[serde(default)]
+    pub unmatched_calls: Vec<UnmatchedClientCall>,
+    #[serde(default)]
+    pub outbound_deps: Vec<OutboundApiDep>,
+    #[serde(default)]
+    pub async_flows: Vec<ApiAsyncFlow>,
+    #[serde(default)]
+    pub versions: Vec<ApiVersionSummary>,
+    pub health_score: u32,
+    #[serde(default)]
+    pub health_breakdown: Vec<ApiHealthPenalty>,
+    #[serde(default)]
+    pub diagnostics: Vec<ApiDiagnostic>,
+    #[serde(default)]
+    pub open_api_files: Vec<String>,
+    pub scan_duration_ms: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApiBlastRadiusResult {
+    pub endpoint_id: String,
+    #[serde(default)]
+    pub upstream_callers: Vec<ApiCallerRef>,
+    #[serde(default)]
+    pub downstream_services: Vec<String>,
+    #[serde(default)]
+    pub touched_tables: Vec<ApiTableAccess>,
+    #[serde(default)]
+    pub affected_ui_components: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApiEndpointDiff {
+    pub endpoint_id: String,
+    pub method: RouteMethod,
+    pub path: String,
+    pub status: String,
+    pub breaking: bool,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    #[serde(default)]
+    pub impacted_callers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApiDiffSummary {
+    pub added: u32,
+    pub removed: u32,
+    pub modified: u32,
+    pub breaking: u32,
+    pub non_breaking: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApiDiffResult {
+    pub base_ref: String,
+    #[serde(default)]
+    pub changes: Vec<ApiEndpointDiff>,
+    pub summary: ApiDiffSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApiScanParams {
+    pub root_path: String,
+    #[serde(default)]
+    pub include_hidden: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApiBlastRadiusParams {
+    pub root_path: String,
+    pub endpoint_id: String,
+    #[serde(default)]
+    pub include_hidden: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApiDiffParams {
+    pub root_path: String,
+    #[serde(default)]
+    pub base_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApiExportParams {
+    pub root_path: String,
+    pub format: String,
+    #[serde(default)]
+    pub endpoint_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApiExportResult {
+    pub format: String,
+    pub content: String,
+}
+
 /// JSON-RPC 2.0 request envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcRequest {
