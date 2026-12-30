@@ -4000,3 +4000,40 @@ body.mode-api #trace-bar {
   border-color: rgba(103, 232, 249, 0.35);
   background: rgba(103, 232, 249, 0.08);
 }
+
+.api-input {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--bg-deep);
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  padding: 6px 8px;
+  margin-bottom: 6px;
+}
+.api-body-box {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  min-height: 64px;
+}
+.api-send-btn {
+  border-color: rgba(56, 189, 248, 0.5) !important;
+  color: #38bdf8 !important;
+}
+.api-res-box {
+  margin: 6px 0 0;
+  padding: 8px;
+  border-radius: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  background: var(--bg-deep);
+  border: 1px solid var(--hairline);
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.api-res-box.ok  { border-color: rgba(74, 222, 128, 0.35); }
+.api-res-box.err { border-color: rgba(248, 113, 113, 0.35); }
