@@ -4,6 +4,7 @@ pub mod contracts;
 pub mod errors;
 pub mod mounts;
 pub mod outbound;
+pub mod protocols;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -25,6 +26,7 @@ use contracts::{build_schema_index, infer_contract_for_route};
 use errors::{caller_accessed_fields, caller_handles_errors, extract_status_emits};
 use mounts::{hops_for_path, join_mount_prefix, parse_proxy_configs, resolve_cross_file_mounts};
 use outbound::extract_outbound_deps;
+use protocols::extract_non_rest_endpoints;
 
 const MAX_READ_BYTES: u64 = 512 * 1024;
 
@@ -210,6 +212,16 @@ pub fn scan_api_catalog(
             outbound_deps: ep_outbound,
             hop_chain,
         });
+    }
+
+    // 5b. Extract non-REST endpoints (GraphQL, gRPC, tRPC, Next.js Server Actions)
+    for (rel, src) in &files_vec {
+        let scope = infer_service_scope(rel);
+        let mut extra = extract_non_rest_endpoints(rel, src, &scope);
+        for ep in &mut extra {
+            ep.touched_tables = find_touched_tables(&ep.file_path, graph, db_schema);
+        }
+        endpoints.extend(extra);
     }
 
     // 6. Unmatched / dangling client calls

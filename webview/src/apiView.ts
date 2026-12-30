@@ -17,7 +17,7 @@ export interface ApiViewCallbacks {
   onCopyText: (text: string, label: string) => void;
 }
 
-type ApiSubView = 'spine' | 'catalog' | 'auth' | 'versions';
+type ApiSubView = 'spine' | 'catalog' | 'auth' | 'versions' | 'async';
 type ApiFilter =
   | 'all'
   | 'dangling'
@@ -34,6 +34,20 @@ function fileBasename(p: string): string {
 
 function methodClass(method: string): string {
   return `api-method api-method-${method.toLowerCase()}`;
+}
+
+function protocolBadgeLabel(protocol: string): string | null {
+  switch (protocol) {
+    case 'graphql': return 'GQL';
+    case 'trpc': return 'tRPC';
+    case 'grpc': return 'gRPC';
+    case 'serverAction': return 'Action';
+    case 'websocket': return 'WS';
+    case 'sse': return 'SSE';
+    case 'webhook': return 'Hook';
+    case 'asyncQueue': return 'Queue';
+    default: return null;
+  }
 }
 
 function authBadgeLabel(level: string): string {
@@ -269,6 +283,7 @@ export class ApiView {
       ['catalog', 'Catalog'],
       ['auth', 'Auth Matrix'],
       ['versions', 'Versions'],
+      ['async', 'Async'],
     ] as const) {
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -381,6 +396,9 @@ export class ApiView {
         break;
       case 'versions':
         this.renderVersionsView();
+        break;
+      case 'async':
+        this.renderAsyncFlowsView();
         break;
     }
   }
@@ -532,7 +550,15 @@ export class ApiView {
       const auth = document.createElement('span');
       auth.className = `api-badge ${authBadgeClass(ep.auth.level)}`;
       auth.textContent = authBadgeLabel(ep.auth.level);
-      top.append(m, p, auth);
+      top.append(m);
+      const protoLabel = protocolBadgeLabel(ep.protocol);
+      if (protoLabel) {
+        const pb = document.createElement('span');
+        pb.className = 'api-badge api-badge-proto';
+        pb.textContent = protoLabel;
+        top.append(pb);
+      }
+      top.append(p, auth);
 
       const meta = document.createElement('div');
       meta.className = 'api-ep-meta';
@@ -663,6 +689,33 @@ export class ApiView {
       card.className = 'api-ep-card';
       card.innerHTML = `<div class="api-ep-top"><span class="api-badge api-auth-key">${v.version}</span><span class="api-ep-path">${v.endpointCount} endpoints</span></div>
         <div class="api-ep-meta">${v.callerCount} internal callers · ${v.deprecatedCount} deprecated</div>`;
+      wrap.appendChild(card);
+    }
+    this.content.appendChild(wrap);
+  }
+
+  private renderAsyncFlowsView(): void {
+    const wrap = document.createElement('div');
+    wrap.className = 'api-section-list';
+    const flows = this.catalog?.asyncFlows ?? [];
+    if (flows.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'api-empty';
+      empty.textContent = 'No async queue, pub/sub, WebSocket, or Celery event flows detected.';
+      wrap.appendChild(empty);
+      this.content.appendChild(wrap);
+      return;
+    }
+    const title = document.createElement('h3');
+    title.className = 'api-section-title';
+    title.textContent = `Async & Event Flows (${flows.length})`;
+    wrap.appendChild(title);
+    for (const f of flows) {
+      const card = document.createElement('div');
+      card.className = `api-ep-card ${f.consumerFile ? '' : 'api-card-warn'}`;
+      card.innerHTML = `<div class="api-ep-top"><span class="api-badge api-badge-proto">${f.kind}</span><span class="api-ep-path">${f.key}</span></div>
+        <div class="api-ep-meta">${fileBasename(f.producerFile)}:${f.producerLine} → ${f.consumerFile ? `${fileBasename(f.consumerFile)}:${f.consumerLine ?? 1}` : 'no consumer detected'}</div>`;
+      card.addEventListener('click', () => this.cb.onOpenSource(f.producerFile, f.producerLine));
       wrap.appendChild(card);
     }
     this.content.appendChild(wrap);

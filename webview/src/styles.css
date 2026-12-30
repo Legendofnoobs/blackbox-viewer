@@ -3994,3 +3994,9 @@ body.mode-api #trace-bar {
   margin-top: 2px;
   word-break: break-word;
 }
+
+.api-badge-proto {
+  color: #67e8f9;
+  border-color: rgba(103, 232, 249, 0.35);
+  background: rgba(103, 232, 249, 0.08);
+}
