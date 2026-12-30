@@ -2,6 +2,7 @@ pub mod analyzer;
 pub mod auth;
 pub mod contracts;
 pub mod errors;
+pub mod export;
 pub mod mounts;
 pub mod outbound;
 pub mod protocols;
@@ -22,6 +23,7 @@ use analyzer::{
     infer_protocol, infer_service_scope, is_deprecated_near, method_str,
 };
 use auth::extract_route_auth;
+pub use export::export_api_catalog;
 use contracts::{build_schema_index, infer_contract_for_route};
 use errors::{caller_accessed_fields, caller_handles_errors, extract_status_emits};
 use mounts::{hops_for_path, join_mount_prefix, parse_proxy_configs, resolve_cross_file_mounts};
