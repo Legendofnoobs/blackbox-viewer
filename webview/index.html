@@ -81,7 +81,7 @@
           </div>
           <span id="engine-dot" class="engine-dot dot-loading hidden" title="Connecting to Rust engine"></span>
         </div>
-        <select id="root-select" class="root-select hidden" aria-label="Workspace root" title="Switch workspace folder"></select>
+        <div id="root-select" class="hidden" aria-label="Workspace root" title="Switch workspace folder"></div>
         <div id="stack-anchor" class="popover-anchor hidden">
           <button
             id="btn-stack-popover"
@@ -175,41 +175,37 @@
               <button type="button" data-edge-mode="focus">Focus</button>
               <button type="button" data-edge-mode="off">Off</button>
             </div>
-            <input id="toggle-edges" type="checkbox" checked class="hidden" aria-hidden="true" />
-            <label class="switch-row">
+            <div id="toggle-edges" class="hidden" aria-hidden="true"></div>
+            <div class="switch-row">
               <span>Fold All Cards</span>
-              <input id="toggle-fold" type="checkbox" />
-            </label>
-            <label class="switch-row">
+              <button id="toggle-fold" type="button" role="switch" aria-checked="false" class="bb-switch"><span class="bb-switch-thumb" aria-hidden="true"></span></button>
+            </div>
+            <div class="switch-row">
               <span>Churn Heatmap</span>
-              <input id="toggle-heatmap" type="checkbox" />
-            </label>
-            <label class="switch-row">
+              <button id="toggle-heatmap" type="button" role="switch" aria-checked="false" class="bb-switch"><span class="bb-switch-thumb" aria-hidden="true"></span></button>
+            </div>
+            <div class="switch-row">
               <span>Hotspots Score</span>
-              <input id="toggle-hotspots" type="checkbox" />
-            </label>
-            <label class="switch-row">
+              <button id="toggle-hotspots" type="button" role="switch" aria-checked="false" class="bb-switch"><span class="bb-switch-thumb" aria-hidden="true"></span></button>
+            </div>
+            <div class="switch-row">
               <span>Agent Heatmap</span>
-              <input id="toggle-agent-heatmap" type="checkbox" />
-            </label>
-            <label class="switch-row">
+              <button id="toggle-agent-heatmap" type="button" role="switch" aria-checked="false" class="bb-switch"><span class="bb-switch-thumb" aria-hidden="true"></span></button>
+            </div>
+            <div class="switch-row">
               <span>PR / Diff Overlay</span>
-              <select id="pr-base-select" class="root-select">
-                <option value="">Off</option>
-                <option value="main">vs main</option>
-                <option value="HEAD">vs HEAD</option>
-              </select>
-            </label>
+              <div id="pr-base-select"></div>
+            </div>
             <div id="heatmap-legend" class="heatmap-legend hidden">
               <span class="leg-item"><span class="leg-dot" style="background:#38bdf8"></span>1–2</span>
               <span class="leg-item"><span class="leg-dot" style="background:#f59e0b"></span>3–5</span>
               <span class="leg-item"><span class="leg-dot" style="background:#ef4444"></span>6+</span>
               <span class="leg-label">commits (30d)</span>
             </div>
-            <label class="switch-row">
+            <div class="switch-row">
               <span id="hidden-toggle-label">Configs &amp; Tests</span>
-              <input id="toggle-hidden" type="checkbox" />
-            </label>
+              <button id="toggle-hidden" type="button" role="switch" aria-checked="false" class="bb-switch"><span class="bb-switch-thumb" aria-hidden="true"></span></button>
+            </div>
           </div>
 
           <div class="popover-sep"></div>
@@ -273,65 +269,49 @@
           <div class="prompt-title">Settings</div>
           <button id="settings-close" type="button" class="insp-close" aria-label="Close settings">×</button>
         </div>
-        <label class="switch-row">
+        <div class="switch-row">
           <span>Max zoom (<span id="max-zoom-val">3.5x</span>)</span>
-          <input id="setting-max-zoom" type="range" min="1.5" max="5" step="0.5" value="3.5" />
-        </label>
-        <label class="switch-row">
+          <div id="setting-max-zoom"></div>
+        </div>
+        <div class="switch-row">
           <span>Navigation</span>
-          <select id="setting-nav-mode" class="root-select">
-            <option value="auto">Auto</option>
-            <option value="trackpad">Trackpad</option>
-            <option value="mouse">Mouse</option>
-          </select>
-        </label>
-        <label class="switch-row">
+          <div id="setting-nav-mode"></div>
+        </div>
+        <div class="switch-row">
           <span>Theme</span>
-          <select id="setting-theme" class="root-select">
-            <option value="dark">Dark</option>
-            <option value="light">Light</option>
-            <option value="vscode">Match VS Code</option>
-          </select>
-        </label>
-        <label class="switch-row">
+          <div id="setting-theme"></div>
+        </div>
+        <div class="switch-row">
           <span>Symbol outlines (lenses)</span>
-          <input id="setting-lenses" type="checkbox" />
-        </label>
-        <label class="switch-row">
+          <button id="setting-lenses" type="button" role="switch" aria-checked="false" class="bb-switch"><span class="bb-switch-thumb" aria-hidden="true"></span></button>
+        </div>
+        <div class="switch-row">
           <span>Lines per node</span>
-          <select id="setting-line-limit" class="root-select">
-            <option value="all" selected>All lines</option>
-            <option value="30">30 lines</option>
-            <option value="60">60 lines</option>
-            <option value="100">100 lines</option>
-            <option value="150">150 lines</option>
-            <option value="250">250 lines</option>
-            <option value="custom">Custom…</option>
-          </select>
-        </label>
-        <label id="setting-line-limit-custom-row" class="switch-row hidden">
+          <div id="setting-line-limit"></div>
+        </div>
+        <div id="setting-line-limit-custom-row" class="switch-row hidden">
           <span>Custom line count</span>
-          <input id="setting-line-limit-custom" type="number" class="root-select setting-number" min="10" max="5000" step="10" value="60" />
-        </label>
+          <div id="setting-line-limit-custom"></div>
+        </div>
         <div id="setting-line-limit-hint" class="setting-hint hidden">
           Hold <kbd>Shift</kbd> + scroll on a node to scroll through hidden lines.
         </div>
-        <label class="switch-row">
+        <div class="switch-row">
           <span>Scroll card without Shift</span>
-          <input id="setting-card-scroll" type="checkbox" />
-        </label>
-        <label class="switch-row">
+          <button id="setting-card-scroll" type="button" role="switch" aria-checked="false" class="bb-switch"><span class="bb-switch-thumb" aria-hidden="true"></span></button>
+        </div>
+        <div class="switch-row">
           <span>Follow AI edits</span>
-          <input id="setting-follow-ai" type="checkbox" />
-        </label>
-        <label class="switch-row">
+          <button id="setting-follow-ai" type="button" role="switch" aria-checked="false" class="bb-switch"><span class="bb-switch-thumb" aria-hidden="true"></span></button>
+        </div>
+        <div class="switch-row">
           <span>Follow active editor</span>
-          <input id="setting-follow-editor" type="checkbox" />
-        </label>
-        <label class="switch-row">
+          <button id="setting-follow-editor" type="button" role="switch" aria-checked="false" class="bb-switch"><span class="bb-switch-thumb" aria-hidden="true"></span></button>
+        </div>
+        <div class="switch-row">
           <span>Show performance HUD</span>
-          <input id="setting-perf-hud" type="checkbox" />
-        </label>
+          <button id="setting-perf-hud" type="button" role="switch" aria-checked="false" class="bb-switch"><span class="bb-switch-thumb" aria-hidden="true"></span></button>
+        </div>
       </div>
     </div>
 
@@ -410,7 +390,7 @@
     <div id="replay-bar" class="trace-bar hidden" style="bottom:54px;">
       <span class="trace-summary">Replay</span>
       <button id="replay-prev" type="button" class="trace-close" title="Previous event">‹</button>
-      <input id="replay-slider" type="range" min="0" max="0" value="0" style="width:180px;" aria-label="Execution replay timeline" />
+      <div id="replay-slider" class="bb-slider bb-slider-replay" aria-label="Execution replay timeline"></div>
       <button id="replay-next" type="button" class="trace-close" title="Next event">›</button>
       <span id="replay-label" class="trace-step">0 events</span>
       <button id="replay-close" type="button" class="trace-close" title="Close replay scrubber">×</button>

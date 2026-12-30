@@ -132,7 +132,10 @@ const SPATIAL_CELL_SIZE = 1024;
 const MACRO_THRESHOLD = 0.42;
 const MICRO_THRESHOLD = 0.9;
 const PULSE_DURATION_MS = 4500;
-const CARD_RADIUS = 10;
+const RADIUS_SM = 4;
+const RADIUS_MD = 8;
+const RADIUS_LG = 12;
+const CARD_RADIUS = RADIUS_MD;
 const GUTTER_X = 38;
 const CODE_FONT = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
 
@@ -969,7 +972,7 @@ export class BlackboxCanvas {
         const depth = s.depth ?? 0;
         const fillAlpha = Math.min(0.68, 0.34 + depth * 0.08);
         const strokeColor = palette.sectionZoneStroke[Math.min(depth, palette.sectionZoneStroke.length - 1)];
-        g.roundRect(s.x, s.y, s.width, s.height, Math.max(8, 14 - depth * 2));
+        g.roundRect(s.x, s.y, s.width, s.height, RADIUS_LG);
         g.fill({ color: palette.sectionZoneFillNum, alpha: fillAlpha });
         g.stroke({ color: strokeColor, width: depth === 0 ? 1.5 : 1, pixelLine: true });
       } else {
@@ -993,7 +996,7 @@ export class BlackboxCanvas {
         const bx = s.x + s.width - btnSize - 14;
         const by = s.y + 10;
         const btn = new Graphics();
-        btn.roundRect(0, 0, btnSize, btnSize, 5);
+        btn.roundRect(0, 0, btnSize, btnSize, RADIUS_SM);
         btn.fill({ color: palette.sectionBtnFillNum, alpha: 0.92 });
         btn.stroke({ color: palette.sectionBtnStrokeNum, width: 1, pixelLine: true });
         btn.moveTo(6, btnSize / 2);
@@ -3006,7 +3009,7 @@ export class BlackboxCanvas {
     // Expand `+` hint badge on right
     const bx = width - 36;
     ctx.fillStyle = pal.cardBody;
-    roundRectPath(ctx, bx, 11, 22, 22, 5);
+    roundRectPath(ctx, bx, 11, 22, 22, RADIUS_SM);
     ctx.fill();
     ctx.strokeStyle = pal.hairlineStrong;
     ctx.stroke();
