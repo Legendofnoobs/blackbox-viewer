@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use bb_parser::{extract_call_sites, parse_source, ParsedFile};
+use bb_parser::{parse_source, parse_source_with_call_sites, ParsedFile};
 use bb_protocol::{
     BlastRadiusResult, BlastRadiusSummary, EdgeKind, ExplodeResult, FileCategory, GraphEdge,
     GraphNode, GraphResult, GraphStats, HttpEndpoint, Language, ScannedFile, SymbolEdge,
@@ -256,77 +256,17 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
         }
     }
 
-    // Architectural health: circular dependency detection via Tarjan SCC
-    // Build a runtime-only subgraph so TypeScript `import type` edges don't trigger false runtime cycles.
-    let mut runtime_graph: DiGraph<String, ()> = DiGraph::new();
-    let mut rt_indices: HashMap<String, NodeIndex> = HashMap::new();
-    for node in graph.node_weights() {
-        let idx = runtime_graph.add_node(node.file.relative_path.clone());
-        rt_indices.insert(node.file.relative_path.clone(), idx);
-    }
-    for edge in &edges {
-        if edge.is_type_only {
-            continue;
-        }
-        if let (Some(&s), Some(&t)) = (rt_indices.get(&edge.source), rt_indices.get(&edge.target)) {
-            runtime_graph.add_edge(s, t, ());
-        }
-    }
-
-    let mut scc_id_by_path: HashMap<String, usize> = HashMap::new();
-    for (scc_idx, scc) in tarjan_scc(&runtime_graph).into_iter().enumerate() {
-        if scc.len() > 1 {
-            for rt_idx in scc {
-                let p = runtime_graph[rt_idx].clone();
-                scc_id_by_path.insert(p.clone(), scc_idx);
-                if let Some(&g_idx) = node_indices.get(&p) {
-                    graph[g_idx].in_cycle = true;
-                }
-            }
-        }
-    }
-
-    for edge in &mut edges {
-        if !edge.is_type_only {
-            if let (Some(src_scc), Some(dst_scc)) = (
-                scc_id_by_path.get(&edge.source),
-                scc_id_by_path.get(&edge.target),
-            ) {
-                if src_scc == dst_scc {
-                    edge.is_cycle_edge = true;
-                }
-            }
-        }
-        // Detect backwards layering edges (e.g. Service -> Controller, Data -> UI)
-        if !edge.is_type_only {
-            if let (Some(&src_idx), Some(&dst_idx)) = (
-                node_indices.get(&edge.source),
-                node_indices.get(&edge.target),
-            ) {
-                if let (Some(src_rank), Some(dst_rank)) = (
-                    layer_rank(graph[src_idx].file.category),
-                    layer_rank(graph[dst_idx].file.category),
-                ) {
-                    if src_rank > dst_rank {
-                        edge.is_backwards_edge = true;
-                        graph[src_idx].backwards_count += 1;
-                    }
-                }
-            }
-        }
-    }
-
-    // Git status, 30-day commit churn, and temporal co-change coupling
+    // Git status, 30-day commit churn, and temporal co-change coupling in parallel (single git log)
     let git_prefix = read_git_prefix(&root_path);
-    let git_status_map = read_git_status(&root_path, &git_prefix);
-    let git_churn_map = read_git_churn(&root_path, &git_prefix);
-
     let direct_pairs: HashSet<(String, String)> = edges
         .iter()
         .filter(|e| e.kind != EdgeKind::Cochange)
         .map(|e| canonical_pair(&e.source, &e.target))
         .collect();
-    let cochange_edges = read_git_cochanges(&root_path, &git_prefix, &path_set, &direct_pairs);
+    let (git_status_map, (git_churn_map, cochange_edges)) = rayon::join(
+        || read_git_status(&root_path, &git_prefix),
+        || read_git_churn_and_cochanges(&root_path, &git_prefix, &path_set, &direct_pairs),
+    );
     let cochange_pairs = cochange_edges.len() as u32;
     edges.extend(cochange_edges);
 
@@ -336,7 +276,9 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
         weight.churn_count = git_churn_map.get(rel).copied().unwrap_or(0);
     }
 
-    let nodes: Vec<GraphNode> = graph.node_weights().cloned().collect();
+    // Move nodes out of DiGraph instead of cloning every preview_lines buffer
+    let (raw_nodes, _) = graph.into_nodes_edges();
+    let nodes: Vec<GraphNode> = raw_nodes.into_iter().map(|n| n.weight).collect();
     let stats = GraphStats {
         total_nodes: nodes.len() as u32,
         hidden_files: scan.stats.hidden_files,
@@ -357,6 +299,7 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
         stats,
         warnings: scan.warnings,
     };
+    // Single authoritative pass computes SCC cycles, backwards layering, rule violations, hotspots & health
     recompute_graph_metrics_with_rules(&mut result, &config.rules);
     Ok(result)
 }
@@ -766,26 +709,26 @@ fn matches_glob(pattern: &str, path: &str) -> bool {
 
 fn glob_match_dp(p: &[char], s: &[char]) -> bool {
     let (m, n) = (p.len(), s.len());
-    let mut dp = vec![vec![false; n + 1]; m + 1];
-    dp[0][0] = true;
-    for i in 1..=m {
-        if p[i - 1] == '*' {
-            dp[i][0] = dp[i - 1][0];
-        }
-    }
+    let mut prev = vec![false; n + 1];
+    let mut curr = vec![false; n + 1];
+    prev[0] = true;
     for i in 1..=m {
         let is_double_star = p[i - 1] == '*' && i >= 2 && p[i - 2] == '*';
+        curr[0] = p[i - 1] == '*' && prev[0];
         for j in 1..=n {
-            if is_double_star {
-                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+            curr[j] = if is_double_star {
+                prev[j] || curr[j - 1]
             } else if p[i - 1] == '*' {
-                dp[i][j] = dp[i - 1][j] || (s[j - 1] != '/' && dp[i][j - 1]);
+                prev[j] || (s[j - 1] != '/' && curr[j - 1])
             } else if p[i - 1] == '?' || p[i - 1] == s[j - 1] {
-                dp[i][j] = dp[i - 1][j - 1];
-            }
+                prev[j - 1]
+            } else {
+                false
+            };
         }
+        std::mem::swap(&mut prev, &mut curr);
     }
-    dp[m][n]
+    prev[n]
 }
 
 const MAX_TRACE_STEPS: usize = 16;
@@ -1162,45 +1105,19 @@ fn read_git_status(root: &Path, git_prefix: &str) -> HashMap<String, String> {
     map
 }
 
-fn read_git_churn(root: &Path, git_prefix: &str) -> HashMap<String, u32> {
-    let mut map = HashMap::new();
-    let Some(text) = run_git_with_timeout(
-        root,
-        &[
-            "-c",
-            "core.quotePath=false",
-            "log",
-            "--name-only",
-            "--since=30 days ago",
-            "--pretty=format:",
-        ],
-        Duration::from_secs(5),
-    ) else {
-        return map;
-    };
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(rel) = strip_git_prefix(trimmed, git_prefix) {
-            *map.entry(rel).or_insert(0) += 1;
-        }
-    }
-    map
-}
-
 const MAX_COCHANGE_COMMITS: usize = 250;
 const MAX_FILES_PER_COMMIT: usize = 20;
 const MIN_COCHANGE_COUNT: u32 = 2;
 const MAX_COCHANGE_EDGES: usize = 60;
 
-fn read_git_cochanges(
+/// Single `git log` pass extracting both 30-day per-file commit churn and temporal co-change pairs.
+fn read_git_churn_and_cochanges(
     root: &Path,
     git_prefix: &str,
     known_paths: &HashSet<String>,
     direct_pairs: &HashSet<(String, String)>,
-) -> Vec<GraphEdge> {
+) -> (HashMap<String, u32>, Vec<GraphEdge>) {
+    let mut churn_map: HashMap<String, u32> = HashMap::new();
     let Some(text) = run_git_with_timeout(
         root,
         &[
@@ -1213,23 +1130,29 @@ fn read_git_cochanges(
         ],
         Duration::from_secs(5),
     ) else {
-        return Vec::new();
+        return (churn_map, Vec::new());
     };
 
     let mut pair_counts: HashMap<(String, String), u32> = HashMap::new();
     let mut commits_seen = 0usize;
 
     for block in text.split("___BB_COMMIT___") {
-        if commits_seen >= MAX_COCHANGE_COMMITS {
-            break;
+        let mut files: Vec<String> = Vec::new();
+        for raw in block.lines() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(rel) = strip_git_prefix(trimmed, git_prefix) {
+                *churn_map.entry(rel.clone()).or_insert(0) += 1;
+                if commits_seen < MAX_COCHANGE_COMMITS && known_paths.contains(&rel) {
+                    files.push(rel);
+                }
+            }
         }
-        let mut files: Vec<String> = block
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .filter_map(|l| strip_git_prefix(l, git_prefix))
-            .filter(|rel| known_paths.contains(rel))
-            .collect();
+        if commits_seen >= MAX_COCHANGE_COMMITS {
+            continue;
+        }
         files.sort();
         files.dedup();
         if files.len() < 2 || files.len() > MAX_FILES_PER_COMMIT {
@@ -1254,7 +1177,7 @@ fn read_git_cochanges(
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     ranked.truncate(MAX_COCHANGE_EDGES);
 
-    ranked
+    let edges = ranked
         .into_iter()
         .map(|((source, target), count)| GraphEdge {
             source,
@@ -1269,7 +1192,8 @@ fn read_git_cochanges(
             is_rule_violation: false,
             rule_violation: None,
         })
-        .collect()
+        .collect();
+    (churn_map, edges)
 }
 
 /// Strips JSONC line (`//`) and block (`/* */`) comments plus trailing commas while preserving strings.
@@ -2083,8 +2007,7 @@ pub fn explode_file_symbols(root: &Path, file_path: &str) -> Result<ExplodeResul
 
     let source = read_text_capped(&full, MAX_LINE_COUNT_BYTES)
         .ok_or_else(|| GraphError::Io(file_path.to_string(), "File unreadable or exceeds size cap".to_string()))?;
-    let parsed = parse_source(&source, language, file_path).unwrap_or_default();
-    let call_sites = extract_call_sites(&source, language);
+    let (parsed, call_sites) = parse_source_with_call_sites(&source, language, file_path).unwrap_or_default();
 
     // Build lookup from symbol name to matching symbols inside this file
     let mut by_name: HashMap<&str, Vec<&bb_protocol::SymbolInfo>> = HashMap::new();
@@ -2148,11 +2071,19 @@ fn build_preview_lines(content: &str, max_lines: usize, max_chars: usize) -> Vec
         .lines()
         .take(max_lines)
         .map(|line| {
-            let expanded = line.replace('\t', "  ");
-            if expanded.chars().count() > max_chars {
-                expanded.chars().take(max_chars).collect()
+            let has_tab = line.as_bytes().contains(&b'\t');
+            if !has_tab && line.len() <= max_chars {
+                return line.to_string();
+            }
+            let expanded = if has_tab {
+                line.replace('\t', "  ")
             } else {
+                line.to_string()
+            };
+            if expanded.len() <= max_chars || expanded.chars().count() <= max_chars {
                 expanded
+            } else {
+                expanded.chars().take(max_chars).collect()
             }
         })
         .collect()
