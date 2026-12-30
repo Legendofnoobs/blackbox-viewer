@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
+use bb_api::{compute_api_blast_radius, scan_api_catalog};
 use bb_db::{
     compute_db_blast_radius, compute_git_schema_diff, export_db_schema, find_table_code_usages,
     get_db_timeline_step, scan_db_migration_timeline, scan_db_schema,
@@ -14,6 +15,7 @@ use bb_graph::{
     trace_blast_radius_from_graph, trace_request_from_graph, update_file_in_graph,
 };
 use bb_protocol::{
+    ApiBlastRadiusParams, ApiCatalogResult, ApiScanParams,
     DbBlastRadiusParams, DbCodeUsagesParams, DbDiffParams, DbExportParams, DbScanParams,
     DbSchemaResult, DbTimelineStepParams, ExplodeParams, FileMutationParams, GraphResult,
     JsonRpcRequest, JsonRpcResponse, PingResult, ScanParams, TraceParams,
@@ -94,6 +96,7 @@ fn ok_json<T: serde::Serialize>(id: serde_json::Value, value: &T) -> JsonRpcResp
 struct GraphCache {
     entries: HashMap<(String, bool), GraphResult>,
     db_entries: HashMap<String, DbSchemaResult>,
+    api_entries: HashMap<(String, bool), ApiCatalogResult>,
     order: VecDeque<(String, bool)>,
     generations: HashMap<String, u64>,
 }
@@ -103,6 +106,7 @@ impl GraphCache {
         Self {
             entries: HashMap::new(),
             db_entries: HashMap::new(),
+            api_entries: HashMap::new(),
             order: VecDeque::new(),
             generations: HashMap::new(),
         }
@@ -149,6 +153,7 @@ impl GraphCache {
     fn invalidate_root(&mut self, root_path: &str) {
         let canon = normalize_root_key(root_path);
         self.entries.retain(|(r, _), _| r != &canon);
+        self.api_entries.retain(|(r, _), _| r != &canon);
         self.order.retain(|(r, _)| r != &canon);
     }
 }
@@ -813,6 +818,103 @@ fn handle_line_with_cache(raw: &str, cache: &Arc<Mutex<GraphCache>>) -> Option<J
                     s
                 });
             let res = export_db_schema(&schema, &params.format);
+            ok_json(id, &res)
+        }
+        "api/getCatalog" => {
+            let params: ApiScanParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    return (!is_notification).then(|| {
+                        JsonRpcResponse::err(id, INVALID_PARAMS, format!("Invalid api/getCatalog params: {err}"))
+                    });
+                }
+            };
+            let gkey = GraphCache::canonical_key(&params.root_path, params.include_hidden);
+            if let Ok(c) = cache.lock() {
+                if let Some(hit) = c.api_entries.get(&gkey) {
+                    return (!is_notification).then(|| ok_json(id, hit));
+                }
+            }
+            let root_path = Path::new(&params.root_path);
+            let graph = match cache.lock().ok().and_then(|mut c| c.get(&gkey)) {
+                Some(g) => g,
+                None => match build_repository_graph(root_path, params.include_hidden) {
+                    Ok(g) => {
+                        if let Ok(mut c) = cache.lock() {
+                            c.insert(gkey.clone(), g.clone());
+                        }
+                        g
+                    }
+                    Err(err) => {
+                        return (!is_notification)
+                            .then(|| JsonRpcResponse::err(id, INTERNAL_ERROR, err.to_string()));
+                    }
+                },
+            };
+            let db_key = normalize_root_key(&params.root_path);
+            let db_schema = cache
+                .lock()
+                .ok()
+                .and_then(|c| c.db_entries.get(&db_key).cloned())
+                .unwrap_or_else(|| {
+                    let s = scan_db_schema(root_path);
+                    if let Ok(mut c) = cache.lock() {
+                        c.db_entries.insert(db_key.clone(), s.clone());
+                    }
+                    s
+                });
+            let result = scan_api_catalog(root_path, &graph, &db_schema);
+            if let Ok(mut c) = cache.lock() {
+                if c.api_entries.len() >= MAX_CACHE_ENTRIES {
+                    c.api_entries.clear();
+                }
+                c.api_entries.insert(gkey, result.clone());
+            }
+            ok_json(id, &result)
+        }
+        "api/blastRadius" => {
+            let params: ApiBlastRadiusParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(err) => {
+                    return (!is_notification).then(|| {
+                        JsonRpcResponse::err(id, INVALID_PARAMS, format!("Invalid api/blastRadius params: {err}"))
+                    });
+                }
+            };
+            let gkey = GraphCache::canonical_key(&params.root_path, params.include_hidden);
+            let root_path = Path::new(&params.root_path);
+            let graph = match cache.lock().ok().and_then(|mut c| c.get(&gkey)) {
+                Some(g) => g,
+                None => match build_repository_graph(root_path, params.include_hidden) {
+                    Ok(g) => {
+                        if let Ok(mut c) = cache.lock() {
+                            c.insert(gkey.clone(), g.clone());
+                        }
+                        g
+                    }
+                    Err(err) => {
+                        return (!is_notification)
+                            .then(|| JsonRpcResponse::err(id, INTERNAL_ERROR, err.to_string()));
+                    }
+                },
+            };
+            let catalog = match cache.lock().ok().and_then(|c| c.api_entries.get(&gkey).cloned()) {
+                Some(cat) => cat,
+                None => {
+                    let db_key = normalize_root_key(&params.root_path);
+                    let db_schema = cache
+                        .lock()
+                        .ok()
+                        .and_then(|c| c.db_entries.get(&db_key).cloned())
+                        .unwrap_or_else(|| scan_db_schema(root_path));
+                    let cat = scan_api_catalog(root_path, &graph, &db_schema);
+                    if let Ok(mut c) = cache.lock() {
+                        c.api_entries.insert(gkey.clone(), cat.clone());
+                    }
+                    cat
+                }
+            };
+            let res = compute_api_blast_radius(&catalog, &graph, &params.endpoint_id);
             ok_json(id, &res)
         }
         "repo/scan" => {

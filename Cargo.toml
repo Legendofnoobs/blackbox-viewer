@@ -7,6 +7,7 @@ members = [
     "engine/crates/bb-routes",
     "engine/crates/bb-graph",
     "engine/crates/bb-db",
+    "engine/crates/bb-api",
     "engine/crates/bb-server",
 ]
 
@@ -36,6 +37,7 @@ bb-parser = { path = "engine/crates/bb-parser" }
 bb-routes = { path = "engine/crates/bb-routes" }
 bb-graph = { path = "engine/crates/bb-graph" }
 bb-db = { path = "engine/crates/bb-db" }
+bb-api = { path = "engine/crates/bb-api" }
 
 [profile.release]
 lto = true

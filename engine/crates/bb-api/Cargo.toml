@@ -1,0 +1,12 @@
+[package]
+name = "bb-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bb-protocol.workspace = true
+bb-routes.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
