@@ -2268,7 +2268,28 @@ export class BlackboxCanvas {
     if (!this.layout) {
       return;
     }
-    const node = this.layout.nodeByPath.get(relativePath);
+    let node = this.layout.nodeByPath.get(relativePath);
+    if (!node && this.collapsedFolders.size > 0) {
+      // Auto-expand any collapsed folder/group containing this file while keeping the current layout mode
+      let expanded = false;
+      for (const folder of Array.from(this.collapsedFolders)) {
+        if (relativePath === folder || relativePath.startsWith(`${folder}/`)) {
+          this.collapsedFolders.delete(folder);
+          expanded = true;
+        }
+      }
+      if (expanded && this.rawNodes.length > 0) {
+        this.layout = computeGraphLayout(
+          this.rawNodes,
+          this.rawEdges,
+          this.layoutMode,
+          this.collapsedFolders,
+          this.currentFoldState()
+        );
+        this.renderScene();
+        node = this.layout.nodeByPath.get(relativePath);
+      }
+    }
     if (!node) {
       return;
     }
