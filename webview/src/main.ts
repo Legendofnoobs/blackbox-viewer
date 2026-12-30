@@ -1920,6 +1920,9 @@ const apiView = new ApiView(apiViewContainer, {
   onDiffSnapshot: (req) => {
     vscode.postMessage({ type: 'api:diffSnapshot', ...req });
   },
+  onExport: (format) => {
+    vscode.postMessage({ type: 'api:export', format });
+  },
   onCopyText: (text, label) => {
     void navigator.clipboard.writeText(text).then(
       () => showToast(`Copied ${label} to clipboard`, 'info', 2200),

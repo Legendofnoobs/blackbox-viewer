@@ -39,6 +39,7 @@ export interface ApiViewCallbacks {
     durationMs: number;
     body: string;
   }) => void;
+  onExport: (format: 'openapi-json' | 'openapi-yaml' | 'http' | 'curl' | 'mermaid') => void;
   onCopyText: (text: string, label: string) => void;
 }
 
@@ -421,6 +422,22 @@ export class ApiView {
     rescanBtn.textContent = 'Rescan';
     rescanBtn.addEventListener('click', () => this.cb.onRescan());
     this.toolbar.appendChild(rescanBtn);
+
+    if (this.catalog) {
+      for (const [fmt, label] of [
+        ['openapi-json', 'OpenAPI'],
+        ['http', '.http'],
+        ['mermaid', 'Mermaid'],
+      ] as const) {
+        const eb = document.createElement('button');
+        eb.type = 'button';
+        eb.className = 'erd-tool-btn';
+        eb.textContent = label;
+        eb.title = `Export API catalog as ${label}`;
+        eb.addEventListener('click', () => this.cb.onExport(fmt));
+        this.toolbar.appendChild(eb);
+      }
+    }
   }
 
   private renderContent(): void {
