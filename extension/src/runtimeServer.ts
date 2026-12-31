@@ -227,18 +227,16 @@ export class RuntimeTelemetryServer implements vscode.Disposable {
               const parsed = JSON.parse(body || '{}');
               const urlPath = (req.url ?? '').split('?')[0];
               if (urlPath.startsWith('/v1/traces')) {
-                const events = parseOtlpTraces(parsed);
-                for (const ev of events) {
+                const { requests, agentEvents, dbQueries } = parseOtlpAll(parsed);
+                for (const ev of requests) {
                   this.pushReplay(ev);
                   this.enqueueEvent(ev);
                 }
-                const agentEvents = parseOtlpAgentEvents(parsed);
                 for (const aev of agentEvents) {
                   this.pushReplay(aev);
                   this.onAgentEvent?.(aev);
                 }
-                const dbEvents = parseOtlpDbQueries(parsed);
-                for (const dev of dbEvents) {
+                for (const dev of dbQueries) {
                   this.handleDbQueryEvent(dev);
                 }
               } else if (urlPath.startsWith('/db-event')) {
@@ -353,8 +351,14 @@ function parseSimpleEvent(obj: Record<string, unknown>): RuntimeRequestEvent | n
   };
 }
 
-export function parseOtlpTraces(obj: Record<string, unknown>): RuntimeRequestEvent[] {
-  const results: RuntimeRequestEvent[] = [];
+export function parseOtlpAll(obj: Record<string, unknown>): {
+  requests: RuntimeRequestEvent[];
+  dbQueries: DbQueryEvent[];
+  agentEvents: AgentActivityEvent[];
+} {
+  const requests: RuntimeRequestEvent[] = [];
+  const dbQueries: DbQueryEvent[] = [];
+  const agentEvents: AgentActivityEvent[] = [];
   const resourceSpans = Array.isArray(obj.resourceSpans) ? obj.resourceSpans : [];
   for (const rs of resourceSpans) {
     const scopeSpans = Array.isArray(rs?.scopeSpans) ? rs.scopeSpans : [];
@@ -373,26 +377,68 @@ export function parseOtlpTraces(obj: Record<string, unknown>): RuntimeRequestEve
             }
           }
         }
-        // Prefer route template (`http.route`) over concrete URL (`http.target` / `url.path`)
-        const pathStr = attrs.get('http.route') ?? attrs.get('http.target') ?? attrs.get('url.path');
-        if (!pathStr) {
-          continue;
-        }
+        const now = Date.now();
         const startNs = finiteNumber(span?.startTimeUnixNano, 0);
         const endNs = finiteNumber(span?.endTimeUnixNano, 0);
         const durationMs = endNs > startNs ? Math.round((endNs - startNs) / 1e6) : 0;
-        results.push({
-          method: (attrs.get('http.method') ?? attrs.get('http.request.method') ?? 'GET').toUpperCase(),
-          path: pathStr,
-          normalizedPath: normalizePath(pathStr),
-          status: finiteNumber(attrs.get('http.status_code') ?? attrs.get('http.response.status_code'), 200),
-          durationMs,
-          timestamp: Date.now(),
-        });
+
+        // 1. HTTP request span
+        const pathStr = attrs.get('http.route') ?? attrs.get('http.target') ?? attrs.get('url.path');
+        if (pathStr) {
+          requests.push({
+            method: (attrs.get('http.method') ?? attrs.get('http.request.method') ?? 'GET').toUpperCase(),
+            path: pathStr,
+            normalizedPath: normalizePath(pathStr),
+            status: finiteNumber(attrs.get('http.status_code') ?? attrs.get('http.response.status_code'), 200),
+            durationMs,
+            timestamp: now,
+          });
+        }
+
+        // 2. Database query span
+        const statement = attrs.get('db.statement') ?? attrs.get('db.query.text');
+        const table =
+          attrs.get('db.sql.table') ??
+          attrs.get('db.collection.name') ??
+          (statement ? extractSqlTable(statement) : null);
+        if (table && (attrs.has('db.system') || statement)) {
+          dbQueries.push({
+            table,
+            operation: classifySqlOperation(attrs.get('db.operation') ?? statement ?? 'SELECT'),
+            durationMs,
+            statement,
+            traceId: typeof span?.traceId === 'string' ? span.traceId : undefined,
+            route: attrs.get('http.route'),
+            timestamp: now,
+          });
+        }
+
+        // 3. Agent activity span
+        const filePath =
+          attrs.get('blackbox.file') ??
+          attrs.get('code.filepath') ??
+          attrs.get('file.path') ??
+          attrs.get('tool.file');
+        if (filePath) {
+          const normalized = filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+          const actionRaw = attrs.get('blackbox.action') ?? attrs.get('tool.name') ?? '';
+          const spanName = typeof span?.name === 'string' ? span.name : undefined;
+          agentEvents.push({
+            filePath: normalized,
+            action: classifyAgentAction(actionRaw, spanName),
+            isRuleFile: RULE_FILE_RE.test(normalized),
+            spanName,
+            timestamp: now,
+          });
+        }
       }
     }
   }
-  return results;
+  return { requests, dbQueries, agentEvents };
+}
+
+export function parseOtlpTraces(obj: Record<string, unknown>): RuntimeRequestEvent[] {
+  return parseOtlpAll(obj).requests;
 }
 
 function classifySqlOperation(opOrStmt: string): DbQueryEvent['operation'] {
@@ -430,47 +476,7 @@ function parseSimpleDbQuery(obj: Record<string, unknown>): DbQueryEvent | null {
 }
 
 export function parseOtlpDbQueries(obj: Record<string, unknown>): DbQueryEvent[] {
-  const results: DbQueryEvent[] = [];
-  const resourceSpans = Array.isArray(obj.resourceSpans) ? obj.resourceSpans : [];
-  for (const rs of resourceSpans) {
-    const scopeSpans = Array.isArray(rs?.scopeSpans) ? rs.scopeSpans : [];
-    for (const ss of scopeSpans) {
-      const spans = Array.isArray(ss?.spans) ? ss.spans : [];
-      for (const span of spans) {
-        const attrs = new Map<string, string>();
-        if (Array.isArray(span?.attributes)) {
-          for (const attr of span.attributes) {
-            const val =
-              attr?.value?.stringValue ??
-              attr?.value?.intValue ??
-              attr?.value?.doubleValue;
-            if (attr?.key && val !== undefined) {
-              attrs.set(String(attr.key), String(val));
-            }
-          }
-        }
-        const statement = attrs.get('db.statement') ?? attrs.get('db.query.text');
-        const table = attrs.get('db.sql.table') ?? attrs.get('db.collection.name') ?? (statement ? extractSqlTable(statement) : null);
-        if (!table || (!attrs.has('db.system') && !statement)) {
-          continue;
-        }
-        const startNs = finiteNumber(span?.startTimeUnixNano, 0);
-        const endNs = finiteNumber(span?.endTimeUnixNano, 0);
-        const durationMs = endNs > startNs ? Math.round((endNs - startNs) / 1e6) : 0;
-        const operation = classifySqlOperation(attrs.get('db.operation') ?? statement ?? 'SELECT');
-        results.push({
-          table,
-          operation,
-          durationMs,
-          statement,
-          traceId: typeof span?.traceId === 'string' ? span.traceId : undefined,
-          route: attrs.get('http.route'),
-          timestamp: Date.now(),
-        });
-      }
-    }
-  }
-  return results;
+  return parseOtlpAll(obj).dbQueries;
 }
 
 function classifyAgentAction(rawAction: string, spanName?: string): 'read' | 'edit' | 'retry' {
@@ -506,45 +512,5 @@ function parseSimpleAgentEvent(obj: Record<string, unknown>): AgentActivityEvent
 }
 
 export function parseOtlpAgentEvents(obj: Record<string, unknown>): AgentActivityEvent[] {
-  const results: AgentActivityEvent[] = [];
-  const resourceSpans = Array.isArray(obj.resourceSpans) ? obj.resourceSpans : [];
-  for (const rs of resourceSpans) {
-    const scopeSpans = Array.isArray(rs?.scopeSpans) ? rs.scopeSpans : [];
-    for (const ss of scopeSpans) {
-      const spans = Array.isArray(ss?.spans) ? ss.spans : [];
-      for (const span of spans) {
-        const attrs = new Map<string, string>();
-        if (Array.isArray(span?.attributes)) {
-          for (const attr of span.attributes) {
-            const val =
-              attr?.value?.stringValue ??
-              attr?.value?.intValue ??
-              attr?.value?.doubleValue;
-            if (attr?.key && val !== undefined) {
-              attrs.set(String(attr.key), String(val));
-            }
-          }
-        }
-        const filePath =
-          attrs.get('blackbox.file') ??
-          attrs.get('code.filepath') ??
-          attrs.get('file.path') ??
-          attrs.get('tool.file');
-        if (!filePath) {
-          continue;
-        }
-        const normalized = filePath.replace(/\\/g, '/').replace(/^\.\//, '');
-        const actionRaw = attrs.get('blackbox.action') ?? attrs.get('tool.name') ?? '';
-        const spanName = typeof span?.name === 'string' ? span.name : undefined;
-        results.push({
-          filePath: normalized,
-          action: classifyAgentAction(actionRaw, spanName),
-          isRuleFile: RULE_FILE_RE.test(normalized),
-          spanName,
-          timestamp: Date.now(),
-        });
-      }
-    }
-  }
-  return results;
+  return parseOtlpAll(obj).agentEvents;
 }

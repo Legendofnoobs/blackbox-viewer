@@ -189,7 +189,7 @@ export class BlackboxCanvas {
   private routeCallTargets = new Set<string>();
   private neighborsByPath = new Map<string, Set<string>>();
   private edgesByPath = new Map<string, GraphEdge[]>();
-  private spatialGrid = new Map<string, NodeView[]>();
+  private spatialGrid = new Map<number, NodeView[]>();
   private visibleNodeViews: NodeView[] = [];
   private lastHighlightedPaths = new Set<string>();
   private totalDetailVramBytes = 0;
@@ -646,7 +646,7 @@ export class BlackboxCanvas {
       const y1 = Math.floor((n.y + n.height) / SPATIAL_CELL_SIZE);
       for (let gx = x0; gx <= x1; gx++) {
         for (let gy = y0; gy <= y1; gy++) {
-          const key = `${gx},${gy}`;
+          const key = (gx + 32768) * 65536 + (gy + 32768);
           let bucket = this.spatialGrid.get(key);
           if (!bucket) {
             bucket = [];
@@ -3103,7 +3103,7 @@ export class BlackboxCanvas {
     let needsAsyncBake = false;
     for (let gx = gx0; gx <= gx1; gx++) {
       for (let gy = gy0; gy <= gy1; gy++) {
-        const bucket = this.spatialGrid.get(`${gx},${gy}`);
+        const bucket = this.spatialGrid.get((gx + 32768) * 65536 + (gy + 32768));
         if (!bucket) {
           continue;
         }
