@@ -231,7 +231,7 @@ export class ErdView {
     btnOut.type = 'button';
     btnOut.textContent = '−';
     btnOut.title = 'Zoom out';
-    btnOut.addEventListener('click', () => this.zoomBy(0.84));
+    btnOut.addEventListener('click', () => this.zoomBy(0.85));
     this.zoomLabel = document.createElement('button');
     this.zoomLabel.type = 'button';
     this.zoomLabel.className = 'zoom-btn';
@@ -242,7 +242,7 @@ export class ErdView {
     btnIn.type = 'button';
     btnIn.textContent = '+';
     btnIn.title = 'Zoom in';
-    btnIn.addEventListener('click', () => this.zoomBy(1.19));
+    btnIn.addEventListener('click', () => this.zoomBy(1.18));
     zoomGroup.append(btnOut, this.zoomLabel, btnIn);
 
     const btnFit = document.createElement('button');
@@ -647,7 +647,9 @@ export class ErdView {
       (e) => {
         e.preventDefault();
         if (e.ctrlKey || e.metaKey) {
-          this.zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.008));
+          const clampedDelta = Math.max(-100, Math.min(100, e.deltaY));
+          const sensitivity = e.ctrlKey ? 0.006 : 0.0018;
+          this.zoomAt(e.clientX, e.clientY, Math.exp(-clampedDelta * sensitivity));
         } else {
           const deltaX = e.deltaMode === 1 ? e.deltaX * 16 : e.deltaX;
           const deltaY = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
@@ -2241,7 +2243,7 @@ export class ErdView {
   }
 
   private zoomAt(screenX: number, screenY: number, factor: number): void {
-    const next = Math.max(0.25, Math.min(2.5, this.targetZoom * factor));
+    const next = Math.max(0.08, Math.min(3.5, this.targetZoom * factor));
     const ratio = next / this.targetZoom;
     this.animateTo(screenX - (screenX - this.targetCamX) * ratio, screenY - (screenY - this.targetCamY) * ratio, next);
   }

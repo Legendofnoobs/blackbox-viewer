@@ -122,6 +122,8 @@ interface NodePos {
   y: number;
 }
 
+const MIN_ZOOM = 0.08;
+const MAX_ZOOM = 3.5;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const CALLER_W = 228;
 const GROUP_W = 336;
@@ -458,7 +460,7 @@ export class ApiView {
     btnOut.type = 'button';
     btnOut.textContent = '−';
     btnOut.title = 'Zoom out (-)';
-    btnOut.addEventListener('click', () => this.zoomBy(0.84));
+    btnOut.addEventListener('click', () => this.zoomBy(0.85));
     this.zoomLabel = document.createElement('button');
     this.zoomLabel.type = 'button';
     this.zoomLabel.className = 'zoom-btn';
@@ -469,7 +471,7 @@ export class ApiView {
     btnIn.type = 'button';
     btnIn.textContent = '+';
     btnIn.title = 'Zoom in (+)';
-    btnIn.addEventListener('click', () => this.zoomBy(1.19));
+    btnIn.addEventListener('click', () => this.zoomBy(1.18));
     zoomGroup.append(btnOut, this.zoomLabel, btnIn);
 
     const btnFit = document.createElement('button');
@@ -1080,7 +1082,9 @@ export class ApiView {
         const mx = e.clientX - rect.left;
         const my = e.clientY - rect.top;
         if (e.ctrlKey || e.metaKey) {
-          this.zoomAt(mx, my, e.deltaY < 0 ? 1.12 : 0.89);
+          const clampedDelta = Math.max(-100, Math.min(100, e.deltaY));
+          const sensitivity = e.ctrlKey ? 0.006 : 0.0018;
+          this.zoomAt(mx, my, Math.exp(-clampedDelta * sensitivity));
         } else {
           this.camX -= e.deltaX;
           this.camY -= e.deltaY;
@@ -1244,7 +1248,7 @@ export class ApiView {
   }
 
   private zoomAt(screenX: number, screenY: number, factor: number): void {
-    const nextZoom = Math.min(2.2, Math.max(0.32, this.zoom * factor));
+    const nextZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, this.zoom * factor));
     const worldX = (screenX - this.camX) / this.zoom;
     const worldY = (screenY - this.camY) / this.zoom;
     this.zoom = nextZoom;
@@ -1274,7 +1278,7 @@ export class ApiView {
 
     const contentW = Math.max(300, this.worldBounds.maxX - this.worldBounds.minX);
     const contentH = Math.max(200, this.worldBounds.maxY - this.worldBounds.minY);
-    const z = Math.min(1.08, Math.max(0.38, Math.min(availW / contentW, availH / contentH)));
+    const z = Math.min(1.08, Math.max(MIN_ZOOM, Math.min(availW / contentW, availH / contentH)));
     const cx = 24 + (availW - contentW * z) / 2 - this.worldBounds.minX * z;
     const cy = 96 + Math.max(0, (availH - contentH * z) / 2) - this.worldBounds.minY * z;
 
@@ -1344,7 +1348,10 @@ export class ApiView {
   }
 
   private applyCameraImmediate(): void {
-    this.world.style.transform = `translate3d(${this.camX}px, ${this.camY}px, 0) scale(${this.zoom})`;
+    const x = Math.round(this.camX);
+    const y = Math.round(this.camY);
+    const z = Math.round(this.zoom * 1000) / 1000;
+    this.world.style.transform = `translate(${x}px, ${y}px) scale(${z})`;
     this.zoomLabel.textContent = `${Math.round(this.zoom * 100)}%`;
     this.scheduleMinimapRender();
   }
@@ -1891,7 +1898,7 @@ export class ApiView {
         const dPill = document.createElement('button');
         dPill.type = 'button';
         dPill.className = `erd-health-pill warn ${this.activeFilter === 'dangling' ? 'active' : ''}`;
-        dPill.textContent = `⚠ ${this.catalog.unmatchedCalls.length} dangling`;
+        dPill.textContent = `${this.catalog.unmatchedCalls.length} dangling`;
         dPill.title = 'Client calls with no matching backend route — click to inspect';
         dPill.addEventListener('click', () => {
           this.activeFilter = this.activeFilter === 'dangling' ? 'all' : 'dangling';
@@ -2289,15 +2296,14 @@ export class ApiView {
         else if (this.activeLens === 'pii') card.classList.add('lens-muted');
 
         card.innerHTML = `
-          <div class="api-node-top">
+          <div class="api-node-header">
             <span class="api-node-kind kind-caller">UI</span>
             <span class="api-node-title" title="${escapeHtml(c.file)}">${escapeHtml(fileBasename(c.file))}</span>
-            <button type="button" class="api-node-jump" title="Open in Code View">Code ↗</button>
+            <button type="button" class="api-node-jump" title="Open in Code View">Open</button>
           </div>
-          <div class="api-node-sub">${escapeHtml(c.file)}</div>
-          <div class="api-node-foot">
-            <span>${c.endpointIds.size} ep${c.endpointIds.size === 1 ? '' : 's'}</span>
-            ${c.unhandledErrors > 0 ? `<span class="api-warn-txt">${c.unhandledErrors} unhandled</span>` : ''}
+          <div class="api-node-body">
+            <span class="api-node-sub">${escapeHtml(c.file)}</span>
+            <span class="api-node-meta">${c.endpointIds.size} ep${c.unhandledErrors > 0 ? ` · <span class="api-warn-txt">${c.unhandledErrors} uncaught</span>` : ''}</span>
           </div>
         `;
         card.setAttribute('tabindex', '0');
@@ -2355,15 +2361,15 @@ export class ApiView {
 
         const opsText = Array.from(db.ops).slice(0, 3).join(' · ') || 'ACCESS';
         card.innerHTML = `
-          <div class="api-node-top">
+          <div class="api-node-header">
             <span class="api-node-kind kind-db">DB</span>
             <span class="api-node-title">${escapeHtml(db.table)}</span>
             ${db.hasPii ? '<span class="api-pii-tag">PII</span>' : ''}
-            <button type="button" class="api-node-jump" title="Open in DB View">ERD ↗</button>
+            <button type="button" class="api-node-jump" title="Open in DB View">ERD</button>
           </div>
-          <div class="api-node-foot">
-            <span>${opsText}</span>
-            <span>${db.endpointIds.size} ep${db.endpointIds.size === 1 ? '' : 's'}</span>
+          <div class="api-node-body">
+            <span class="api-node-sub">${opsText}</span>
+            <span class="api-node-meta">${db.endpointIds.size} ep</span>
           </div>
         `;
         card.setAttribute('tabindex', '0');
@@ -2398,15 +2404,14 @@ export class ApiView {
         if (this.activeLens === 'pii') card.classList.add('lens-muted');
 
         card.innerHTML = `
-          <div class="api-node-top">
+          <div class="api-node-header">
             <span class="api-node-kind kind-ext">EXT</span>
             <span class="api-node-title">${escapeHtml(ext.dep.provider)}</span>
-            <button type="button" class="api-node-jump" title="Open source">Src ↗</button>
+            <button type="button" class="api-node-jump" title="Open source">Src</button>
           </div>
-          <div class="api-node-sub">${escapeHtml(ext.dep.baseUrl)}</div>
-          <div class="api-node-foot">
-            <span>${ext.dep.hasTimeout ? 'timeout ✓' : 'no timeout ⚠'}</span>
-            <span>${ext.endpointIds.size} ep${ext.endpointIds.size === 1 ? '' : 's'}</span>
+          <div class="api-node-body">
+            <span class="api-node-sub">${escapeHtml(ext.dep.baseUrl)}</span>
+            <span class="api-node-meta">${ext.dep.hasTimeout ? 'timeout' : '<span class="api-warn-txt">no timeout</span>'} · ${ext.endpointIds.size} ep</span>
           </div>
         `;
         card.setAttribute('tabindex', '0');
@@ -2447,17 +2452,21 @@ export class ApiView {
 
       const hit = document.createElementNS(SVG_NS, 'path');
       hit.classList.add('api-edge-hit');
+      const positionTooltip = (e: PointerEvent) => {
+        const tw = this.edgeTooltip.offsetWidth || 320;
+        const th = this.edgeTooltip.offsetHeight || 28;
+        const left = Math.max(8, Math.min(e.clientX + 12, window.innerWidth - tw - 12));
+        const top = Math.max(52, Math.min(e.clientY - th - 10, window.innerHeight - th - 12));
+        this.edgeTooltip.style.left = `${left}px`;
+        this.edgeTooltip.style.top = `${top}px`;
+      };
       hit.addEventListener('pointerenter', (e) => {
         path.classList.add('hover-hot');
         this.edgeTooltip.textContent = meta.tooltip;
-        this.edgeTooltip.style.left = `${Math.min(e.clientX + 12, window.innerWidth - 320)}px`;
-        this.edgeTooltip.style.top = `${Math.max(54, e.clientY - 30)}px`;
         this.edgeTooltip.classList.remove('hidden');
+        positionTooltip(e);
       });
-      hit.addEventListener('pointermove', (e) => {
-        this.edgeTooltip.style.left = `${Math.min(e.clientX + 12, window.innerWidth - 320)}px`;
-        this.edgeTooltip.style.top = `${Math.max(54, e.clientY - 30)}px`;
-      });
+      hit.addEventListener('pointermove', positionTooltip);
       hit.addEventListener('pointerleave', () => {
         path.classList.remove('hover-hot');
         this.edgeTooltip.classList.add('hidden');
@@ -2530,7 +2539,7 @@ export class ApiView {
           destKind: 'ext',
           destKey: tKey,
           endpointId: ep.id,
-          tooltip: `${ep.method} ${ep.rawPath} → ${dep.provider} (${dep.hasTimeout ? 'timeout ✓' : 'no timeout ⚠'})`,
+          tooltip: `${ep.method} ${ep.rawPath} → ${dep.provider} (${dep.hasTimeout ? 'timeout set' : 'no timeout'})`,
         });
       }
     }
@@ -2557,7 +2566,7 @@ export class ApiView {
       if (batch) {
         const dot = document.createElement('span');
         dot.className = `api-smoke-dot ${batch.ok ? 'ok' : 'err'}`;
-        dot.textContent = batch.ok ? '✓' : '×';
+        dot.textContent = batch.ok ? 'OK' : 'ERR';
         dot.setAttribute('aria-label', `Smoke test ${batch.ok ? 'passed' : 'failed'}: ${batch.status}`);
         dot.title = `Smoke test: ${batch.status} (${batch.ms}ms)`;
         right.appendChild(dot);
@@ -2576,14 +2585,14 @@ export class ApiView {
         if (this.apiNotes[epId]) {
           const n = document.createElement('span');
           n.className = 'api-row-ico';
-          n.textContent = '✎';
+          n.textContent = 'note';
           n.title = 'Has architectural note';
           right.appendChild(n);
         }
         if (this.savedSnapshotIds.has(epId)) {
           const s = document.createElement('span');
           s.className = 'api-row-ico snap';
-          s.textContent = '◈';
+          s.textContent = 'snap';
           s.title = 'Has saved golden snapshot';
           right.appendChild(s);
         }
@@ -2771,14 +2780,14 @@ export class ApiView {
       const prod = document.createElement('div');
       prod.className = 'api-node-card api-node-caller';
       prod.style.cssText = `left:${callerX}px;top:${y}px;width:${CALLER_W}px`;
-      prod.innerHTML = `<div class="api-node-top"><span class="api-node-kind kind-caller">PUB</span><span class="api-node-title">${escapeHtml(fileBasename(f.producerFile))}</span></div><div class="api-node-sub">${escapeHtml(f.producerFile)}:${f.producerLine}</div>`;
+      prod.innerHTML = `<div class="api-node-header"><span class="api-node-kind kind-caller">PUB</span><span class="api-node-title">${escapeHtml(fileBasename(f.producerFile))}</span></div><div class="api-node-body"><span class="api-node-sub">${escapeHtml(f.producerFile)}:${f.producerLine}</span></div>`;
       prod.addEventListener('click', () => this.cb.onOpenSource(f.producerFile, f.producerLine));
       this.cardsLayer.appendChild(prod);
 
       const mid = document.createElement('div');
       mid.className = `api-node-card ${f.consumerFile ? '' : 'node-warn'}`;
       mid.style.cssText = `left:${midX}px;top:${y}px;width:${GROUP_W}px`;
-      mid.innerHTML = `<div class="api-node-top"><span class="api-badge api-badge-proto">${escapeHtml(f.kind)}</span><span class="api-node-title">${escapeHtml(f.key)}</span></div><div class="api-node-foot"><span>${f.touchedTables.length > 0 ? `DB: ${escapeHtml(f.touchedTables.join(', '))}` : 'Async channel'}</span></div>`;
+      mid.innerHTML = `<div class="api-node-header"><span class="api-badge api-badge-proto">${escapeHtml(f.kind)}</span><span class="api-node-title">${escapeHtml(f.key)}</span></div><div class="api-node-body"><span class="api-node-sub">${f.touchedTables.length > 0 ? `DB: ${escapeHtml(f.touchedTables.join(', '))}` : 'Async channel'}</span></div>`;
       mid.addEventListener('click', () => this.cb.onOpenSource(f.producerFile, f.producerLine));
       this.cardsLayer.appendChild(mid);
 
@@ -2786,8 +2795,8 @@ export class ApiView {
       cons.className = `api-node-card ${f.consumerFile ? 'api-node-db' : 'node-warn'}`;
       cons.style.cssText = `left:${targetX}px;top:${y}px;width:${TARGET_W}px`;
       cons.innerHTML = f.consumerFile
-        ? `<div class="api-node-top"><span class="api-node-kind kind-db">SUB</span><span class="api-node-title">${escapeHtml(fileBasename(f.consumerFile))}</span></div><div class="api-node-sub">${escapeHtml(f.consumerFile)}:${f.consumerLine ?? 1}</div>`
-        : `<div class="api-node-top"><span class="api-node-kind kind-ext">⚠</span><span class="api-node-title">No consumer detected</span></div>`;
+        ? `<div class="api-node-header"><span class="api-node-kind kind-db">SUB</span><span class="api-node-title">${escapeHtml(fileBasename(f.consumerFile))}</span></div><div class="api-node-body"><span class="api-node-sub">${escapeHtml(f.consumerFile)}:${f.consumerLine ?? 1}</span></div>`
+        : `<div class="api-node-header"><span class="api-node-kind kind-ext">None</span><span class="api-node-title">No consumer detected</span></div><div class="api-node-body"><span class="api-node-sub">Unconsumed channel</span></div>`;
       if (f.consumerFile) cons.addEventListener('click', () => this.cb.onOpenSource(f.consumerFile!, f.consumerLine ?? 1));
       this.cardsLayer.appendChild(cons);
 
@@ -2948,7 +2957,7 @@ export class ApiView {
           <span class="api-badge api-badge-ext">${escapeHtml(d.provider)}</span>
           <span class="api-ep-path">${escapeHtml(`${d.method} ${d.baseUrl}${d.path}`)}</span>
         </div>
-        <div class="api-ep-meta">${escapeHtml(fileBasename(d.filePath))}:${d.line} · ${d.hasTimeout ? 'timeout ✓' : 'no timeout ⚠'} · ${d.hasRetry ? 'retry ✓' : 'no retry'} · ${d.hasErrorHandling ? 'error handled ✓' : 'unhandled'}</div>
+        <div class="api-ep-meta">${escapeHtml(fileBasename(d.filePath))}:${d.line} · ${d.hasTimeout ? 'timeout set' : 'no timeout'} · ${d.hasRetry ? 'retry set' : 'no retry'} · ${d.hasErrorHandling ? 'error handled' : 'unhandled'}</div>
       `;
       card.addEventListener('click', () => this.cb.onOpenSource(d.filePath, d.line));
       wrap.appendChild(card);
@@ -3078,7 +3087,7 @@ export class ApiView {
         const chip = document.createElement('button');
         chip.type = 'button';
         chip.className = `api-pipe-chip ${c.handlesErrors ? '' : 'chip-warn'}`;
-        chip.textContent = `${fileBasename(c.filePath)}:${c.line}${c.handlesErrors ? '' : ' ⚠'}`;
+        chip.textContent = `${fileBasename(c.filePath)}:${c.line}${c.handlesErrors ? '' : ' (no catch)'}`;
         if (c.accessedFields.length > 0) {
           chip.title = `Reads fields: ${c.accessedFields.join(', ')}`;
         }
@@ -3095,8 +3104,8 @@ export class ApiView {
     sAuth.innerHTML = `
       <div class="api-pipe-head"><span class="api-pipe-dot dot-auth"></span><span>Auth &amp; Middleware</span><span class="api-badge ${authBadgeClass(ep.auth.level)}">${authBadgeLabel(ep.auth.level)}</span></div>
       <div class="api-pipe-pills">
-        <span class="api-mini-pill ${ep.auth.validated ? 'ok' : ''}">${ep.auth.validated ? 'Validated ✓' : 'Unvalidated'}</span>
-        <span class="api-mini-pill ${ep.auth.rateLimited ? 'ok' : ''}">${ep.auth.rateLimited ? 'Rate Limited ✓' : 'No Rate Limit'}</span>
+        <span class="api-mini-pill ${ep.auth.validated ? 'ok' : ''}">${ep.auth.validated ? 'Validated' : 'Unvalidated'}</span>
+        <span class="api-mini-pill ${ep.auth.rateLimited ? 'ok' : ''}">${ep.auth.rateLimited ? 'Rate limited' : 'No rate limit'}</span>
         ${ep.auth.roles.map((r) => `<span class="api-mini-pill role">Role: ${escapeHtml(r)}</span>`).join('')}
         ${ep.auth.middlewares.map((m) => `<span class="api-mini-pill mw">${escapeHtml(m)}</span>`).join('')}
       </div>
@@ -3151,7 +3160,7 @@ export class ApiView {
         const chip = document.createElement('button');
         chip.type = 'button';
         chip.className = `api-pipe-chip chip-ext ${dep.hasTimeout ? '' : 'chip-warn'}`;
-        chip.textContent = `${dep.provider}${dep.hasTimeout ? '' : ' ⚠'}`;
+        chip.textContent = `${dep.provider}${dep.hasTimeout ? '' : ' (no timeout)'}`;
         chip.addEventListener('click', () => this.cb.onOpenSource(dep.filePath, dep.line));
         list.appendChild(chip);
       }
@@ -3540,7 +3549,7 @@ export class ApiView {
           const dBadge = document.createElement('div');
           dBadge.className = `api-drift-box ${drift.length === 0 ? 'ok' : 'warn'}`;
           dBadge.textContent = drift.length === 0
-            ? 'Contract check: matches static response schema ✓'
+            ? 'Contract check: matches static response schema'
             : `Contract drift: ${drift.slice(0, 5).map((d) => `${d.path} (${d.kind})`).join(', ')}`;
           envSec.appendChild(dBadge);
         }
