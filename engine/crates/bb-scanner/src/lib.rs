@@ -1,9 +1,11 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use bb_protocol::{FileCategory, FileVisibility, Language, ScanResult, ScanStats, ScannedFile};
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -156,26 +158,33 @@ pub fn scan_repository(root: &Path, include_hidden: bool) -> Result<ScanResult, 
     if let Some(w) = config_warning {
         warnings.push(w);
     }
-    let extra_exclude_dirs: Vec<String> = config
+    let extra_exclude_dirs: HashSet<String> = config
         .exclude_dirs
         .iter()
         .map(|s| s.to_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
-    let extra_exclude_files: Vec<String> = config
+    let extra_exclude_files: HashSet<String> = config
         .exclude_files
         .iter()
         .map(|s| s.to_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
-    let hide_patterns: Vec<String> = config
-        .hide_patterns
-        .iter()
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let hide_patterns: Arc<Vec<String>> = Arc::new(
+        config
+            .hide_patterns
+            .iter()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect(),
+    );
 
-    let walker = WalkBuilder::new(&canonical_root)
+    let shared_acc: Arc<Mutex<(Vec<ScannedFile>, u32, u32, u32)>> =
+        Arc::new(Mutex::new((Vec::new(), 0, 0, 0)));
+    let canonical_root_arc = Arc::new(canonical_root.clone());
+
+    let mut builder = WalkBuilder::new(&canonical_root);
+    builder
         .hidden(false)
         .require_git(false)
         .git_ignore(true)
@@ -188,75 +197,108 @@ pub fn scan_repository(root: &Path, include_hidden: bool) -> Result<ScanResult, 
             let file_name = entry.file_name().to_string_lossy().to_lowercase();
             if entry.file_type().is_some_and(|ft| ft.is_dir()) {
                 return !EXCLUDED_DIRS.contains(&file_name.as_str())
-                    && !extra_exclude_dirs.iter().any(|d| d == &file_name);
+                    && !extra_exclude_dirs.contains(&file_name);
             }
             !EXCLUDED_FILES.contains(&file_name.as_str())
-                && !extra_exclude_files.iter().any(|f| f == &file_name)
-        })
-        .build();
-
-    let mut files = Vec::new();
-    let mut shown_files: u32 = 0;
-    let mut hidden_files: u32 = 0;
-    let mut total_lines: u32 = 0;
-
-    for result in walker.flatten() {
-        // Do not follow symlinks that could escape the workspace root
-        if !result.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
-        }
-        let path = result.path();
-
-        let rel = match path.strip_prefix(&canonical_root) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-
-        let relative_path = to_posix_string(rel);
-        let name = rel
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let directory = rel.parent().map(to_posix_string).unwrap_or_default();
-
-        let size_bytes = result.metadata().map(|m| m.len()).unwrap_or(0);
-        let language = detect_language(&name);
-        let rel_lower = relative_path.to_lowercase();
-        let (base_category, base_visibility) = classify_file(&relative_path, &name, language);
-        let (category, visibility) = if hide_patterns.iter().any(|p| rel_lower.contains(p)) {
-            // Preserve the file's real architectural category when hidden via .blackboxrc.json
-            (base_category, FileVisibility::HiddenByDefault)
-        } else {
-            (base_category, base_visibility)
-        };
-
-        match visibility {
-            FileVisibility::Shown => shown_files += 1,
-            FileVisibility::HiddenByDefault => hidden_files += 1,
-        }
-
-        if !include_hidden && visibility == FileVisibility::HiddenByDefault {
-            continue;
-        }
-
-        let line_count = if size_bytes <= MAX_LINE_COUNT_BYTES && is_text_language(language) {
-            count_lines(path)
-        } else {
-            0
-        };
-        total_lines += line_count;
-
-        files.push(ScannedFile {
-            relative_path,
-            name,
-            directory,
-            size_bytes,
-            line_count,
-            language,
-            category,
-            visibility,
+                && !extra_exclude_files.contains(&file_name)
         });
+
+    struct ThreadAcc {
+        shared: Arc<Mutex<(Vec<ScannedFile>, u32, u32, u32)>>,
+        files: Vec<ScannedFile>,
+        shown: u32,
+        hidden: u32,
+        lines: u32,
     }
+    impl Drop for ThreadAcc {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = self.shared.lock() {
+                guard.0.append(&mut self.files);
+                guard.1 += self.shown;
+                guard.2 += self.hidden;
+                guard.3 += self.lines;
+            }
+        }
+    }
+
+    builder.build_parallel().run(|| {
+        let mut local = ThreadAcc {
+            shared: Arc::clone(&shared_acc),
+            files: Vec::new(),
+            shown: 0,
+            hidden: 0,
+            lines: 0,
+        };
+        let root_ref = Arc::clone(&canonical_root_arc);
+        let hide_ref = Arc::clone(&hide_patterns);
+
+        Box::new(move |result| {
+            let entry = match result {
+                Ok(e) => e,
+                Err(_) => return WalkState::Continue,
+            };
+            // Do not follow symlinks that could escape the workspace root
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                return WalkState::Continue;
+            }
+            let path = entry.path();
+            let rel = match path.strip_prefix(root_ref.as_path()) {
+                Ok(p) => p,
+                Err(_) => return WalkState::Continue,
+            };
+
+            let relative_path = to_posix_string(rel);
+            let name = rel
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let directory = rel.parent().map(to_posix_string).unwrap_or_default();
+
+            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let language = detect_language(&name);
+            let rel_lower = relative_path.to_lowercase();
+            let (base_category, base_visibility) = classify_file(&relative_path, &name, language);
+            let (category, visibility) = if hide_ref.iter().any(|p| rel_lower.contains(p)) {
+                // Preserve the file's real architectural category when hidden via .blackboxrc.json
+                (base_category, FileVisibility::HiddenByDefault)
+            } else {
+                (base_category, base_visibility)
+            };
+
+            match visibility {
+                FileVisibility::Shown => local.shown += 1,
+                FileVisibility::HiddenByDefault => local.hidden += 1,
+            }
+
+            if !include_hidden && visibility == FileVisibility::HiddenByDefault {
+                return WalkState::Continue;
+            }
+
+            let line_count = if size_bytes <= MAX_LINE_COUNT_BYTES && is_text_language(language) {
+                count_lines(path)
+            } else {
+                0
+            };
+            local.lines += line_count;
+
+            local.files.push(ScannedFile {
+                relative_path,
+                name,
+                directory,
+                size_bytes,
+                line_count,
+                language,
+                category,
+                visibility,
+            });
+            WalkState::Continue
+        })
+    });
+
+    let (mut files, shown_files, hidden_files, total_lines) = shared_acc
+        .lock()
+        .map(|mut g| (std::mem::take(&mut g.0), g.1, g.2, g.3))
+        .unwrap_or_default();
 
     files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
 
