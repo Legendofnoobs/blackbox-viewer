@@ -131,18 +131,32 @@ export class CanvasMinimap {
       cctx.scale(dpr, dpr);
       cctx.clearRect(0, 0, w, h);
 
-      // Draw subtle folder zone boundaries in Groups view so spatial hierarchy reads on the minimap
-      if (state.layout.mode === 'groups') {
+      // Draw subtle zone boundaries in Groups and Auto views so spatial hierarchy reads on the minimap
+      if (state.layout.mode === 'groups' || state.layout.mode === 'auto') {
         for (const s of state.layout.sections) {
           if (s.style !== 'zone') continue;
           const sx = offsetX + (s.x - minX) * scale;
           const sy = offsetY + (s.y - minY) * scale;
           const sw = Math.max(2, s.width * scale);
           const sh = Math.max(2, s.height * scale);
-          cctx.strokeStyle = pTheme.mode === 'dark' ? 'rgba(255, 255, 255, 0.14)' : 'rgba(24, 24, 27, 0.16)';
+          if (s.variant === 'orphans') {
+            cctx.setLineDash([2, 2]);
+            cctx.strokeStyle = pTheme.mode === 'dark' ? 'rgba(255, 255, 255, 0.1)' : 'rgba(24, 24, 27, 0.12)';
+          } else {
+            cctx.setLineDash([]);
+            cctx.strokeStyle =
+              s.variant === 'island'
+                ? pTheme.mode === 'dark'
+                  ? 'rgba(56, 189, 248, 0.24)'
+                  : 'rgba(14, 116, 144, 0.24)'
+                : pTheme.mode === 'dark'
+                  ? 'rgba(255, 255, 255, 0.14)'
+                  : 'rgba(24, 24, 27, 0.16)';
+          }
           cctx.lineWidth = (s.depth ?? 0) === 0 ? 1 : 0.6;
           cctx.strokeRect(sx, sy, sw, sh);
         }
+        cctx.setLineDash([]);
       }
 
       for (const node of state.layout.nodes) {
