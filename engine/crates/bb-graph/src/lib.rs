@@ -390,8 +390,12 @@ pub fn update_file_in_graph(
         graph.routes.extend(route_info.backend_routes.clone());
     }
 
-    // Remove old edges originating from this file and re-resolve its imports + route calls
+    // Remove old import & route edges originating from this file and re-resolve them;
+    // preserve undirected Cochange edges and recompute framework detections from routes.
     graph.edges.retain(|e| {
+        if e.kind == EdgeKind::Cochange {
+            return true;
+        }
         !(e.source == scanned.relative_path
             || (e.kind == EdgeKind::RouteCall && e.target == scanned.relative_path))
     });
@@ -491,6 +495,7 @@ pub fn update_file_in_graph(
         }
     }
 
+    bb_scanner::merge_route_frameworks(&mut graph.frameworks, &graph.routes);
     recompute_graph_metrics(graph);
     Ok(())
 }
@@ -702,13 +707,22 @@ fn check_rule_violation(source: &str, target: &str, rules: &[ArchitectureRule]) 
     None
 }
 
-/// Simple case-insensitive glob matcher supporting `**`, `*`, and `?` on POSIX paths.
+/// Simple case-insensitive glob matcher supporting `**`, `/**/` zero-directory semantics, `*`, and `?` on POSIX paths.
 fn matches_glob(pattern: &str, path: &str) -> bool {
     let p = pattern.replace('\\', "/").to_lowercase();
     let s = path.replace('\\', "/").to_lowercase();
-    let p_chars: Vec<char> = p.chars().collect();
     let s_chars: Vec<char> = s.chars().collect();
-    glob_match_dp(&p_chars, &s_chars)
+    if glob_match_dp(&p.chars().collect::<Vec<char>>(), &s_chars) {
+        return true;
+    }
+    // Support standard `/**/` matching zero directories (e.g. `src/**/*.ts` matches `src/index.ts`)
+    if p.contains("/**/") {
+        let collapsed = p.replace("/**/", "/");
+        if glob_match_dp(&collapsed.chars().collect::<Vec<char>>(), &s_chars) {
+            return true;
+        }
+    }
+    false
 }
 
 fn glob_match_dp(p: &[char], s: &[char]) -> bool {
@@ -757,6 +771,10 @@ pub fn trace_request_from_graph(graph: &GraphResult, from_path: &str) -> TraceRe
 
     let mut outgoing: HashMap<String, Vec<&GraphEdge>> = HashMap::new();
     for edge in &graph.edges {
+        // Cochange edges are undirected historical git correlations, not runtime dependencies
+        if edge.kind == EdgeKind::Cochange {
+            continue;
+        }
         outgoing.entry(edge.source.clone()).or_default().push(edge);
     }
     // Prioritize RouteCall edges first so full-stack traces bridge straight across HTTP boundaries
@@ -842,7 +860,6 @@ fn find_route_for_edge<'a>(
                 && format!("{:?}", r.method).eq_ignore_ascii_case(method_str)
         })
         .or_else(|| graph.routes.iter().find(|r| r.file_path == file_path && r.raw_path == raw_path))
-        .or_else(|| graph.routes.iter().find(|r| r.file_path == file_path))
 }
 
 /// Traces upstream reverse dependencies ("Blast Radius") from `target_path`.
@@ -864,11 +881,18 @@ pub fn trace_blast_radius_from_graph(graph: &GraphResult, target_path: &str) -> 
 
     let mut incoming: HashMap<String, Vec<&GraphEdge>> = HashMap::new();
     for edge in &graph.edges {
+        // Cochange edges are undirected historical git correlations, not runtime dependencies
+        if edge.kind == EdgeKind::Cochange {
+            continue;
+        }
         incoming.entry(edge.target.clone()).or_default().push(edge);
     }
 
     let mut steps: Vec<TraceStep> = Vec::new();
     let mut visited: HashSet<String> = HashSet::new();
+    // Track expanded (router_path, child_path) pairs so shared routers can still
+    // trace callers for additional controllers that reach them later.
+    let mut expanded_router_children: HashSet<(String, Option<String>)> = HashSet::new();
     let mut queue: VecDeque<(String, Option<&GraphEdge>, Option<String>)> = VecDeque::new();
     let mut summary = BlastRadiusSummary::default();
     let mut total_reachable: u32 = 0;
@@ -878,36 +902,40 @@ pub fn trace_blast_radius_from_graph(graph: &GraphResult, target_path: &str) -> 
         queue.push_back((target_path.to_string(), None, None));
     }
 
+    let mut counted: HashSet<String> = HashSet::new();
     while let Some((current, via_edge, from_child)) = queue.pop_front() {
         let Some(node) = node_map.get(&current) else {
             continue;
         };
-        total_reachable += 1;
 
-        if current != target_path {
-            summary.total_files += 1;
-            match node.file.category {
-                FileCategory::UiComponent | FileCategory::PageOrEntry => summary.ui_components += 1,
-                FileCategory::ApiClient => summary.api_clients += 1,
-                FileCategory::RouteOrRouter => summary.routes += 1,
-                _ => {}
+        if counted.insert(current.clone()) {
+            total_reachable += 1;
+
+            if current != target_path {
+                summary.total_files += 1;
+                match node.file.category {
+                    FileCategory::UiComponent | FileCategory::PageOrEntry => summary.ui_components += 1,
+                    FileCategory::ApiClient => summary.api_clients += 1,
+                    FileCategory::RouteOrRouter => summary.routes += 1,
+                    _ => {}
+                }
             }
-        }
 
-        if steps.len() < MAX_BLAST_STEPS {
-            let (detail, line, edge_kind) = if let Some(edge) = via_edge {
-                (edge.label.clone(), edge.line, Some(edge.kind))
-            } else {
-                ("target".to_string(), 1, None)
-            };
+            if steps.len() < MAX_BLAST_STEPS {
+                let (detail, line, edge_kind) = if let Some(edge) = via_edge {
+                    (edge.label.clone(), edge.line, Some(edge.kind))
+                } else {
+                    ("target".to_string(), 1, None)
+                };
 
-            steps.push(TraceStep {
-                file_path: current.clone(),
-                role: node.file.category,
-                detail,
-                line,
-                edge_kind,
-            });
+                steps.push(TraceStep {
+                    file_path: current.clone(),
+                    role: node.file.category,
+                    detail,
+                    line,
+                    edge_kind,
+                });
+            }
         }
 
         // Filter shared-router RouteCall fan-in by matching handler names against the child controller's symbols
@@ -953,7 +981,16 @@ pub fn trace_blast_radius_from_graph(graph: &GraphResult, target_path: &str) -> 
                         }
                     }
                 }
-                if visited.insert(edge.source.clone()) {
+                let src_is_router = node_map
+                    .get(&edge.source)
+                    .is_some_and(|n| n.file.category == FileCategory::RouteOrRouter);
+                if src_is_router {
+                    let key = (edge.source.clone(), Some(current.clone()));
+                    if expanded_router_children.insert(key) {
+                        visited.insert(edge.source.clone());
+                        queue.push_back((edge.source.clone(), Some(edge), Some(current.clone())));
+                    }
+                } else if visited.insert(edge.source.clone()) {
                     queue.push_back((edge.source.clone(), Some(edge), Some(current.clone())));
                 }
             }
@@ -1378,6 +1415,8 @@ fn load_ts_configs(root: &Path) -> Vec<TsConfigAlias> {
     discover_ts_config_dirs(root, root, 0, &mut dirs);
     dirs.sort();
     dirs.dedup();
+    // Sort longest (most specific) config directories first so nested tsconfig.json takes precedence
+    dirs.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
 
     let mut configs = Vec::new();
     for rel in dirs {
@@ -1595,11 +1634,11 @@ fn resolve_js_ts_import(
         return probe_js_candidates(&normalized, known);
     }
 
-    // Check tsconfig paths & baseUrl aliases
+    // Check tsconfig paths & baseUrl aliases (path-boundary safe, deepest config first)
     for cfg in ts_configs {
         if !cfg.dir.is_empty()
-            && !file.directory.starts_with(&cfg.dir)
             && file.directory != cfg.dir
+            && !file.directory.starts_with(&format!("{}/", cfg.dir))
         {
             continue;
         }
@@ -1794,18 +1833,23 @@ fn resolve_rust_import(
         return None;
     }
 
-    if let Some(super_path) = spec.strip_prefix("super::") {
-        let first_seg = super_path.split("::").next().unwrap_or("");
+    if let Some(mut rest) = spec.strip_prefix("super::") {
+        // In Rust 2018+ layout (`src/foo.rs` + `src/foo/bar.rs`), `super::` from `bar.rs`
+        // points to `src/foo/` (its own directory). Only `mod.rs` pops an extra directory.
+        let mut cur_dir = file.directory.as_str();
+        if file.name == "mod.rs" {
+            cur_dir = cur_dir.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        }
+        while let Some(next_rest) = rest.strip_prefix("super::") {
+            cur_dir = cur_dir.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+            rest = next_rest;
+        }
+        let first_seg = rest.split("::").next().unwrap_or("");
         if !first_seg.is_empty() {
-            let parent_dir = file
-                .directory
-                .rsplit_once('/')
-                .map(|(p, _)| p)
-                .unwrap_or("");
-            let prefix = if parent_dir.is_empty() {
+            let prefix = if cur_dir.is_empty() {
                 String::new()
             } else {
-                format!("{parent_dir}/")
+                format!("{cur_dir}/")
             };
             for cand in [
                 format!("{prefix}{first_seg}.rs"),
@@ -2032,7 +2076,7 @@ pub fn explode_file_symbols(root: &Path, file_path: &str) -> Result<ExplodeResul
         let caller = parsed
             .symbols
             .iter()
-            .filter(|s| line_no > s.start_line && line_no <= s.end_line)
+            .filter(|s| line_no >= s.start_line && line_no <= s.end_line)
             .min_by_key(|s| s.end_line.saturating_sub(s.start_line));
         let Some(sym) = caller else {
             continue;
