@@ -10,10 +10,12 @@ A **VS Code extension powered by a native Rust core engine** that turns any repo
   - `bb-parser`: Parallel Tree-sitter AST parser for TypeScript/TSX, JavaScript/JSX, Python, and Rust
   - `bb-routes`: Cross-boundary HTTP route extractor (Express/Fastify, NestJS, Next.js App Router, FastAPI, Flask, Django, Axum, Actix) & client call matcher (`fetch`, `axios`, `requests`/`httpx`, `reqwest`)
   - `bb-graph`: Import graph resolver (`tsconfig.json`/JSONC, `Cargo.toml` crate names, workspace packages), Tarjan SCC cycle detection, backwards layering analysis, git status/churn, request tracing, blast radius, and incremental single-file updates
+  - `bb-db`: Multi-dialect SQL & ORM schema parser (SQL, Prisma, Drizzle, Mongoose, TypeORM, SQLAlchemy, Django, Diesel, GORM, Sequelize, ActiveRecord), migration timeline, linting, PII detection, code usages, blast radius, git schema diff, and exports
+  - `bb-api`: API catalog scanner, cross-file mount & proxy resolution, GraphQL/tRPC/Server Actions/WS/SSE protocol support, auth/status/contract inference, outbound deps, blast radius, and OpenAPI/HTTP/Mermaid/cURL exports
   - `bb-server`: Bounded stdio JSON-RPC 2.0 daemon + headless `check` CLI
 - `extension/` — Thin VS Code Extension Host bridge (TypeScript)
-  - Document sync, diagnostics bridge, LSP references bridge, git diff viewer, workspace metadata store (`.blackbox/workspace.json`), opt-in localhost Runtime/OTLP listener, and opt-in localhost MCP server
-- `webview/` — Custom PixiJS v8 WebGL infinite canvas UI with lazy-loaded CodeMirror 6 Quick Peek editor
+  - Document sync, diagnostics bridge, LSP references bridge, git diff viewer, workspace metadata store (`.blackbox/workspace.json`), live DB introspection (Postgres/SQLite), API runner & response snapshot diffing, opt-in localhost Runtime/OTLP listener, and opt-in localhost MCP server
+- `webview/` — Custom PixiJS v8 WebGL infinite canvas UI with Code, ERD, and API views plus lazy-loaded CodeMirror 6 Quick Peek editor
 
 ## Quick Start
 
