@@ -182,6 +182,9 @@ pub fn scan_repository(root: &Path, include_hidden: bool) -> Result<ScanResult, 
         .git_global(true)
         .git_exclude(true)
         .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
             let file_name = entry.file_name().to_string_lossy().to_lowercase();
             if entry.file_type().is_some_and(|ft| ft.is_dir()) {
                 return !EXCLUDED_DIRS.contains(&file_name.as_str())
@@ -283,9 +286,14 @@ pub fn scan_single_file(
         normalize_canonical_path(fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
     let rel = Path::new(relative_path);
     if rel.is_absolute()
-        || rel
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
     {
         return None;
     }
@@ -451,6 +459,9 @@ fn classify_file(relative_path: &str, name: &str, language: Language) -> (FileCa
 
     // Non-code assets
     if matches!(language, Language::Other | Language::Css) {
+        if name_lower.ends_with(".prisma") {
+            return (FileCategory::DataOrSchema, FileVisibility::Shown);
+        }
         return (FileCategory::Asset, FileVisibility::HiddenByDefault);
     }
 
@@ -557,11 +568,7 @@ fn classify_source_role(rel_lower: &str, name_lower: &str, language: Language) -
                 || name_lower.starts_with("error.")
                 || name_lower.starts_with("not-found.")
                 || name_lower.starts_with("template."));
-        if in_dir(rel_lower, "pages")
-            || is_next_entry
-            || name_lower.starts_with("page.")
-            || name_lower.starts_with("layout.")
-        {
+        if in_dir(rel_lower, "pages") || is_next_entry {
             return FileCategory::PageOrEntry;
         }
         return FileCategory::UiComponent;
