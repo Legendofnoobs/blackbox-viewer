@@ -1,4 +1,6 @@
 src/**
 tsconfig.json
 **/*.map
+dist/*.test.cjs
+webview-dist/*.test.cjs
 .DS_Store
