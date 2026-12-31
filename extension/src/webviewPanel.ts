@@ -10,9 +10,8 @@ import { resolveSymbolLinks } from './lspBridge';
 import { BlackboxMcpServer } from './mcpServer';
 import { getChangedFilesAgainstBase, getDiffForRef, listRecentCommits } from './gitDiff';
 import { writeProjectIndex } from './projectIndex';
-import { isDbSchemaFile, scanDbMigrationTimeline, scanDbSchema, type DbSchemaResult } from './dbSchema';
-import { computeGitSchemaDiff } from './dbDiff';
-import { computeDbBlastRadius, findTableCodeUsages } from './dbCodeBridge';
+import type { DbSchemaResult } from '../../engine/crates/bb-protocol/bindings/DbSchemaResult';
+import { isDbSchemaFile } from './dbUtils';
 import { introspectLiveDb, previewLiveTableRows } from './dbLiveClient';
 import {
   diffAgainstSnapshot,
@@ -546,9 +545,12 @@ export class BlackboxWebviewPanel {
         try {
           const steps = await this.engine.getDbTimeline(this.currentRoot);
           this.postMessage({ type: 'db:timelineResult', payload: steps });
-        } catch {
-          const steps = scanDbMigrationTimeline(this.currentRoot);
-          this.postMessage({ type: 'db:timelineResult', payload: steps });
+        } catch (err) {
+          this.output.appendLine(`[Blackbox] db/getTimeline failed: ${String(err)}`);
+          this.postMessage({
+            type: 'engine:error',
+            payload: { message: `DB timeline failed: ${String(err)}` },
+          });
         }
         break;
       }
@@ -567,10 +569,12 @@ export class BlackboxWebviewPanel {
         try {
           const diff = await this.engine.diffDbSchema(this.currentRoot, baseRef);
           this.postMessage({ type: 'db:diffResult', payload: diff });
-        } catch {
-          const schema = this.lastDbSchema ?? scanDbSchema(this.currentRoot);
-          const diff = await computeGitSchemaDiff(this.currentRoot, schema, baseRef);
-          this.postMessage({ type: 'db:diffResult', payload: diff });
+        } catch (err) {
+          this.output.appendLine(`[Blackbox] db/diff failed: ${String(err)}`);
+          this.postMessage({
+            type: 'engine:error',
+            payload: { message: `DB schema diff failed: ${String(err)}` },
+          });
         }
         break;
       }
@@ -581,10 +585,12 @@ export class BlackboxWebviewPanel {
         try {
           const usages = await this.engine.getDbCodeUsages(this.currentRoot, msg.table);
           this.postMessage({ type: 'db:codeUsagesResult', payload: { table: msg.table, usages } });
-        } catch {
-          const schema = this.lastDbSchema ?? scanDbSchema(this.currentRoot);
-          const usages = findTableCodeUsages(this.currentRoot, schema, msg.table, this.lastGraphFiles);
-          this.postMessage({ type: 'db:codeUsagesResult', payload: { table: msg.table, usages } });
+        } catch (err) {
+          this.output.appendLine(`[Blackbox] db/codeUsages failed: ${String(err)}`);
+          this.postMessage({
+            type: 'engine:error',
+            payload: { message: `DB code usages failed: ${String(err)}` },
+          });
         }
         break;
       }
@@ -595,16 +601,12 @@ export class BlackboxWebviewPanel {
         try {
           const blast = await this.engine.getDbBlastRadius(this.currentRoot, msg.table, msg.column);
           this.postMessage({ type: 'db:blastRadiusResult', payload: blast });
-        } catch {
-          const schema = this.lastDbSchema ?? scanDbSchema(this.currentRoot);
-          const blast = computeDbBlastRadius(
-            this.currentRoot,
-            schema,
-            msg.table,
-            this.lastGraphFiles,
-            msg.column
-          );
-          this.postMessage({ type: 'db:blastRadiusResult', payload: blast });
+        } catch (err) {
+          this.output.appendLine(`[Blackbox] db/blastRadius failed: ${String(err)}`);
+          this.postMessage({
+            type: 'engine:error',
+            payload: { message: `DB blast radius failed: ${String(err)}` },
+          });
         }
         break;
       }
@@ -685,7 +687,10 @@ export class BlackboxWebviewPanel {
           url = entered.trim();
           await this.secrets.store(secretKey, url);
         }
-        const schema = this.lastDbSchema ?? scanDbSchema(this.currentRoot);
+        const schema =
+          this.lastDbSchema ??
+          (await this.engine.getDbSchema<DbSchemaResult>(this.currentRoot));
+        this.lastDbSchema = schema;
         const res = await introspectLiveDb(url, schema);
         this.postMessage({ type: 'db:liveResult', payload: res });
         break;
@@ -1086,11 +1091,8 @@ export class BlackboxWebviewPanel {
       if (this.disposed) return;
       this.lastDbSchema = result;
       this.postMessage({ type: 'db:schemaResult', payload: result });
-    } catch {
-      const result = scanDbSchema(this.currentRoot);
-      if (this.disposed) return;
-      this.lastDbSchema = result;
-      this.postMessage({ type: 'db:schemaResult', payload: result });
+    } catch (err) {
+      this.output.appendLine(`[Blackbox] db/getSchema failed: ${String(err)}`);
     }
   }
 

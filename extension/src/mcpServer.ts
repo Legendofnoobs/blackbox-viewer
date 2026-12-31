@@ -5,8 +5,6 @@ import * as vscode from 'vscode';
 import type { EngineClient } from './engineClient';
 import { isNoisePath, toRelativePosix } from './pathUtils';
 import type { WorkspaceMetadataStore } from './workspaceState';
-import { scanDbSchema } from './dbSchema';
-import { computeDbBlastRadius } from './dbCodeBridge';
 
 const DEFAULT_MCP_PORT = 4320;
 const FALLBACK_START_PORT = 4340;
@@ -420,11 +418,7 @@ export class BlackboxMcpServer implements vscode.Disposable {
 
     switch (name) {
       case 'blackbox_db_schema': {
-        try {
-          return await this.engine.getDbSchema(rootPath);
-        } catch {
-          return scanDbSchema(rootPath);
-        }
+        return await this.engine.getDbSchema(rootPath);
       }
       case 'blackbox_db_blast_radius': {
         const table = String(args.table ?? '').trim();
@@ -432,19 +426,7 @@ export class BlackboxMcpServer implements vscode.Disposable {
           throw new Error('table is required.');
         }
         const column = typeof args.column === 'string' && args.column.trim() ? args.column.trim() : undefined;
-        try {
-          return await this.engine.getDbBlastRadius(rootPath, table, column);
-        } catch {
-          const schema = scanDbSchema(rootPath);
-          const graph = await this.engine.getGraph({ rootPath, includeHidden: true });
-          return computeDbBlastRadius(
-            rootPath,
-            schema,
-            table,
-            graph.nodes.map((n) => n.file.relativePath),
-            column
-          );
-        }
+        return await this.engine.getDbBlastRadius(rootPath, table, column);
       }
       case 'blackbox_db_focus_table': {
         const table = String(args.table ?? '').trim();

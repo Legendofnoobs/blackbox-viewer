@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import type { DbSchemaResult } from './dbSchema';
+import type { DbSchemaResult } from '../../engine/crates/bb-protocol/bindings/DbSchemaResult';
 
 export interface LiveTableInfo {
   name: string;
