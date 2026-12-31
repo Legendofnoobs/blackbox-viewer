@@ -2,6 +2,18 @@
 
 All notable changes to **Blackbox Viewer** will be documented in this file.
 
+## [0.1.1] - 2026-12-31
+
+### Added
+- Activity Bar **Blackbox Viewer** launcher button (`blackbox.launcher`) with quick-launch actions.
+- Unified scroll-wheel zoom across Code, API, and DB views.
+
+### Fixed
+- Root-level MongoDB/Mongoose model discovery and shorthand schema parsing.
+- Migration files excluded from the unreferenced files count.
+- Broadened frontend caller detection and `/api` prefix matching in API view.
+- Smoother API view panning and zooming with GPU compositing and cached minimap geometry.
+
 ## [0.1.0] - 2026-12-31
 
 ### Added
