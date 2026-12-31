@@ -14,6 +14,7 @@ import {
 } from './apiHelpers';
 import { CustomSelect } from './controls';
 import { escapeHtml, fileBasename, MAX_ZOOM, MIN_ZOOM, prefersReducedMotion, SVG_NS } from './shared/domUtils';
+import { WheelGestureClassifier, type NavMode } from './wheelNav';
 import type {
   ApiBlastRadiusResult,
   ApiCatalogResult,
@@ -343,12 +344,17 @@ export class ApiView {
   private targetZoom = 1;
   private animRafId: number | null = null;
   private minimapRafId: number | null = null;
+  private minimapStaticDirty = true;
+  private minimapVpRect: SVGRectElement | null = null;
   private minimapBounds = { minX: 0, minY: 0, scale: 1, w: 196, h: 124 };
   private minimapPanning = false;
   private minimapCollapsed = false;
   private minimapBoxes: MinimapBox[] = [];
   private hasAutoFitted = false;
   private isPanning = false;
+  private wheelNav = new WheelGestureClassifier();
+  private wheelZoomRafId: number | null = null;
+  private wheelZoomTarget: { mx: number; my: number; zoom: number } | null = null;
   private panStartX = 0;
   private panStartY = 0;
   private panOriginX = 0;
@@ -1055,19 +1061,50 @@ export class ApiView {
       'wheel',
       (e) => {
         e.preventDefault();
-        const rect = this.viewport.getBoundingClientRect();
-        const mx = e.clientX - rect.left;
-        const my = e.clientY - rect.top;
-        if (e.ctrlKey || e.metaKey) {
-          const clampedDelta = Math.max(-100, Math.min(100, e.deltaY));
-          const sensitivity = e.ctrlKey ? 0.006 : 0.0018;
-          this.zoomAt(mx, my, Math.exp(-clampedDelta * sensitivity));
-        } else {
-          this.camX -= e.deltaX;
-          this.camY -= e.deltaY;
+        if (this.wheelNav.isTrackpadPan(e)) {
+          const deltaX = e.deltaMode === 1 ? e.deltaX * 16 : e.deltaX;
+          const deltaY = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+          this.wheelZoomTarget = null;
+          this.camX -= deltaX;
+          this.camY -= deltaY;
           this.targetCamX = this.camX;
           this.targetCamY = this.camY;
           this.applyCameraImmediate();
+          return;
+        }
+        const rect = this.viewport.getBoundingClientRect();
+        const mx = e.clientX - rect.left;
+        const my = e.clientY - rect.top;
+        const clampedDelta = Math.max(-100, Math.min(100, e.deltaY));
+        const sensitivity = e.ctrlKey || e.metaKey ? 0.006 : 0.0018;
+        const factor = Math.exp(-clampedDelta * sensitivity);
+        if (e.ctrlKey || e.metaKey) {
+          this.wheelZoomTarget = null;
+          this.zoomAt(mx, my, factor);
+        } else {
+          const baseZoom = this.wheelZoomTarget ? this.wheelZoomTarget.zoom : this.zoom;
+          const nextZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, baseZoom * factor));
+          this.wheelZoomTarget = { mx, my, zoom: nextZoom };
+          if (this.wheelZoomRafId === null) {
+            const stepZoom = () => {
+              const target = this.wheelZoomTarget;
+              if (!target) {
+                this.wheelZoomRafId = null;
+                return;
+              }
+              const diff = target.zoom - this.zoom;
+              if (Math.abs(diff) < 0.0015 * target.zoom) {
+                this.zoomAt(target.mx, target.my, target.zoom / this.zoom);
+                this.wheelZoomTarget = null;
+                this.wheelZoomRafId = null;
+              } else {
+                const next = this.zoom + diff * 0.35;
+                this.zoomAt(target.mx, target.my, next / this.zoom);
+                this.wheelZoomRafId = requestAnimationFrame(stepZoom);
+              }
+            };
+            this.wheelZoomRafId = requestAnimationFrame(stepZoom);
+          }
         }
       },
       { passive: false }
@@ -1324,16 +1361,20 @@ export class ApiView {
     this.animRafId = requestAnimationFrame(step);
   }
 
-  private applyCameraImmediate(): void {
-    const x = Math.round(this.camX);
-    const y = Math.round(this.camY);
-    const z = Math.round(this.zoom * 1000) / 1000;
-    this.world.style.transform = `translate(${x}px, ${y}px) scale(${z})`;
-    this.zoomLabel.textContent = `${Math.round(this.zoom * 100)}%`;
-    this.scheduleMinimapRender();
+  public setNavMode(mode: NavMode): void {
+    this.wheelNav.setNavMode(mode);
   }
 
-  private scheduleMinimapRender(): void {
+  private applyCameraImmediate(): void {
+    this.world.style.transform = `translate3d(${this.camX}px, ${this.camY}px, 0) scale(${this.zoom})`;
+    this.zoomLabel.textContent = `${Math.round(this.zoom * 100)}%`;
+    this.scheduleMinimapRender(false);
+  }
+
+  private scheduleMinimapRender(staticDirty = true): void {
+    if (staticDirty) {
+      this.minimapStaticDirty = true;
+    }
     if (this.minimapRafId !== null) return;
     this.minimapRafId = requestAnimationFrame(() => {
       this.minimapRafId = null;
@@ -1345,6 +1386,8 @@ export class ApiView {
     if (this.minimapCollapsed || this.minimapWrap.classList.contains('hidden')) return;
     if (this.minimapBoxes.length === 0) {
       this.minimapSvg.innerHTML = '';
+      this.minimapVpRect = null;
+      this.minimapStaticDirty = true;
       return;
     }
 
@@ -1357,44 +1400,49 @@ export class ApiView {
     const effMinY = minY - pad - (h - worldH * scale) / 2 / scale;
     this.minimapBounds = { minX: effMinX, minY: effMinY, scale, w, h };
 
-    const selectedGroup = this.selectedId ? this.endpointToGroup.get(this.selectedId) : undefined;
-    this.minimapSvg.innerHTML = '';
+    if (this.minimapStaticDirty || !this.minimapVpRect) {
+      this.minimapStaticDirty = false;
+      const selectedGroup = this.selectedId ? this.endpointToGroup.get(this.selectedId) : undefined;
+      this.minimapSvg.innerHTML = '';
 
-    for (const edge of this.renderedEdges) {
-      const d = edge.path.getAttribute('d');
-      if (!d) continue;
-      const m = d.match(/M\s*([-\d.]+)\s+([-\d.]+).*?([-\d.]+)\s+([-\d.]+)\s*$/);
-      if (!m) continue;
-      const l = document.createElementNS(SVG_NS, 'line');
-      l.setAttribute('x1', String((Number(m[1]) - effMinX) * scale));
-      l.setAttribute('y1', String((Number(m[2]) - effMinY) * scale));
-      l.setAttribute('x2', String((Number(m[3]) - effMinX) * scale));
-      l.setAttribute('y2', String((Number(m[4]) - effMinY) * scale));
-      l.setAttribute('class', 'erd-mini-edge');
-      this.minimapSvg.appendChild(l);
-    }
+      for (const edge of this.renderedEdges) {
+        const d = edge.path.getAttribute('d');
+        if (!d) continue;
+        const m = d.match(/M\s*([-\d.]+)\s+([-\d.]+).*?([-\d.]+)\s+([-\d.]+)\s*$/);
+        if (!m) continue;
+        const l = document.createElementNS(SVG_NS, 'line');
+        l.setAttribute('x1', String((Number(m[1]) - effMinX) * scale));
+        l.setAttribute('y1', String((Number(m[2]) - effMinY) * scale));
+        l.setAttribute('x2', String((Number(m[3]) - effMinX) * scale));
+        l.setAttribute('y2', String((Number(m[4]) - effMinY) * scale));
+        l.setAttribute('class', 'erd-mini-edge');
+        this.minimapSvg.appendChild(l);
+      }
 
-    for (const b of this.minimapBoxes) {
-      const rect = document.createElementNS(SVG_NS, 'rect');
-      rect.setAttribute('x', String((b.x - effMinX) * scale));
-      rect.setAttribute('y', String((b.y - effMinY) * scale));
-      rect.setAttribute('width', String(Math.max(4, b.w * scale)));
-      rect.setAttribute('height', String(Math.max(3, b.h * scale)));
-      rect.setAttribute('rx', '2');
-      const isSelected = Boolean(selectedGroup && b.groupKey === selectedGroup);
-      rect.setAttribute('class', `api-mini-node api-mini-${b.kind}${isSelected ? ' selected' : ''}`);
-      this.minimapSvg.appendChild(rect);
-    }
+      for (const b of this.minimapBoxes) {
+        const rect = document.createElementNS(SVG_NS, 'rect');
+        rect.setAttribute('x', String((b.x - effMinX) * scale));
+        rect.setAttribute('y', String((b.y - effMinY) * scale));
+        rect.setAttribute('width', String(Math.max(4, b.w * scale)));
+        rect.setAttribute('height', String(Math.max(3, b.h * scale)));
+        rect.setAttribute('rx', '2');
+        const isSelected = Boolean(selectedGroup && b.groupKey === selectedGroup);
+        rect.setAttribute('class', `api-mini-node api-mini-${b.kind}${isSelected ? ' selected' : ''}`);
+        this.minimapSvg.appendChild(rect);
+      }
 
-    if (this.viewport.clientWidth > 0 && this.viewport.clientHeight > 0) {
       const vp = document.createElementNS(SVG_NS, 'rect');
-      vp.setAttribute('x', String((-this.camX / this.zoom - effMinX) * scale));
-      vp.setAttribute('y', String((-this.camY / this.zoom - effMinY) * scale));
-      vp.setAttribute('width', String(Math.max(10, (this.viewport.clientWidth / this.zoom) * scale)));
-      vp.setAttribute('height', String(Math.max(8, (this.viewport.clientHeight / this.zoom) * scale)));
       vp.setAttribute('rx', '2');
       vp.setAttribute('class', 'erd-mini-viewport');
       this.minimapSvg.appendChild(vp);
+      this.minimapVpRect = vp;
+    }
+
+    if (this.minimapVpRect && this.viewport.clientWidth > 0 && this.viewport.clientHeight > 0) {
+      this.minimapVpRect.setAttribute('x', String((-this.camX / this.zoom - effMinX) * scale));
+      this.minimapVpRect.setAttribute('y', String((-this.camY / this.zoom - effMinY) * scale));
+      this.minimapVpRect.setAttribute('width', String(Math.max(10, (this.viewport.clientWidth / this.zoom) * scale)));
+      this.minimapVpRect.setAttribute('height', String(Math.max(8, (this.viewport.clientHeight / this.zoom) * scale)));
     }
   }
 

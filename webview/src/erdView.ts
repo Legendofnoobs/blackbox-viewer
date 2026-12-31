@@ -1,5 +1,6 @@
 import { CustomSelect, CustomSlider } from './controls';
 import { fileBasename, prefersReducedMotion, SVG_NS } from './shared/domUtils';
+import { WheelGestureClassifier, type NavMode } from './wheelNav';
 import { exportToDbml, exportToMermaid, exportToSqlDdl } from './erdExport';
 import { checkIndexCoverage, findShortestJoinPath, type JoinPathResult } from './erdQueries';
 import { cloneSchemaForDraft, generateDraftMigrationSql } from './erdScratchpad';
@@ -136,6 +137,9 @@ export class ErdView {
   private minimapCollapsed = false;
 
   private isPanning = false;
+  private wheelNav = new WheelGestureClassifier();
+  private wheelZoomRafId: number | null = null;
+  private wheelZoomTarget: { clientX: number; clientY: number; zoom: number } | null = null;
   private panStartX = 0;
   private panStartY = 0;
   private panOriginX = 0;
@@ -641,18 +645,47 @@ export class ErdView {
       'wheel',
       (e) => {
         e.preventDefault();
-        if (e.ctrlKey || e.metaKey) {
-          const clampedDelta = Math.max(-100, Math.min(100, e.deltaY));
-          const sensitivity = e.ctrlKey ? 0.006 : 0.0018;
-          this.zoomAt(e.clientX, e.clientY, Math.exp(-clampedDelta * sensitivity));
-        } else {
+        if (this.wheelNav.isTrackpadPan(e)) {
           const deltaX = e.deltaMode === 1 ? e.deltaX * 16 : e.deltaX;
           const deltaY = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+          this.wheelZoomTarget = null;
           this.targetCamX -= deltaX;
           this.targetCamY -= deltaY;
           this.camX = this.targetCamX;
           this.camY = this.targetCamY;
           this.applyTransform();
+          return;
+        }
+        const clampedDelta = Math.max(-100, Math.min(100, e.deltaY));
+        const sensitivity = e.ctrlKey || e.metaKey ? 0.006 : 0.0018;
+        const factor = Math.exp(-clampedDelta * sensitivity);
+        if (e.ctrlKey || e.metaKey) {
+          this.wheelZoomTarget = null;
+          this.zoomAt(e.clientX, e.clientY, factor);
+        } else {
+          const baseZoom = this.wheelZoomTarget ? this.wheelZoomTarget.zoom : this.zoom;
+          const nextZoom = Math.max(0.2, Math.min(3, baseZoom * factor));
+          this.wheelZoomTarget = { clientX: e.clientX, clientY: e.clientY, zoom: nextZoom };
+          if (this.wheelZoomRafId === null) {
+            const stepZoom = () => {
+              const target = this.wheelZoomTarget;
+              if (!target) {
+                this.wheelZoomRafId = null;
+                return;
+              }
+              const diff = target.zoom - this.zoom;
+              if (Math.abs(diff) < 0.0015 * target.zoom) {
+                this.zoomAt(target.clientX, target.clientY, target.zoom / this.zoom);
+                this.wheelZoomTarget = null;
+                this.wheelZoomRafId = null;
+              } else {
+                const next = this.zoom + diff * 0.35;
+                this.zoomAt(target.clientX, target.clientY, next / this.zoom);
+                this.wheelZoomRafId = requestAnimationFrame(stepZoom);
+              }
+            };
+            this.wheelZoomRafId = requestAnimationFrame(stepZoom);
+          }
         }
       },
       { passive: false }
@@ -682,6 +715,10 @@ export class ErdView {
     const endMini = () => { this.minimapPanning = false; };
     this.minimapSvg.addEventListener('pointerup', endMini);
     this.minimapSvg.addEventListener('pointercancel', endMini);
+  }
+
+  public setNavMode(mode: NavMode): void {
+    this.wheelNav.setNavMode(mode);
   }
 
   public setSchema(schema: DbSchemaResult): void {
