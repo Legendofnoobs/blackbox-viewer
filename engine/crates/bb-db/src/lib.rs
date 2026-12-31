@@ -104,6 +104,8 @@ pub fn discover_db_files(root: &Path) -> Vec<DbSourceFile> {
             || lower.ends_with(".js")
             || lower.ends_with(".mts")
             || lower.ends_with(".mjs")
+            || lower.ends_with(".cjs")
+            || lower.ends_with(".cts")
             || lower.ends_with(".py")
             || lower.ends_with(".rs")
             || lower.ends_with(".go")
@@ -120,9 +122,14 @@ pub fn discover_db_files(root: &Path) -> Vec<DbSourceFile> {
                 || lower.contains("table")
                 || lower.contains("model")
                 || lower.contains("entit")
+                || lower_rel.starts_with("db/")
                 || lower_rel.contains("/db/")
+                || lower_rel.starts_with("models/")
                 || lower_rel.contains("/models/")
+                || lower_rel.starts_with("entities/")
                 || lower_rel.contains("/entities/")
+                || lower_rel.starts_with("schemas/")
+                || lower_rel.contains("/schemas/")
             {
                 candidates.push((path.to_path_buf(), rel, lower));
             }
@@ -168,7 +175,13 @@ pub fn discover_db_files(root: &Path) -> Vec<DbSourceFile> {
                 Some("drizzle")
             } else if text.contains("@Entity(") {
                 Some("typeorm")
-            } else if text.contains("mongoose.Schema") || text.contains("new Schema(") {
+            } else if text.contains("mongoose.Schema")
+                || text.contains("new Schema(")
+                || text.contains("new Schema<")
+                || text.contains("Schema({")
+                || text.contains("mongoose.model(")
+                || text.contains("mongoose.models.")
+            {
                 Some("mongoose")
             } else if text.contains("sequelize.define(") || text.contains(".init(") {
                 Some("sequelize")
@@ -1177,5 +1190,71 @@ mod tests {
         let diff = diff_db_schemas(&base, &curr, "HEAD");
         assert_eq!(diff.tables[0].renamed_columns, vec!["user_name -> username"]);
         assert!(!diff.tables[0].destructive);
+    }
+
+    #[test]
+    fn discovers_and_parses_mongoose_models_at_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        fs::create_dir_all(&models).unwrap();
+        fs::write(
+            models.join("user.js"),
+            r#"
+            const mongoose = require('mongoose');
+            const userSchema = new mongoose.Schema({
+                name: String,
+                email: { type: String, required: [true, 'Email is required'], unique: true },
+                roles: [String],
+                team: { type: mongoose.Schema.Types.ObjectId, ref: 'Team', required: true },
+            }, { timestamps: true });
+            module.exports = mongoose.model('User', userSchema);
+            "#,
+        )
+        .unwrap();
+        fs::write(
+            models.join("post.ts"),
+            r#"
+            import mongoose, { Schema } from 'mongoose';
+            interface IPost { title: string; author: mongoose.Types.ObjectId; }
+            const postSchema = new Schema<IPost>({
+                title: { type: String, required: true },
+                author: { type: Schema.Types.ObjectId, ref: 'User' },
+                tags: [{ type: String }],
+            });
+            export default mongoose.models.Post || mongoose.model<IPost>('Post', postSchema);
+            "#,
+        )
+        .unwrap();
+        fs::write(
+            models.join("team.cjs"),
+            r#"
+            const { model, Schema } = require('mongoose');
+            module.exports = model('Team', new Schema({
+                title: String,
+                members: [{ type: Schema.Types.ObjectId, ref: 'User' }],
+            }));
+            "#,
+        )
+        .unwrap();
+
+        let schema = scan_db_schema(dir.path());
+        assert_eq!(schema.dialect.as_deref(), Some("mongodb"));
+        let names: Vec<&str> = schema.tables.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&"User"), "missing User in {names:?}");
+        assert!(names.contains(&"Post"), "missing Post in {names:?}");
+        assert!(names.contains(&"Team"), "missing Team in {names:?}");
+
+        let user = schema.tables.iter().find(|t| t.name == "User").unwrap();
+        let name_col = user.columns.iter().find(|c| c.name == "name").unwrap();
+        assert_eq!(name_col.col_type, "String");
+        let email_col = user.columns.iter().find(|c| c.name == "email").unwrap();
+        assert!(!email_col.nullable);
+        assert!(email_col.unique);
+        let roles_col = user.columns.iter().find(|c| c.name == "roles").unwrap();
+        assert_eq!(roles_col.col_type, "String[]");
+
+        assert!(schema.relations.iter().any(|r| r.from_table == "User" && r.to_table == "Team"));
+        assert!(schema.relations.iter().any(|r| r.from_table == "Post" && r.to_table == "User"));
+        assert!(schema.relations.iter().any(|r| r.from_table == "Team" && r.to_table == "User"));
     }
 }
