@@ -213,16 +213,45 @@ fn extract_trpc_procedures(
     if !source.contains("Procedure") && !source.contains("trpc") {
         return;
     }
-    static RE_TRPC: OnceLock<Regex> = OnceLock::new();
-    let re = RE_TRPC.get_or_init(|| {
-        Regex::new(r#"(?m)^\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*([a-zA-Z_]*(?:public|protected|admin|auth)?[Pp]rocedure)[\s\S]{0,180}?\.(query|mutation)\s*\("#).unwrap()
+    static RE_TRPC_HDR: OnceLock<Regex> = OnceLock::new();
+    static RE_TRPC_OP: OnceLock<Regex> = OnceLock::new();
+    let re_hdr = RE_TRPC_HDR.get_or_init(|| {
+        Regex::new(r#"(?m)^\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*([a-zA-Z_]*(?:public|protected|admin|auth)?[Pp]rocedure)\b"#).unwrap()
     });
+    let re_op = RE_TRPC_OP.get_or_init(|| Regex::new(r#"\.(query|mutation)\s*\("#).unwrap());
 
-    for cap in re.captures_iter(source) {
+    for cap in re_hdr.captures_iter(source) {
+        let m = cap.get(0).unwrap();
         let name = &cap[1];
         let proc_kind = &cap[2];
-        let op = &cap[3];
-        let line = line_of_offset(source, cap.get(0).map(|m| m.start()).unwrap_or(0));
+        // Scan forward up to the next sibling procedure key or balanced object end (max 2,000 chars)
+        let tail_end = (m.end() + 2000).min(source.len());
+        let tail = source.get(m.end()..tail_end).unwrap_or("");
+        let mut depth = 0i32;
+        let mut seg_end = tail.len();
+        for (off, ch) in tail.char_indices() {
+            match ch {
+                '(' | '{' | '[' => depth += 1,
+                ')' | '}' | ']' => {
+                    if depth == 0 {
+                        seg_end = off;
+                        break;
+                    }
+                    depth -= 1;
+                }
+                ',' if depth == 0 => {
+                    seg_end = off;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let body = &tail[..seg_end];
+        let Some(op_cap) = re_op.captures(body) else {
+            continue;
+        };
+        let op = &op_cap[1];
+        let line = line_of_offset(source, m.start());
         let lower_proc = proc_kind.to_lowercase();
         let auth_level = if lower_proc.contains("admin") {
             ApiAuthLevel::RoleRestricted
@@ -233,7 +262,7 @@ fn extract_trpc_procedures(
         } else {
             ApiAuthLevel::Unknown
         };
-        let validated = cap.get(0).map(|m| m.as_str().contains(".input(")).unwrap_or(false);
+        let validated = body.contains(".input(");
         let raw_path = format!("trpc.{name}");
         out.push(ApiEndpoint {
             id: format!("TRPC {} ({}:{})", name, rel_path, line),
@@ -275,16 +304,28 @@ fn extract_server_actions(
     out: &mut Vec<ApiEndpoint>,
 ) {
     let head: String = source.lines().take(5).collect::<Vec<_>>().join("\n");
-    if !head.contains("'use server'") && !head.contains("\"use server\"") {
+    let has_file_directive = head.contains("'use server'") || head.contains("\"use server\"");
+    if !has_file_directive && !source.contains("'use server'") && !source.contains("\"use server\"") {
         return;
     }
     static RE_ACTION: OnceLock<Regex> = OnceLock::new();
     let re = RE_ACTION.get_or_init(|| {
-        Regex::new(r#"(?m)^export\s+async\s+function\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\("#).unwrap()
+        Regex::new(r#"(?m)^export\s+(?:async\s+function\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(|const\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*async\s*(?:\([^)]*\)|[a-zA-Z_][a-zA-Z0-9_]*)\s*=>)"#).unwrap()
     });
     for cap in re.captures_iter(source) {
-        let name = &cap[1];
-        let line = line_of_offset(source, cap.get(0).map(|m| m.start()).unwrap_or(0));
+        let m = cap.get(0).unwrap();
+        if !has_file_directive {
+            // For inline server actions, require `'use server'` within the next 5 lines
+            let tail: String = source[m.start()..].lines().take(6).collect::<Vec<_>>().join("\n");
+            if !tail.contains("'use server'") && !tail.contains("\"use server\"") {
+                continue;
+            }
+        }
+        let name = cap.get(1).or_else(|| cap.get(2)).map(|x| x.as_str()).unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        let line = line_of_offset(source, m.start());
         let raw_path = format!("action:{name}");
         out.push(ApiEndpoint {
             id: format!("ACTION {} ({}:{})", name, rel_path, line),

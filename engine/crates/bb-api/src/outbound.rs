@@ -88,8 +88,14 @@ pub fn extract_outbound_deps(source: &str, file_path: &str) -> Vec<OutboundApiDe
                 || window.contains("error_for_status")
                 || window.contains("raise_for_status");
 
+            let id_slug: String = path
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .take(24)
+                .collect();
+            let id_suffix = if id_slug.is_empty() { "root" } else { &id_slug };
             deps.push(OutboundApiDep {
-                id: format!("ext:{provider}:{file_path}:{line_no}"),
+                id: format!("ext:{provider}:{file_path}:{line_no}:{id_suffix}"),
                 provider,
                 base_url: format!("https://{host}"),
                 method,
@@ -104,8 +110,20 @@ pub fn extract_outbound_deps(source: &str, file_path: &str) -> Vec<OutboundApiDe
         }
     }
 
-    // Detect well-known SDK usages (when not already matched via URL)
-    let lower_src = source.to_lowercase();
+    // Detect well-known SDK usages (when not already matched via URL), skipping comment lines
+    let active_src: String = source
+        .lines()
+        .map(|l| {
+            let t = l.trim();
+            if t.starts_with("//") || t.starts_with('*') || t.starts_with('#') {
+                ""
+            } else {
+                l
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let lower_src = active_src.to_lowercase();
     for (needle, provider, base_url) in [
         ("stripe.charges.", "Stripe", "https://api.stripe.com"),
         ("stripe.paymentintents.", "Stripe", "https://api.stripe.com"),
@@ -119,7 +137,7 @@ pub fn extract_outbound_deps(source: &str, file_path: &str) -> Vec<OutboundApiDe
         ("twilio.messages.create", "Twilio", "https://api.twilio.com"),
     ] {
         if let Some(pos) = lower_src.find(needle) {
-            let line_no = source[..pos].bytes().filter(|&b| b == b'\n').count() as u32 + 1;
+            let line_no = active_src[..pos].bytes().filter(|&b| b == b'\n').count() as u32 + 1;
             let key = format!("sdk:{provider}");
             if seen.insert((file_path.to_string(), key)) {
                 let idx = line_no.saturating_sub(1) as usize;
