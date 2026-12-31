@@ -259,11 +259,14 @@ pub fn scan_api_catalog(
         });
     }
 
-    // 7. Upgrade AsyncEvent edges into ApiAsyncFlow entries
+    // 7. Upgrade AsyncEvent edges into ApiAsyncFlow entries, and report unconsumed producers
+    // so `unconsumed-event` diagnostics fire when a producer has no matching consumer.
     let mut async_flows: Vec<ApiAsyncFlow> = Vec::new();
+    let mut matched_async_keys: HashSet<String> = HashSet::new();
     for (i, e) in graph.edges.iter().enumerate() {
         if e.kind == EdgeKind::AsyncEvent {
             let kind = e.label.split(':').next().unwrap_or("event").to_string();
+            matched_async_keys.insert(e.label.to_lowercase());
             async_flows.push(ApiAsyncFlow {
                 id: format!("async-{i}"),
                 key: e.label.clone(),
@@ -274,6 +277,40 @@ pub fn scan_api_catalog(
                 consumer_line: e.target_line,
                 touched_tables: Vec::new(),
             });
+        }
+    }
+
+    static RE_QUEUE_PROD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static RE_PUB_PROD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static RE_TASK_PROD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re_qp = RE_QUEUE_PROD.get_or_init(|| regex::Regex::new(r#"new\s+Queue\s*\(\s*['"]([^'"]+)['"]"#).unwrap());
+    let re_rp = RE_PUB_PROD.get_or_init(|| regex::Regex::new(r#"\.publish\s*\(\s*['"]([^'"]+)['"]"#).unwrap());
+    let re_tp = RE_TASK_PROD.get_or_init(|| regex::Regex::new(r#"\b([A-Za-z_]\w*)\.(?:delay|apply_async)\s*\("#).unwrap());
+
+    let mut seen_unconsumed: HashSet<(String, String)> = HashSet::new();
+    for (rel, src) in &files_vec {
+        for (re, prefix) in [(re_qp, "queue"), (re_rp, "pubsub"), (re_tp, "task")] {
+            for cap in re.captures_iter(src) {
+                let Some(m) = cap.get(1) else { continue };
+                let key = format!("{prefix}:{}", m.as_str().to_lowercase());
+                if matched_async_keys.contains(&key) {
+                    continue;
+                }
+                if !seen_unconsumed.insert((rel.clone(), key.clone())) {
+                    continue;
+                }
+                let line = src[..m.start()].bytes().filter(|&b| b == b'\n').count() as u32 + 1;
+                async_flows.push(ApiAsyncFlow {
+                    id: format!("async-unconsumed-{}-{}", rel, line),
+                    key,
+                    kind: prefix.to_string(),
+                    producer_file: rel.clone(),
+                    producer_line: line,
+                    consumer_file: None,
+                    consumer_line: None,
+                    touched_tables: Vec::new(),
+                });
+            }
         }
     }
 
