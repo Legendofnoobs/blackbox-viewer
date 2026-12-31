@@ -695,6 +695,17 @@ const FLOW_LAYERS: { id: string; label: string; categories: FileCategory[] }[] =
   { id: 'other', label: 'Shared & utils', categories: ['utility', 'source', 'config', 'test', 'generated', 'asset', 'docs'] },
 ];
 
+const FLOW_LAYER_RANK = new Map<FileCategory, number>();
+FLOW_LAYERS.forEach((layer, idx) => {
+  for (const cat of layer.categories) {
+    FLOW_LAYER_RANK.set(cat, idx);
+  }
+});
+
+function flowLayerRank(cat: FileCategory): number {
+  return FLOW_LAYER_RANK.get(cat) ?? FLOW_LAYERS.length;
+}
+
 function layoutByFlowLayers(
   nodes: GraphNode[],
   edges: GraphEdge[],
@@ -1220,11 +1231,7 @@ function layoutByGroups(
       if (files.length === 0) {
         return 99;
       }
-      const rankOf = (cat: FileCategory): number => {
-        const idx = FLOW_LAYERS.findIndex((l) => l.categories.includes(cat));
-        return idx >= 0 ? idx : FLOW_LAYERS.length;
-      };
-      const avg = files.reduce((s, n) => s + rankOf(n.file.category), 0) / files.length;
+      const avg = files.reduce((s, n) => s + flowLayerRank(n.file.category), 0) / files.length;
       return avg;
     };
     const sortedChildren = Array.from(folder.children.values()).sort((a, b) => {
@@ -1862,13 +1869,9 @@ function layoutByTopology(
 
   if (orphans.length > 0) {
     // Sort orphans by architectural layer rank, then directory, then filename
-    const catRank = (cat: FileCategory): number => {
-      const idx = FLOW_LAYERS.findIndex((l) => l.categories.includes(cat));
-      return idx >= 0 ? idx : FLOW_LAYERS.length;
-    };
     orphans.sort(
       (a, b) =>
-        catRank(a.file.category) - catRank(b.file.category) ||
+        flowLayerRank(a.file.category) - flowLayerRank(b.file.category) ||
         a.file.directory.localeCompare(b.file.directory) ||
         a.file.name.localeCompare(b.file.name)
     );

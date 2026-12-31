@@ -192,6 +192,9 @@ export class BlackboxCanvas {
   private spatialGrid = new Map<number, NodeView[]>();
   private visibleNodeViews: NodeView[] = [];
   private lastHighlightedPaths = new Set<string>();
+  private activeTraceEdges: GraphEdge[] = [];
+  private activeTraceEdgesLayout: CanvasLayout | null = null;
+  private palette = getCanvasPalette('dark');
   private totalDetailVramBytes = 0;
   private activeDetailTextureCount = 0;
   private hostVisible = true;
@@ -685,6 +688,7 @@ export class BlackboxCanvas {
       return;
     }
     this.theme = mode;
+    this.palette = getCanvasPalette(mode);
     this.buildDotGrid();
     this.renderSections();
     for (const nv of this.nodeViews) {
@@ -1752,6 +1756,7 @@ export class BlackboxCanvas {
       };
     }
     this.tracedPaths = new Set(paths);
+    this.activeTraceEdgesLayout = null;
     this.traceMode = mode;
     this.focusedNeighborPath = null;
     this.hoverLineLayer.clear();
@@ -5122,14 +5127,17 @@ export class BlackboxCanvas {
     this.pulseLayerDirty = true;
     this.pulseLayer.clear();
 
-    const pal = getCanvasPalette(this.theme);
+    const pal = this.palette;
     const reducedMotion = this.prefersReducedMotion;
     if (this.tracedPaths.size > 0 && this.showEdges && !reducedMotion) {
+      if (this.activeTraceEdgesLayout !== this.layout) {
+        this.activeTraceEdges = this.layout.edges.filter(
+          (e) => this.tracedPaths.has(e.source) && this.tracedPaths.has(e.target)
+        );
+        this.activeTraceEdgesLayout = this.layout;
+      }
       this.flowPhase = (this.flowPhase + 0.00068 * Math.min(50, this.app.ticker.deltaMS)) % 1;
-      for (const edge of this.layout.edges) {
-        if (!this.tracedPaths.has(edge.source) || !this.tracedPaths.has(edge.target)) {
-          continue;
-        }
+      for (const edge of this.activeTraceEdges) {
         const src = this.layout.nodeByPath.get(edge.source);
         const dst = this.layout.nodeByPath.get(edge.target);
         if (!src || !dst) {
