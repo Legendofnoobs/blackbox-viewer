@@ -1,0 +1,12 @@
+# Changelog
+
+All notable changes to **Blackbox Viewer** will be documented in this file.
+
+## [0.1.0] - 2026-12-31
+
+### Added
+- Native Rust sidecar engine (`blackbox-engine`) with parallel Tree-sitter parsing, cross-boundary route matching, cycle/layering detection, and incremental updates.
+- PixiJS v8 WebGL Code Canvas with Auto, Flow, Groups, and Treemap layouts plus lazy-loaded CodeMirror 6 Quick Peek editor.
+- Database ERD view (`bb-db`) supporting SQL and 10 ORMs, migration timeline, linting, PII detection, code usages, blast radius, git schema diff, and live read-only Postgres/SQLite introspection.
+- API Catalog & Workbench (`bb-api`) with cross-file mount resolution, multi-protocol support, contract/auth inference, HTTP runner with snapshot diffing, and OpenAPI/HTTP/Mermaid/cURL exports.
+- Opt-in localhost Runtime/OTLP listener and MCP server (trusted workspaces only).
