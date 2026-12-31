@@ -29,6 +29,7 @@ export interface LayoutSection {
   directCount?: number;
   childFolderCount?: number;
   descendantPaths?: string[];
+  variant?: 'folder' | 'island' | 'orphans';
   x: number;
   y: number;
   width: number;
@@ -226,7 +227,7 @@ function splitIntoDirectoryClusters(
         ? segs.slice(0, depth).join('/')
         : segs.length > 0
           ? segs.join('/')
-          : 'root';
+          : 'Root files';
     const bucket = byKey.get(key);
     if (bucket) {
       bucket.push(n);
@@ -292,7 +293,7 @@ function scatterBoxesSpiral(
   const rawPositions: { x: number; y: number }[] = [];
   const goldenAngle = 2.399963229728653;
   const totalBoxArea = boxes.reduce((s, b) => s + (b.width + gap) * (b.height + gap), 0);
-  const radiusStep = Math.max(160, Math.round(Math.sqrt(totalBoxArea) * 0.035));
+  const radiusStep = Math.max(96, Math.round(Math.sqrt(totalBoxArea) * 0.022));
 
   const collides = (x: number, y: number, w: number, h: number): boolean => {
     for (const r of placedRects) {
@@ -1335,6 +1336,7 @@ function layoutByGroups(
       directCount: folder.files.length,
       childFolderCount: folder.children.size,
       descendantPaths: allDescendantPaths,
+      variant: 'folder',
       x: 0,
       y: 0,
       width: totalW,
@@ -1448,22 +1450,23 @@ function layoutByTopology(
   const byPath = new Map<string, GraphNode>(nodes.map((n) => [n.file.relativePath, n]));
   const adj = new Map<string, Set<string>>();
   const outAdj = new Map<string, Set<string>>();
-  const inCount = new Map<string, number>();
 
   for (const n of nodes) {
     adj.set(n.file.relativePath, new Set());
     outAdj.set(n.file.relativePath, new Set());
-    inCount.set(n.file.relativePath, 0);
   }
 
   for (const e of edges) {
+    // Ignore self-loops and undirected git co-change edges when building dependency islands
+    if (e.source === e.target || e.kind === 'cochange') {
+      continue;
+    }
     if (!byPath.has(e.source) || !byPath.has(e.target)) {
       continue;
     }
     adj.get(e.source)!.add(e.target);
     adj.get(e.target)!.add(e.source);
     outAdj.get(e.source)!.add(e.target);
-    inCount.set(e.target, (inCount.get(e.target) ?? 0) + 1);
   }
 
   const visited = new Set<string>();
@@ -1493,37 +1496,99 @@ function layoutByTopology(
         }
       }
     }
+    comp.sort((a, b) => a.file.relativePath.localeCompare(b.file.relativePath));
     islands.push(comp);
   }
 
   // Largest islands first
-  islands.sort((a, b) => b.length - a.length);
+  islands.sort((a, b) => b.length - a.length || a[0].file.relativePath.localeCompare(b[0].file.relativePath));
 
   const SPLIT_THRESHOLD = 20;
-  const clusters: NodeCluster[] = [];
-  islands.forEach((comp, idx) => {
+  const rawClusters: NodeCluster[] = [];
+  islands.forEach((comp) => {
     if (comp.length <= SPLIT_THRESHOLD) {
       const firstSegs = getDirSegments(comp[0]);
-      const sharedLabel =
+      const sharedDir =
         firstSegs.length > 0 && comp.every((n) => n.file.directory === comp[0].file.directory)
           ? comp[0].file.directory
-          : `Connected flow ${idx + 1}`;
-      clusters.push({ label: sharedLabel, nodes: comp });
+          : '';
+      rawClusters.push({ label: sharedDir, nodes: comp });
     } else {
-      clusters.push(...splitIntoDirectoryClusters(comp, 1, `Connected flow ${idx + 1}`, 26));
+      const split = splitIntoDirectoryClusters(comp, 1, '', 26);
+      // Merge lonely 1-node splinter clusters back into the largest sibling cluster so flows stay intact
+      if (split.length > 1) {
+        const big = split.filter((s) => s.nodes.length > 1);
+        const tiny = split.filter((s) => s.nodes.length === 1);
+        if (big.length > 0 && tiny.length > 0) {
+          big.sort((a, b) => b.nodes.length - a.nodes.length || a.label.localeCompare(b.label));
+          for (const t of tiny) {
+            big[0].nodes.push(...t.nodes);
+          }
+          rawClusters.push(...big);
+        } else {
+          rawClusters.push(...split);
+        }
+      } else {
+        rawClusters.push(...split);
+      }
     }
   });
 
-  clusters.sort((a, b) => b.nodes.length - a.nodes.length || a.label.localeCompare(b.label));
+  rawClusters.sort(
+    (a, b) =>
+      b.nodes.length - a.nodes.length ||
+      (a.label || a.nodes[0].file.relativePath).localeCompare(b.label || b.nodes[0].file.relativePath)
+  );
 
-  // Generous Auto-view spacing so nodes and clusters breathe visually
-  const AUTO_CARD_GAP_X = 160;
-  const AUTO_ROW_GAP_Y = 120;
-  const AUTO_COL_GAP_X = 240;
-  const AUTO_PAD_X = 48;
-  const AUTO_PAD_TOP = 64;
-  const AUTO_PAD_BOTTOM = 44;
-  const AUTO_ISLAND_GAP = 380;
+  // Assign deterministic, semantic labels after sorting so numbers are never scrambled or duplicated
+  const usedLabels = new Map<string, number>();
+  const clusters: NodeCluster[] = rawClusters.map((c, idx) => {
+    let base = c.label.trim();
+    if (!base) {
+      // Pick entry-point file (zero local in-degree, highest out-degree) for readable island naming
+      const compSet = new Set(c.nodes.map((n) => n.file.relativePath));
+      const localInCount = new Map<string, number>();
+      const localOutCount = new Map<string, number>();
+      for (const n of c.nodes) {
+        localInCount.set(n.file.relativePath, 0);
+        localOutCount.set(n.file.relativePath, 0);
+      }
+      for (const n of c.nodes) {
+        for (const nxt of outAdj.get(n.file.relativePath) ?? []) {
+          if (compSet.has(nxt)) {
+            localInCount.set(nxt, (localInCount.get(nxt) ?? 0) + 1);
+            localOutCount.set(n.file.relativePath, (localOutCount.get(n.file.relativePath) ?? 0) + 1);
+          }
+        }
+      }
+      const entry = [...c.nodes].sort((a, b) => {
+        const aRoot = (localInCount.get(a.file.relativePath) ?? 0) === 0 ? 0 : 1;
+        const bRoot = (localInCount.get(b.file.relativePath) ?? 0) === 0 ? 0 : 1;
+        if (aRoot !== bRoot) return aRoot - bRoot;
+        const outDiff =
+          (localOutCount.get(b.file.relativePath) ?? 0) -
+          (localOutCount.get(a.file.relativePath) ?? 0);
+        if (outDiff !== 0) return outDiff;
+        return a.file.relativePath.localeCompare(b.file.relativePath);
+      })[0];
+      base = entry ? `${entry.file.name} flow` : `Flow ${idx + 1}`;
+    }
+    const seen = usedLabels.get(base) ?? 0;
+    usedLabels.set(base, seen + 1);
+    const label = seen === 0 ? base : `${base} (${seen + 1})`;
+    return { label, nodes: c.nodes };
+  });
+
+  // Smoothly scale Auto-view spacing with repo size (compact on small repos, generous on large)
+  const scaleT = Math.max(0, Math.min(1, (nodes.length - 8) / 56));
+  const lerp = (a: number, b: number, t: number) => Math.round(a + (b - a) * t);
+  const AUTO_CARD_GAP_X = lerp(48, 128, scaleT);
+  const AUTO_ROW_GAP_Y = lerp(42, 96, scaleT);
+  const AUTO_COL_GAP_X = lerp(92, 196, scaleT);
+  const AUTO_PAD_X = lerp(24, 44, scaleT);
+  const AUTO_PAD_TOP = lerp(46, 60, scaleT);
+  const AUTO_PAD_BOTTOM = lerp(24, 40, scaleT);
+  const AUTO_ISLAND_GAP = lerp(84, 240, scaleT);
 
   const placed: LayoutNode[] = [];
   const sections: LayoutSection[] = [];
@@ -1552,7 +1617,8 @@ function layoutByTopology(
     }
     const roots = comp
       .filter((n) => (localIn.get(n.file.relativePath) ?? 0) === 0)
-      .map((n) => n.file.relativePath);
+      .map((n) => n.file.relativePath)
+      .sort((a, b) => a.localeCompare(b));
     if (roots.length === 0) {
       roots.push(comp[0].file.relativePath);
     }
@@ -1578,11 +1644,32 @@ function layoutByTopology(
       }
     };
     bfsFrom(roots);
-    // Traverse any remaining cycle-rooted chains instead of collapsing them all into depth 0
+    // Traverse any remaining cycle-rooted chains deterministically
     for (const n of comp) {
       if (!depth.has(n.file.relativePath)) {
         bfsFrom([n.file.relativePath]);
       }
+    }
+    // Longest-path relaxation so shortcuts (A->B->C + A->C) place C cleanly at depth 2 instead of depth 1
+    const maxRelaxPasses = Math.min(comp.length, 10);
+    const rootSet = new Set(roots);
+    for (let pass = 0; pass < maxRelaxPasses; pass++) {
+      let changed = false;
+      for (const n of comp) {
+        const p = n.file.relativePath;
+        const d = depth.get(p) ?? 0;
+        for (const nxt of outAdj.get(p) ?? []) {
+          if (!compPaths.has(nxt) || nxt === p || rootSet.has(nxt)) {
+            continue;
+          }
+          const nd = depth.get(nxt) ?? 0;
+          if (d + 1 > nd && d + 1 <= comp.length) {
+            depth.set(nxt, d + 1);
+            changed = true;
+          }
+        }
+      }
+      if (!changed) break;
     }
 
     const byDepth = new Map<number, GraphNode[]>();
@@ -1606,10 +1693,52 @@ function layoutByTopology(
     }
 
     const depthKeys = Array.from(byDepth.keys()).sort((a, b) => a - b);
+
+    // 2-pass barycenter crossing reduction inside depth columns
+    const rankIndex = new Map<string, number>();
+    const syncColRanks = () => {
+      rankIndex.clear();
+      for (const d of depthKeys) {
+        const col = byDepth.get(d)!;
+        col.forEach((n, i) => {
+          rankIndex.set(n.file.relativePath, col.length === 1 ? 0.5 : i / (col.length - 1));
+        });
+      }
+    };
+    syncColRanks();
+    for (let pass = 0; pass < 2; pass++) {
+      const orderedKeys = pass % 2 === 0 ? depthKeys : [...depthKeys].reverse();
+      for (const d of orderedKeys) {
+        const col = byDepth.get(d)!;
+        if (col.length <= 1) continue;
+        const scored = col.map((n, origIdx) => {
+          const p = n.file.relativePath;
+          const fallback = col.length === 1 ? 0.5 : origIdx / (col.length - 1);
+          let sum = 0;
+          let cnt = 0;
+          for (const other of adj.get(p) ?? []) {
+            if (!compPaths.has(other) || depth.get(other) === d) continue;
+            const r = rankIndex.get(other);
+            if (r !== undefined) {
+              sum += r;
+              cnt++;
+            }
+          }
+          return { n, score: cnt > 0 ? sum / cnt : fallback };
+        });
+        scored.sort((a, b) => a.score - b.score || a.n.file.relativePath.localeCompare(b.n.file.relativePath));
+        byDepth.set(
+          d,
+          scored.map((s) => s.n)
+        );
+        syncColRanks();
+      }
+    }
+
     const targetAspect = 1.5;
-    const baseTargetH = Math.max(maxCardH, 1600, Math.sqrt(compArea / targetAspect));
+    const baseTargetH = Math.max(maxCardH, 1200, Math.sqrt(compArea / targetAspect));
     const candidateHeights = new Set<number>();
-    for (const mult of [0.55, 0.75, 1.0, 1.3, 1.65]) {
+    for (const mult of [0.65, 0.85, 1.0, 1.3]) {
       candidateHeights.add(Math.max(maxCardH, Math.round(baseTargetH * mult)));
     }
 
@@ -1619,17 +1748,7 @@ function layoutByTopology(
       let colX = AUTO_PAD_X;
 
       for (const d of depthKeys) {
-        const rawCol = byDepth.get(d)!;
-        // Sort tallest-first inside each depth band so masonry sub-columns balance evenly
-        const colNodes =
-          rawCol.length > 1
-            ? [...rawCol].sort(
-                (a, b) =>
-                  (nodeHeights.get(b.file.relativePath) ?? 0) -
-                    (nodeHeights.get(a.file.relativePath) ?? 0) ||
-                  a.file.relativePath.localeCompare(b.file.relativePath)
-              )
-            : rawCol;
+        const colNodes = byDepth.get(d)!;
         const colTotalH = colNodes.reduce(
           (sum, n) => sum + (nodeHeights.get(n.file.relativePath) ?? 200) + AUTO_ROW_GAP_Y,
           0
@@ -1709,6 +1828,8 @@ function layoutByTopology(
         id: `island:${idx}`,
         label: cluster.label,
         count: comp.length,
+        descendantPaths: comp.map((n) => n.file.relativePath),
+        variant: 'island',
         x: 0,
         y: 0,
         width: zoneW,
@@ -1740,20 +1861,28 @@ function layoutByTopology(
   }
 
   if (orphans.length > 0) {
+    // Sort orphans by architectural layer rank, then directory, then filename
+    const catRank = (cat: FileCategory): number => {
+      const idx = FLOW_LAYERS.findIndex((l) => l.categories.includes(cat));
+      return idx >= 0 ? idx : FLOW_LAYERS.length;
+    };
+    orphans.sort(
+      (a, b) =>
+        catRank(a.file.category) - catRank(b.file.category) ||
+        a.file.directory.localeCompare(b.file.directory) ||
+        a.file.name.localeCompare(b.file.name)
+    );
     const orphanGapX = AUTO_CARD_GAP_X;
     const orphanGapY = AUTO_ROW_GAP_Y;
     const orphanHeights = orphans.map((data) => measureCardHeight(data, foldState));
-    const preferredColsFromWidth =
+    const maxOrphanCols =
       islandsW > 0
-        ? Math.max(1, Math.floor((islandsW - AUTO_PAD_X * 2 + orphanGapX) / (CARD_WIDTH + orphanGapX)))
-        : 1;
-    const cols = chooseCardGridCols(
-      orphanHeights,
-      orphanGapX,
-      orphanGapY,
-      1.8,
-      Math.max(12, Math.min(20, preferredColsFromWidth))
-    );
+        ? Math.max(
+            1,
+            Math.min(16, Math.floor((islandsW - AUTO_PAD_X * 2 + orphanGapX) / (CARD_WIDTH + orphanGapX)))
+          )
+        : Math.max(1, Math.min(12, Math.ceil(Math.sqrt(orphans.length))));
+    const cols = chooseCardGridCols(orphanHeights, orphanGapX, orphanGapY, 1.8, maxOrphanCols);
     const colHeights = Array<number>(cols).fill(0);
     const colBuckets: LayoutNode[][] = Array.from({ length: cols }, () => []);
     for (let i = 0; i < orphans.length; i++) {
@@ -1792,8 +1921,10 @@ function layoutByTopology(
     }
     sections.push({
       id: 'orphans',
-      label: 'Standalone & unreferenced',
+      label: islands.length === 0 ? 'Standalone files' : 'Standalone & unreferenced',
       count: orphans.length,
+      descendantPaths: orphans.map((n) => n.file.relativePath),
+      variant: 'orphans',
       x: orphanOffsetX,
       y: cursorY,
       width: zoneW,
