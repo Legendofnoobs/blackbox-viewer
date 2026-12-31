@@ -73,7 +73,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     const info = [
       `Blackbox Viewer Diagnostics`,
-      `Extension Version: 0.1.0`,
+      `Extension Version: 0.1.1`,
       `Engine Version: ${engineVersion}`,
       `VS Code Version: ${vscode.version}`,
       `OS: ${os.platform()} ${os.release()} (${os.arch()})`,
