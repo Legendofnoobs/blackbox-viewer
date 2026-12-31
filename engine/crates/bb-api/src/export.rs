@@ -37,13 +37,34 @@ pub fn export_api_catalog(
     }
 }
 
+fn to_openapi_path(raw: &str) -> String {
+    // Convert Express `:id` path params to OpenAPI `{id}` format
+    raw.split('/')
+        .map(|seg| {
+            if let Some(name) = seg.strip_prefix(':') {
+                if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    return format!("{{{name}}}");
+                }
+            }
+            seg.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn mermaid_safe_id(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
+}
+
 fn export_openapi_json(eps: &[&ApiEndpoint]) -> String {
     let mut paths = serde_json::Map::new();
     for ep in eps {
         if !ep.raw_path.starts_with('/') {
             continue;
         }
-        let path_key = ep.raw_path.clone();
+        let path_key = to_openapi_path(&ep.raw_path);
         let method_key = method_str(ep.method).to_lowercase();
         let entry = paths
             .entry(path_key)
@@ -85,9 +106,16 @@ fn export_openapi_yaml(eps: &[&ApiEndpoint]) -> String {
         if !ep.raw_path.starts_with('/') {
             continue;
         }
-        out.push_str(&format!("  {}:\n", ep.raw_path));
+        let path_key = to_openapi_path(&ep.raw_path);
+        let path_yaml = if path_key.contains([':', '#', '{', '}', ' ']) {
+            format!("\"{path_key}\"")
+        } else {
+            path_key
+        };
+        let summary_escaped = ep.handler_name.replace('"', "\\\"");
+        out.push_str(&format!("  {path_yaml}:\n"));
         out.push_str(&format!("    {}:\n", method_str(ep.method).to_lowercase()));
-        out.push_str(&format!("      summary: {}\n", ep.handler_name));
+        out.push_str(&format!("      summary: \"{summary_escaped}\"\n"));
         out.push_str("      responses:\n        '200':\n          description: OK\n");
     }
     out
@@ -139,12 +167,12 @@ fn export_mermaid(eps: &[&ApiEndpoint]) -> String {
             out.push_str(&format!("  Client->>+{api_node}: {label}\n"));
         } else {
             for c in &ep.callers {
-                let cname = c.file_path.rsplit('/').next().unwrap_or(&c.file_path).replace('.', "_");
+                let cname = mermaid_safe_id(c.file_path.rsplit('/').next().unwrap_or(&c.file_path));
                 out.push_str(&format!("  {cname}->>+{api_node}: {label}\n"));
             }
         }
         for t in &ep.touched_tables {
-            out.push_str(&format!("  {api_node}->>DB_{}: query\n", t.table));
+            out.push_str(&format!("  {api_node}->>DB_{}: query\n", mermaid_safe_id(&t.table)));
         }
         out.push_str(&format!("  deactivate {api_node}\n"));
     }

@@ -112,12 +112,12 @@ pub fn find_touched_tables(
     }
 
     let mut visited = HashSet::new();
-    let mut queue = vec![(route_file, 0usize)];
+    let mut queue = std::collections::VecDeque::from([(route_file, 0usize)]);
     visited.insert(route_file);
     let mut results = Vec::new();
     let mut seen_tables = HashSet::new();
 
-    while let Some((curr, depth)) = queue.pop() {
+    while let Some((curr, depth)) = queue.pop_front() {
         if let Some(hits) = db_edges_by_file.get(curr) {
             for (raw_tbl, line) in hits {
                 let key = raw_tbl.to_lowercase();
@@ -141,7 +141,7 @@ pub fn find_touched_tables(
             if let Some(nexts) = adj.get(curr) {
                 for n in nexts {
                     if visited.insert(*n) {
-                        queue.push((*n, depth + 1));
+                        queue.push_back((*n, depth + 1));
                     }
                 }
             }
@@ -494,11 +494,11 @@ pub fn compute_blast_radius(
 
     let mut ui_set = HashSet::new();
     let mut visited = HashSet::new();
-    let mut queue: Vec<&str> = ep.callers.iter().map(|c| c.file_path.as_str()).collect();
+    let mut queue: std::collections::VecDeque<&str> = ep.callers.iter().map(|c| c.file_path.as_str()).collect();
     for q in &queue {
         visited.insert(*q);
     }
-    while let Some(curr) = queue.pop() {
+    while let Some(curr) = queue.pop_front() {
         let lower = curr.to_lowercase();
         if lower.ends_with(".tsx") || lower.ends_with(".jsx") || lower.ends_with(".vue") || lower.ends_with(".svelte") {
             ui_set.insert(curr.to_string());
@@ -506,7 +506,7 @@ pub fn compute_blast_radius(
         if let Some(parents) = rev_adj.get(curr) {
             for p in parents {
                 if visited.insert(*p) {
-                    queue.push(*p);
+                    queue.push_back(*p);
                 }
             }
         }
@@ -514,9 +514,9 @@ pub fn compute_blast_radius(
 
     let mut downstream = Vec::new();
     let mut seen_down = HashSet::new();
-    let mut fqueue = vec![(ep.file_path.as_str(), 0usize)];
+    let mut fqueue = std::collections::VecDeque::from([(ep.file_path.as_str(), 0usize)]);
     seen_down.insert(ep.file_path.as_str());
-    while let Some((curr, depth)) = fqueue.pop() {
+    while let Some((curr, depth)) = fqueue.pop_front() {
         if depth > 0 {
             downstream.push(curr.to_string());
         }
@@ -524,7 +524,7 @@ pub fn compute_blast_radius(
             if let Some(nexts) = fwd_adj.get(curr) {
                 for n in nexts {
                     if seen_down.insert(*n) {
-                        fqueue.push((*n, depth + 1));
+                        fqueue.push_back((*n, depth + 1));
                     }
                 }
             }

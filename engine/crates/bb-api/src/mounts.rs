@@ -124,7 +124,7 @@ pub fn join_mount_prefix(prefix: &str, raw_path: &str) -> String {
     if p.is_empty() || p == "/" {
         return r.to_string();
     }
-    if r.starts_with(p) {
+    if r == p || r.starts_with(&format!("{p}/")) {
         return r.to_string();
     }
     let sub = r.trim_start_matches('/');

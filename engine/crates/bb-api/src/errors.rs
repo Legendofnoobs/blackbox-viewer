@@ -40,11 +40,20 @@ pub fn extract_status_emits(source: &str, file_path: &str, start_line: u32, wind
         }
     };
 
+    static RE_ROUTE_BOUNDARY: OnceLock<Regex> = OnceLock::new();
+    let re_boundary = RE_ROUTE_BOUNDARY.get_or_init(|| {
+        Regex::new(r#"(?i)^\s*(?:(?:app|router|fastify|server)\.(?:get|post|put|patch|delete)\(|@(?:app|router)\.(?:get|post|put|patch|delete|route)\(|@(?:Get|Post|Put|Patch|Delete)Mapping\(|@(?:Get|Post|Put|Patch|Delete)\(|export\s+(?:async\s+)?(?:function|const)\s+(?:GET|POST|PUT|PATCH|DELETE)\b|#\[(?:get|post|put|patch|delete)\()"#).unwrap()
+    });
+
     for (offset, raw_line) in slice.iter().enumerate() {
         let line_no = idx as u32 + offset as u32 + 1;
         let trimmed = raw_line.trim();
         if trimmed.starts_with("//") || trimmed.starts_with('#') {
             continue;
+        }
+        // Stop scanning at the next route handler declaration to avoid bleeding statuses across routes
+        if offset > 0 && re_boundary.is_match(raw_line) {
+            break;
         }
         for cap in re_js.captures_iter(raw_line) {
             if let Ok(code) = cap[1].parse::<u16>() {
@@ -112,7 +121,6 @@ pub fn caller_handles_errors(source: &str, call_line: u32) -> bool {
         || win.contains("status_code")
         || win.contains("error_for_status")
         || win.contains(".is_err()")
-        || win.contains("match ")
 }
 
 /// Heuristic extraction of response fields accessed on a client call site (for overfetching analysis).
