@@ -3230,6 +3230,17 @@ export class BlackboxCanvas {
     };
     this.drawBorder(view, false, false, false);
 
+    let folderExpandHover: Graphics | null = null;
+    if (node.isFolder) {
+      folderExpandHover = new Graphics();
+      const pal = getCanvasPalette(this.theme);
+      folderExpandHover.roundRect(width - 36, 11, 22, 22, RADIUS_SM);
+      folderExpandHover.fill({ color: pal.accentNum, alpha: 0.16 });
+      folderExpandHover.stroke({ color: pal.accentNum, width: 1.5, pixelLine: true });
+      folderExpandHover.visible = false;
+      container.addChild(folderExpandHover);
+    }
+
     container.on('pointerover', (e) => {
       if (this.isDragging || !this.isCanvasTarget(e.nativeEvent)) {
         return;
@@ -3246,6 +3257,7 @@ export class BlackboxCanvas {
     });
     container.on('pointermove', (e) => {
       if (!this.isCanvasTarget(e.nativeEvent)) {
+        if (folderExpandHover) folderExpandHover.visible = false;
         this.clearHover();
         return;
       }
@@ -3253,6 +3265,10 @@ export class BlackboxCanvas {
       if (node.isFolder) {
         const onExpandBtn = local.x >= view.node.width - 42 && local.y <= 44;
         container.cursor = onExpandBtn ? 'pointer' : local.y <= 44 ? 'grab' : 'pointer';
+        if (folderExpandHover && folderExpandHover.visible !== onExpandBtn) {
+          folderExpandHover.visible = onExpandBtn;
+          this.requestRender();
+        }
       } else {
         container.cursor = local.y <= CARD_HEADER_HEIGHT ? 'grab' : 'pointer';
       }
@@ -5457,9 +5473,6 @@ export class BlackboxCanvas {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code !== 'Space' || e.repeat) {
-        return;
-      }
       const target = e.target as HTMLElement | null;
       if (
         target?.tagName === 'INPUT' ||
@@ -5467,6 +5480,19 @@ export class BlackboxCanvas {
         target?.tagName === 'SELECT' ||
         target?.isContentEditable
       ) {
+        return;
+      }
+      // Allow Enter to expand a selected collapsed folder card
+      if (
+        e.key === 'Enter' &&
+        !e.repeat &&
+        this.selectedPath?.startsWith('__folder__:')
+      ) {
+        e.preventDefault();
+        this.toggleFolderCollapse(this.selectedPath.slice('__folder__:'.length));
+        return;
+      }
+      if (e.code !== 'Space' || e.repeat) {
         return;
       }
       this.spacePanActive = true;
