@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use bb_protocol::{DbColumn, DbEnum, DbForeignKey, DbIndex, DbPolicy, DbRelation, DbTable};
 use regex::Regex;
@@ -22,21 +23,26 @@ fn split_top_level_commas(text: &str) -> Vec<String> {
     let mut current = String::new();
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
-    let mut prev = '\0';
+    let mut chars = text.chars().peekable();
 
-    for ch in text.chars() {
+    while let Some(ch) = chars.next() {
         if let Some(q) = quote {
             current.push(ch);
-            if ch == q && prev != '\\' {
-                quote = None;
+            if ch == q {
+                // In ANSI SQL, doubled single quotes ('') escape a literal quote
+                if q == '\'' && chars.peek() == Some(&'\'') {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                } else {
+                    quote = None;
+                }
             }
-            prev = ch;
             continue;
         }
         if matches!(ch, '\'' | '"' | '`') {
             quote = Some(ch);
             current.push(ch);
-            prev = ch;
             continue;
         }
         match ch {
@@ -57,7 +63,6 @@ fn split_top_level_commas(text: &str) -> Vec<String> {
             }
             _ => current.push(ch),
         }
-        prev = ch;
     }
     let t = current.trim();
     if !t.is_empty() {
@@ -69,18 +74,20 @@ fn split_top_level_commas(text: &str) -> Vec<String> {
 fn find_matching_delim(text: &str, open_idx: usize, open_ch: char, close_ch: char) -> Option<usize> {
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
-    let mut prev = '\0';
-    for (rel, ch) in text[open_idx..].char_indices() {
+    let mut iter = text[open_idx..].char_indices().peekable();
+    while let Some((rel, ch)) = iter.next() {
         if let Some(q) = quote {
-            if ch == q && prev != '\\' {
-                quote = None;
+            if ch == q {
+                if q == '\'' && iter.peek().map(|&(_, c)| c) == Some('\'') {
+                    iter.next();
+                } else {
+                    quote = None;
+                }
             }
-            prev = ch;
             continue;
         }
         if matches!(ch, '\'' | '"' | '`') {
             quote = Some(ch);
-            prev = ch;
             continue;
         }
         if ch == open_ch {
@@ -91,9 +98,49 @@ fn find_matching_delim(text: &str, open_idx: usize, open_ch: char, close_ch: cha
                 return Some(open_idx + rel);
             }
         }
-        prev = ch;
     }
     None
+}
+
+fn strip_sql_single_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_sq = false;
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_sq {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                } else {
+                    in_sq = false;
+                }
+            }
+            continue;
+        }
+        if ch == '\'' {
+            in_sq = true;
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn strip_prisma_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_dq = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' if i == 0 || bytes[i - 1] != b'\\' => in_dq = !in_dq,
+            b'/' if !in_dq && i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                return &line[..i];
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    line
 }
 
 fn strip_sql_comments(sql: &str) -> String {
@@ -159,7 +206,11 @@ pub fn detect_sql_dialect(raw_sql: &str) -> &'static str {
     if s.contains("AUTOINCREMENT") || s.contains("PRAGMA ") {
         return "sqlite";
     }
-    if s.contains("SERIAL") || s.contains("JSONB") || s.contains("TIMESTAMPTZ") || s.contains("AS ENUM") || s.contains("UUID") {
+    static RE_PG_DIALECT: OnceLock<Regex> = OnceLock::new();
+    let re_pg = RE_PG_DIALECT.get_or_init(|| {
+        Regex::new(r"\b(?:SERIAL|BIGSERIAL|SMALLSERIAL|JSONB|TIMESTAMPTZ|UUID)\b|AS\s+ENUM\b").unwrap()
+    });
+    if re_pg.is_match(&s) {
         return "postgresql";
     }
     "sql"
@@ -261,9 +312,10 @@ fn parse_sql_column_def(
         .map(|m| rest[..m.start()].trim())
         .unwrap_or(rest);
     let col_type = raw_type.split_whitespace().collect::<Vec<_>>().join(" ");
-    let upper_rest = rest.to_uppercase();
-    let is_pk = Regex::new(r"(?i)\bPRIMARY\s+KEY\b").unwrap().is_match(rest);
-    let is_unique = Regex::new(r"(?i)\bUNIQUE\b").unwrap().is_match(rest);
+    let unquoted_rest = strip_sql_single_quoted(rest);
+    let upper_rest = unquoted_rest.to_uppercase();
+    let is_pk = Regex::new(r"(?i)\bPRIMARY\s+KEY\b").unwrap().is_match(&unquoted_rest);
+    let is_unique = Regex::new(r"(?i)\bUNIQUE\b").unwrap().is_match(&unquoted_rest);
     let is_not_null = upper_rest.contains("NOT NULL") || is_pk;
     let default_re = Regex::new(r"(?i)\bDEFAULT\s+('(?:''|[^'])*'|\([^)]*\)|[^\s,]+)").unwrap();
     let default_value = default_re.captures(rest).map(|c| c[1].to_string());
@@ -346,35 +398,80 @@ pub fn parse_sql_content(
         }
     }
 
+    // Process CREATE TABLE and DROP TABLE in source order so `DROP TABLE x; CREATE TABLE x (...)`
+    // does not destroy the newly created table.
     let create_re = Regex::new(r#"(?i)CREATE\s+(?:TEMP(?:ORARY)?\s+|UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(["'`\w.]+)\s*\("#).unwrap();
+    let drop_re = Regex::new(r#"(?i)DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([^;]+)"#).unwrap();
+
+    enum TableStmt {
+        Create { start: usize, end: usize },
+        Drop { start: usize, list: String },
+    }
+    let mut stmts: Vec<TableStmt> = Vec::new();
     let mut pos = 0usize;
     while let Some(cap) = create_re.captures_at(&sql, pos) {
         let m = cap.get(0).unwrap();
-        let raw_ident = cap[1].replace(['"', '\'', '`', '[', ']'], "");
-        let dot_parts: Vec<&str> = raw_ident.split('.').collect();
-        let namespace = if dot_parts.len() > 1 {
-            Some(dot_parts[dot_parts.len() - 2].to_string())
-        } else {
-            None
-        };
-        let table_name = unquote_ident(&cap[1]);
         let open_idx = m.end() - 1;
         let Some(close_idx) = find_matching_delim(&sql, open_idx, '(', ')') else {
             pos = m.end();
             continue;
         };
-        let line = line_number_at(&sql, m.start());
-        let body = &sql[open_idx + 1..close_idx];
-        let table = ensure_table(tables, &table_name, source_path, line);
-        if namespace.is_some() {
-            table.schema_namespace = namespace;
-        }
-        table.source_path = source_path.to_string();
-        table.line = line;
-        for def in split_top_level_commas(body) {
-            parse_sql_column_def(&def, table, source_path, line, relations);
-        }
+        stmts.push(TableStmt::Create { start: m.start(), end: close_idx + 1 });
         pos = close_idx + 1;
+    }
+    for cap in drop_re.captures_iter(&sql) {
+        let m = cap.get(0).unwrap();
+        stmts.push(TableStmt::Drop { start: m.start(), list: cap[1].to_string() });
+    }
+    stmts.sort_by_key(|s| match s {
+        TableStmt::Create { start, .. } | TableStmt::Drop { start, .. } => *start,
+    });
+    for stmt in stmts {
+        match stmt {
+            TableStmt::Create { start, end } => {
+                let slice = &sql[start..end];
+                let Some(cap) = create_re.captures(slice) else { continue };
+                let m = cap.get(0).unwrap();
+                let raw_ident = cap[1].replace(['"', '\'', '`', '[', ']'], "");
+                let dot_parts: Vec<&str> = raw_ident.split('.').collect();
+                let namespace = if dot_parts.len() > 1 {
+                    Some(dot_parts[dot_parts.len() - 2].to_string())
+                } else {
+                    None
+                };
+                let table_name = unquote_ident(&cap[1]);
+                let open_idx = start + m.end() - 1;
+                let close_idx = end - 1;
+                let line = line_number_at(&sql, start);
+                let body = &sql[open_idx + 1..close_idx];
+                let table = ensure_table(tables, &table_name, source_path, line);
+                if namespace.is_some() {
+                    table.schema_namespace = namespace;
+                }
+                table.source_path = source_path.to_string();
+                table.line = line;
+                for def in split_top_level_commas(body) {
+                    parse_sql_column_def(&def, table, source_path, line, relations);
+                }
+            }
+            TableStmt::Drop { list, .. } => {
+                for item in split_top_level_commas(&list) {
+                    let first = item.split_whitespace().next().unwrap_or("");
+                    if first.is_empty()
+                        || first.eq_ignore_ascii_case("CASCADE")
+                        || first.eq_ignore_ascii_case("RESTRICT")
+                    {
+                        continue;
+                    }
+                    let name_lower = unquote_ident(first).to_lowercase();
+                    tables.remove(&name_lower);
+                    relations.retain(|r| {
+                        r.from_table.to_lowercase() != name_lower
+                            && r.to_table.to_lowercase() != name_lower
+                    });
+                }
+            }
+        }
     }
 
     // RLS
@@ -384,7 +481,7 @@ pub fn parse_sql_content(
             t.rls_enabled = true;
         }
     }
-    let policy_re = Regex::new(r#"(?is)CREATE\s+POLICY\s+["'`]?([^"'`\s]+)["'`]?\s+ON\s+(["'`\w.]+)(?:\s+FOR\s+(\w+))?(?:.*?USING\s*\(([^)]+)\))?"#).unwrap();
+    let policy_re = Regex::new(r#"(?is)CREATE\s+POLICY\s+["'`]?([^"'`\s]+)["'`]?\s+ON\s+(["'`\w.]+)(?:\s+FOR\s+(\w+))?(?:[^;]*?USING\s*\(([^)]+)\))?"#).unwrap();
     for cap in policy_re.captures_iter(&sql) {
         if let Some(t) = tables.get_mut(&unquote_ident(&cap[2]).to_lowercase()) {
             t.rls_enabled = true;
@@ -396,18 +493,8 @@ pub fn parse_sql_content(
         }
     }
 
-    // DROP TABLE
-    let drop_re = Regex::new(r#"(?i)DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(["'`\w.]+)"#).unwrap();
-    for cap in drop_re.captures_iter(&sql) {
-        let name_lower = unquote_ident(&cap[1]).to_lowercase();
-        tables.remove(&name_lower);
-        relations.retain(|r| {
-            r.from_table.to_lowercase() != name_lower && r.to_table.to_lowercase() != name_lower
-        });
-    }
-
-    // ALTER TABLE
-    let alter_re = Regex::new(r#"(?is)ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(["'`\w.]+)\s+([^;]+);"#).unwrap();
+    // ALTER TABLE (allow optional EOF if last statement lacks semicolon)
+    let alter_re = Regex::new(r#"(?is)ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(["'`\w.]+)\s+([^;]+)(?:;|$)"#).unwrap();
     let add_col_re = Regex::new(r"(?is)^ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(.+)$").unwrap();
     let drop_col_re = Regex::new(r#"(?i)^DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?(["'`\w]+)"#).unwrap();
     for cap in alter_re.captures_iter(&sql) {
@@ -421,7 +508,11 @@ pub fn parse_sql_content(
                 parse_sql_column_def(&ac[1], table, source_path, line, relations);
             } else if let Some(dc) = drop_col_re.captures(clause.trim()) {
                 let col_name = unquote_ident(&dc[1]);
-                if !col_name.eq_ignore_ascii_case("CONSTRAINT") {
+                let upper = col_name.to_ascii_uppercase();
+                if !matches!(
+                    upper.as_str(),
+                    "CONSTRAINT" | "INDEX" | "KEY" | "PRIMARY" | "FOREIGN" | "CHECK"
+                ) {
                     let lower = col_name.to_lowercase();
                     table.columns.retain(|c| c.name.to_lowercase() != lower);
                     table.primary_key.retain(|p| p.to_lowercase() != lower);
@@ -499,7 +590,7 @@ pub fn parse_prisma_content(
             let mut values = Vec::new();
             i += 1;
             while i < lines.len() && !lines[i].trim().starts_with('}') {
-                let vl = lines[i].split("//").next().unwrap_or("").trim();
+                let vl = strip_prisma_line_comment(lines[i]).trim();
                 if !vl.is_empty() && !vl.starts_with("@@") {
                     if let Some(first) = vl.split_whitespace().next() {
                         values.push(first.to_string());
@@ -507,12 +598,16 @@ pub fn parse_prisma_content(
                 }
                 i += 1;
             }
-            enums.push(DbEnum {
-                name,
-                values,
-                source_path: source_path.to_string(),
-                line: start_line,
-            });
+            if let Some(existing) = enums.iter_mut().find(|e| e.name.eq_ignore_ascii_case(&name)) {
+                existing.values = values;
+            } else {
+                enums.push(DbEnum {
+                    name,
+                    values,
+                    source_path: source_path.to_string(),
+                    line: start_line,
+                });
+            }
             i += 1;
             continue;
         }
@@ -527,7 +622,7 @@ pub fn parse_prisma_content(
             i += 1;
             while i < lines.len() && !lines[i].trim().starts_with('}') {
                 let line_no = (i + 1) as u32;
-                let body = lines[i].split("//").next().unwrap_or("").trim();
+                let body = strip_prisma_line_comment(lines[i]).trim();
                 i += 1;
                 if body.is_empty() {
                     continue;
@@ -1164,30 +1259,44 @@ pub fn parse_gorm_content(
             let is_pk = tag.to_lowercase().contains("primarykey");
             let is_uniq = tag.to_lowercase().contains("unique");
             let is_null = go_type.starts_with('*') && !tag.to_lowercase().contains("not null") && !is_pk;
-            table.columns.push(DbColumn {
-                name: col.clone(),
-                col_type: go_type.trim_start_matches('*').to_string(),
-                nullable: is_null,
-                primary_key: is_pk,
-                unique: is_uniq,
-                default_value: None,
-                pii_category: None,
-                foreign_key: None,
-            });
-            if is_pk && !table.primary_key.contains(&col) {
-                table.primary_key.push(col);
+            let base_type = go_type.trim_start_matches("[]").trim_start_matches('*');
+            let is_assoc = fk_tag_re.is_match(tag)
+                && base_type.starts_with(|c: char| c.is_ascii_uppercase())
+                && !matches!(base_type, "Time");
+            if !is_assoc {
+                table.columns.push(DbColumn {
+                    name: col.clone(),
+                    col_type: go_type.trim_start_matches('*').to_string(),
+                    nullable: is_null,
+                    primary_key: is_pk,
+                    unique: is_uniq,
+                    default_value: None,
+                    pii_category: None,
+                    foreign_key: None,
+                });
+                if is_pk && !table.primary_key.contains(&col) {
+                    table.primary_key.push(col);
+                }
             }
             if let Some(fk) = fk_tag_re.captures(tag) {
-                let target = go_type.trim_start_matches('*');
+                let target = base_type;
                 if target.starts_with(|c: char| c.is_ascii_uppercase()) {
                     add_relation_unique(
                         relations,
                         DbRelation {
                             id: String::new(),
                             name: None,
-                            from_table: table.name.clone(),
+                            from_table: if go_type.starts_with("[]") {
+                                target.to_string()
+                            } else {
+                                table.name.clone()
+                            },
                             from_columns: vec![fk[1].to_string()],
-                            to_table: target.to_string(),
+                            to_table: if go_type.starts_with("[]") {
+                                table.name.clone()
+                            } else {
+                                target.to_string()
+                            },
                             to_columns: vec!["id".to_string()],
                             cardinality: "N:1".to_string(),
                             on_delete: None,
