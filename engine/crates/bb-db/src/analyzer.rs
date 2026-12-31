@@ -1,8 +1,54 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 use bb_protocol::{
     DbColumn, DbDiagnostic, DbHealthPenalty, DbRelation, DbSourceFile, DbTable,
 };
 use regex::Regex;
+
+fn re_block_comment() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?s)/\*.*?\*/").unwrap())
+}
+
+fn re_line_comment() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)--[^\n]*").unwrap())
+}
+
+fn re_add_not_null() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(["'`\w.]+)\s+ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(["'`\w]+)\s+([^;,\n]+)"#).unwrap())
+}
+
+fn re_not_null() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\bNOT\s+NULL\b").unwrap())
+}
+
+fn re_create_table() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(["'`\w.]+)"#).unwrap())
+}
+
+fn re_create_index() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)CREATE\s+(UNIQUE\s+)?INDEX\s+(CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(["'`\w.]+)\s+ON\s+(["'`\w.]+)"#).unwrap())
+}
+
+fn re_alter_type() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(["'`\w.]+)\s+ALTER\s+(?:COLUMN\s+)?(["'`\w]+)\s+(?:SET\s+DATA\s+)?TYPE\s+([^;,\n]+)"#).unwrap())
+}
+
+fn re_drop_table() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(["'`\w.]+)"#).unwrap())
+}
+
+fn re_drop_col() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(["'`\w.]+)\s+DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?(["'`\w]+)"#).unwrap())
+}
 
 pub fn detect_pii_category(column_name: &str) -> Option<&'static str> {
     let lower = column_name.to_lowercase();
@@ -130,18 +176,14 @@ pub fn lint_sql_migration(raw_sql: &str, source_path: &str, dialect: Option<&str
     let mut rollback: Vec<String> = Vec::new();
     let is_postgres = matches!(dialect, None | Some("postgresql") | Some("postgres") | Some("sql"));
 
-    let comment_re = Regex::new(r"(?s)/\*.*?\*/").unwrap();
-    let without_block = comment_re.replace_all(raw_sql, |caps: &regex::Captures| {
+    let without_block = re_block_comment().replace_all(raw_sql, |caps: &regex::Captures| {
         caps[0].chars().map(|c| if c == '\n' { '\n' } else { ' ' }).collect::<String>()
     });
-    let line_comment_re = Regex::new(r"(?m)--[^\n]*").unwrap();
-    let cleaned = line_comment_re.replace_all(&without_block, |caps: &regex::Captures| {
+    let cleaned = re_line_comment().replace_all(&without_block, |caps: &regex::Captures| {
         " ".repeat(caps[0].len())
     });
 
-    let add_nn_re = Regex::new(r#"(?i)ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(["'`\w.]+)\s+ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(["'`\w]+)\s+([^;,\n]+)"#).unwrap();
-    let nn_re = Regex::new(r"(?i)\bNOT\s+NULL\b").unwrap();
-    for cap in add_nn_re.captures_iter(&cleaned) {
+    for cap in re_add_not_null().captures_iter(&cleaned) {
         let m = cap.get(0).unwrap();
         let tbl = cap[1].trim_matches(|c| matches!(c, '"' | '\'' | '`'));
         let col = cap[2].trim_matches(|c| matches!(c, '"' | '\'' | '`'));
@@ -164,20 +206,18 @@ pub fn lint_sql_migration(raw_sql: &str, source_path: &str, dialect: Option<&str
                 source_path: source_path.to_string(),
                 line,
                 message: format!("Adding NOT NULL column \"{col}\" to \"{tbl}\" without a DEFAULT will fail on non-empty tables or rewrite the table."),
-                fix_sql: Some(format!("ALTER TABLE {tbl} ADD COLUMN {col} {};", nn_re.replace_all(rest, "").trim())),
+                fix_sql: Some(format!("ALTER TABLE {tbl} ADD COLUMN {col} {};", re_not_null().replace_all(rest, "").trim())),
             });
         }
         rollback.insert(0, format!("ALTER TABLE {tbl} DROP COLUMN IF EXISTS {col};"));
     }
 
-    let create_tbl_re = Regex::new(r#"(?i)CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(["'`\w.]+)"#).unwrap();
-    for cap in create_tbl_re.captures_iter(&cleaned) {
+    for cap in re_create_table().captures_iter(&cleaned) {
         let tbl = cap[1].trim_matches(|c| matches!(c, '"' | '\'' | '`'));
         rollback.insert(0, format!("DROP TABLE IF EXISTS {tbl};"));
     }
 
-    let create_idx_re = Regex::new(r#"(?i)CREATE\s+(UNIQUE\s+)?INDEX\s+(CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(["'`\w.]+)\s+ON\s+(["'`\w.]+)"#).unwrap();
-    for cap in create_idx_re.captures_iter(&cleaned) {
+    for cap in re_create_index().captures_iter(&cleaned) {
         let is_unique = cap.get(1).is_some();
         let is_concurrent = cap.get(2).is_some();
         let idx_name = cap[3].trim_matches(|c| matches!(c, '"' | '\'' | '`'));
@@ -200,8 +240,7 @@ pub fn lint_sql_migration(raw_sql: &str, source_path: &str, dialect: Option<&str
         rollback.insert(0, format!("DROP INDEX IF EXISTS {idx_name};"));
     }
 
-    let alter_type_re = Regex::new(r#"(?i)ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(["'`\w.]+)\s+ALTER\s+(?:COLUMN\s+)?(["'`\w]+)\s+(?:SET\s+DATA\s+)?TYPE\s+([^;,\n]+)"#).unwrap();
-    for cap in alter_type_re.captures_iter(&cleaned) {
+    for cap in re_alter_type().captures_iter(&cleaned) {
         let tbl = cap[1].trim_matches(|c| matches!(c, '"' | '\'' | '`'));
         let col = cap[2].trim_matches(|c| matches!(c, '"' | '\'' | '`'));
         let line = line_number_at(&cleaned, cap.get(0).unwrap().start());
@@ -218,8 +257,7 @@ pub fn lint_sql_migration(raw_sql: &str, source_path: &str, dialect: Option<&str
         });
     }
 
-    let drop_tbl_re = Regex::new(r#"(?i)DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(["'`\w.]+)"#).unwrap();
-    for cap in drop_tbl_re.captures_iter(&cleaned) {
+    for cap in re_drop_table().captures_iter(&cleaned) {
         let tbl = cap[1].trim_matches(|c| matches!(c, '"' | '\'' | '`'));
         let line = line_number_at(&cleaned, cap.get(0).unwrap().start());
         diagnostics.push(DbDiagnostic {
@@ -236,8 +274,7 @@ pub fn lint_sql_migration(raw_sql: &str, source_path: &str, dialect: Option<&str
         rollback.insert(0, format!("-- Restore table {tbl} from backup / previous migration"));
     }
 
-    let drop_col_re = Regex::new(r#"(?i)ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(["'`\w.]+)\s+DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?(["'`\w]+)"#).unwrap();
-    for cap in drop_col_re.captures_iter(&cleaned) {
+    for cap in re_drop_col().captures_iter(&cleaned) {
         let col = cap[2].trim_matches(|c| matches!(c, '"' | '\'' | '`'));
         if col.eq_ignore_ascii_case("CONSTRAINT") {
             continue;

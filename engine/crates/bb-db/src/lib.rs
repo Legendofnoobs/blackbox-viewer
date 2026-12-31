@@ -4,6 +4,7 @@ pub mod parsers;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use bb_protocol::{
@@ -579,8 +580,14 @@ fn find_tables_code_usages(root: &Path, schema: &DbSchemaResult, table_names: &[
         patterns.push(Regex::new(&format!(r"\bgetRepository\(\s*{escaped}\s*\)")).unwrap());
         patterns.push(Regex::new(&format!(r"\b(?:from|into|update)\(\s*{esc_lower}s?\s*\)")).unwrap());
     }
-    let read_re = Regex::new(r"(?i)\b(?:SELECT|FROM|JOIN|findMany|findUnique|findFirst|count|aggregate|groupBy|getRepository|findOne|find)\b").unwrap();
-    let write_re = Regex::new(r"(?i)\b(?:INSERT|INTO|UPDATE|DELETE|create|createMany|update|updateMany|upsert|delete|deleteMany|save|remove|insert)\b").unwrap();
+    static READ_RE: OnceLock<Regex> = OnceLock::new();
+    static WRITE_RE: OnceLock<Regex> = OnceLock::new();
+    let read_re = READ_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:SELECT|FROM|JOIN|findMany|findUnique|findFirst|count|aggregate|groupBy|getRepository|findOne|find)\b").unwrap()
+    });
+    let write_re = WRITE_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:INSERT|INTO|UPDATE|DELETE|create|createMany|update|updateMany|upsert|delete|deleteMany|save|remove|insert)\b").unwrap()
+    });
 
     let walker = WalkBuilder::new(root)
         .hidden(false)
