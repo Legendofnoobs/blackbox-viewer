@@ -1,5 +1,5 @@
 import { CustomSelect, CustomSlider } from './controls';
-import { fileBasename, SVG_NS } from './shared/domUtils';
+import { fileBasename, prefersReducedMotion, SVG_NS } from './shared/domUtils';
 import { exportToDbml, exportToMermaid, exportToSqlDdl } from './erdExport';
 import { checkIndexCoverage, findShortestJoinPath, type JoinPathResult } from './erdQueries';
 import { cloneSchemaForDraft, generateDraftMigrationSql } from './erdScratchpad';
@@ -2264,6 +2264,14 @@ export class ErdView {
     this.targetCamX = x;
     this.targetCamY = y;
     this.targetZoom = zoom;
+    if (prefersReducedMotion()) {
+      this.syncTargetToCurrent();
+      this.camX = x;
+      this.camY = y;
+      this.zoom = zoom;
+      this.applyTransform();
+      return;
+    }
     if (this.animRafId !== null) return;
     const tick = () => {
       const ease = 0.24;
