@@ -258,14 +258,6 @@ function placeInMasonry(
   return Math.max(...colHeights, startY);
 }
 
-function prefersReducedMotion(): boolean {
-  try {
-    return prefersReducedMotion();
-  } catch {
-    return false;
-  }
-}
-
 export class ApiView {
   private readonly root: HTMLElement;
   private readonly liveRegion: HTMLElement;
