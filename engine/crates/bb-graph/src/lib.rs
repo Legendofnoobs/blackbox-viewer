@@ -625,6 +625,7 @@ fn recompute_graph_metrics_with_rules(graph: &mut GraphResult, rules: &[Architec
         }
         n.is_hub = n.incoming_count >= 8;
         n.is_unreferenced = n.incoming_count == 0
+            && !is_migration_file(&n.file.relative_path)
             && !matches!(
                 n.file.category,
                 FileCategory::UiComponent
@@ -654,6 +655,20 @@ fn recompute_graph_metrics_with_rules(graph: &mut GraphResult, rules: &[Architec
     graph.stats.rule_violations = rule_violations;
     graph.stats.cochange_pairs = cochange_pairs;
     graph.stats.health_score = health_score;
+}
+
+fn is_migration_file(relative_path: &str) -> bool {
+    let lower = relative_path.to_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    lower.starts_with("migrations/")
+        || lower.contains("/migrations/")
+        || lower.starts_with("migrate/")
+        || lower.contains("/migrate/")
+        || lower.contains("/alembic/versions/")
+        || lower.starts_with("alembic/versions/")
+        || (lower.ends_with(".sql") && base.contains("migration"))
+        || base.ends_with(".migration.ts")
+        || base.ends_with(".migration.js")
 }
 
 fn canonical_pair(a: &str, b: &str) -> (String, String) {
@@ -2444,5 +2459,23 @@ mod tests {
         );
         let res = explode_file_symbols(root, "src/sample.ts").unwrap();
         assert!(res.edges.is_empty(), "comment/string mentions must not produce call edges");
+    }
+
+    #[test]
+    fn migration_files_are_not_marked_unreferenced() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(root, "db/migrations/001_init.sql", "CREATE TABLE users (id INT PRIMARY KEY);\n");
+        write_file(root, "migrations/20260101_add_posts.ts", "export async function up() {}\n");
+        write_file(root, "src/unused_helper.ts", "export const orphan = 1;\n");
+
+        let graph = build_repository_graph(root, false).unwrap();
+        for rel in ["db/migrations/001_init.sql", "migrations/20260101_add_posts.ts"] {
+            if let Some(node) = graph.nodes.iter().find(|n| n.file.relative_path == rel) {
+                assert!(!node.is_unreferenced, "{rel} should not be flagged as unreferenced");
+            }
+        }
+        let unused = graph.nodes.iter().find(|n| n.file.relative_path == "src/unused_helper.ts").unwrap();
+        assert!(unused.is_unreferenced, "ordinary unimported helper should stay unreferenced");
     }
 }
