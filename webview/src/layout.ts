@@ -11,15 +11,24 @@ export interface LayoutNode {
   isFolder?: boolean;
   folderPath?: string;
   folderFileCount?: number;
+  folderDirectFileCount?: number;
   folderTotalLines?: number;
   folderModifiedCount?: number;
   folderCycleCount?: number;
+  folderBackwardsCount?: number;
+  folderRuleViolationCount?: number;
+  folderUnreferencedCount?: number;
+  folderLanguages?: Array<{ language: string; count: number }>;
+  folderDescendantPaths?: string[];
 }
 
 export interface LayoutSection {
   id: string;
   label: string;
   count: number;
+  directCount?: number;
+  childFolderCount?: number;
+  descendantPaths?: string[];
   x: number;
   y: number;
   width: number;
@@ -945,12 +954,7 @@ interface FolderTreeNode {
   children: Map<string, FolderTreeNode>;
 }
 
-function layoutByGroups(
-  nodes: GraphNode[],
-  edges: GraphEdge[],
-  collapsedFolders: Set<string>,
-  foldState?: FoldState
-): CanvasLayout {
+function buildCompressedFolderTree(nodes: GraphNode[]): FolderTreeNode {
   const root: FolderTreeNode = {
     name: 'root',
     path: '',
@@ -994,7 +998,53 @@ function layoutByGroups(
     return node;
   };
 
-  const tree = compress(root);
+  return compress(root);
+}
+
+/**
+ * Returns the compressed top-level folder paths to collapse by default on large repos.
+ * Handles both single-child compressed folders (e.g. `backend-py/routes`) and
+ * single-root wrapper directories (e.g. `src/` containing multiple subfolders).
+ */
+export function getCollapsibleTopLevelFolderPaths(nodes: GraphNode[]): string[] {
+  let curr = buildCompressedFolderTree(nodes);
+  // Descend through single-root wrapper directories (e.g. `src/`) so large single-root repos still collapse cleanly
+  while (curr.files.length === 0 && curr.children.size === 1) {
+    const only = Array.from(curr.children.values())[0];
+    if (only.children.size === 0) {
+      break;
+    }
+    curr = only;
+  }
+  if (curr.children.size === 0) {
+    return [];
+  }
+  return Array.from(curr.children.values()).map((c) => c.path);
+}
+
+/**
+ * Returns all collapsible folder paths in the compressed tree.
+ */
+export function getAllFolderPaths(nodes: GraphNode[]): string[] {
+  const tree = buildCompressedFolderTree(nodes);
+  const paths: string[] = [];
+  const walk = (n: FolderTreeNode) => {
+    for (const child of n.children.values()) {
+      paths.push(child.path);
+      walk(child);
+    }
+  };
+  walk(tree);
+  return paths;
+}
+
+function layoutByGroups(
+  nodes: GraphNode[],
+  edges: GraphEdge[],
+  collapsedFolders: Set<string>,
+  foldState?: FoldState
+): CanvasLayout {
+  const tree = buildCompressedFolderTree(nodes);
   const placed: LayoutNode[] = [];
   const sections: LayoutSection[] = [];
 
@@ -1023,26 +1073,47 @@ function layoutByGroups(
     sections: LayoutSection[];
   }
 
-  const isLarge = nodes.length > 24;
-  const groupCardGapX = isLarge ? 140 : CARD_GAP_X;
-  const groupRowGapY = isLarge ? 110 : ROW_GAP_Y;
-  const SUB_PAD_X = isLarge ? 44 : 22;
-  const SUB_PAD_TOP = isLarge ? 60 : 44;
-  const SUB_PAD_BOTTOM = isLarge ? 40 : 22;
-  const SUB_GAP = isLarge ? 220 : 36;
-  const ROOT_GAP = isLarge ? 340 : 36;
+  // Smoothly ramp spacing as repo size grows instead of a jarring cliff at 24 files
+  const scaleT = Math.max(0, Math.min(1, (nodes.length - 16) / 64));
+  const lerp = (a: number, b: number, t: number) => Math.round(a + (b - a) * t);
+  const useSpiral = nodes.length > 40;
+  const groupCardGapX = lerp(CARD_GAP_X, 96, scaleT);
+  const groupRowGapY = lerp(ROW_GAP_Y, 76, scaleT);
+  const SUB_PAD_X = lerp(22, 38, scaleT);
+  const SUB_PAD_TOP = lerp(44, 56, scaleT);
+  const SUB_PAD_BOTTOM = lerp(22, 34, scaleT);
+  const SUB_GAP = lerp(36, 128, scaleT);
+  const ROOT_GAP = lerp(44, 180, scaleT);
 
   const packFolder = (folder: FolderTreeNode, depth: number): BoxResult => {
     const isRoot = folder.path === '';
     if (!isRoot && collapsedFolders.has(folder.path)) {
       const folderId = `__folder__:${folder.path}`;
       const descendants = collectAllFiles(folder);
+      const descendantPaths: string[] = [];
+      const langCounts = new Map<string, number>();
+      let totalLines = 0;
+      let modifiedCount = 0;
+      let cycleCount = 0;
+      let backwardsCount = 0;
+      let ruleViolationCount = 0;
+      let unreferencedCount = 0;
+      let churnSum = 0;
       for (const f of descendants) {
         collapsedRedirect.set(f.file.relativePath, folderId);
+        descendantPaths.push(f.file.relativePath);
+        totalLines += f.file.lineCount;
+        if (f.gitStatus !== null) modifiedCount++;
+        if (f.inCycle) cycleCount++;
+        backwardsCount += f.backwardsCount ?? 0;
+        ruleViolationCount += f.ruleViolationCount ?? 0;
+        if (f.isUnreferenced) unreferencedCount++;
+        churnSum += f.churnCount;
+        langCounts.set(f.file.language, (langCounts.get(f.file.language) ?? 0) + 1);
       }
-      const totalLines = descendants.reduce((sum, f) => sum + f.file.lineCount, 0);
-      const modifiedCount = descendants.filter((f) => f.gitStatus !== null).length;
-      const cycleCount = descendants.filter((f) => f.inCycle).length;
+      const folderLanguages = Array.from(langCounts.entries())
+        .map(([language, count]) => ({ language, count }))
+        .sort((a, b) => b.count - a.count || a.language.localeCompare(b.language));
       const syntheticData: GraphNode = {
         file: {
           relativePath: folderId,
@@ -1060,14 +1131,15 @@ function layoutByGroups(
         outgoingCount: 0,
         incomingCount: 0,
         inCycle: cycleCount > 0,
-        backwardsCount: 0,
+        backwardsCount,
+        ruleViolationCount,
         isHub: false,
-        isUnreferenced: false,
-        churnCount: descendants.reduce((sum, f) => sum + f.churnCount, 0),
+        isUnreferenced: unreferencedCount > 0,
+        churnCount: churnSum,
         gitStatus: modifiedCount > 0 ? 'M' : null,
         summary: null,
       };
-      const fh = 124;
+      const fh = 128;
       return {
         width: CARD_WIDTH,
         height: fh,
@@ -1081,9 +1153,15 @@ function layoutByGroups(
             isFolder: true,
             folderPath: folder.path,
             folderFileCount: descendants.length,
+            folderDirectFileCount: folder.files.length,
             folderTotalLines: totalLines,
             folderModifiedCount: modifiedCount,
             folderCycleCount: cycleCount,
+            folderBackwardsCount: backwardsCount,
+            folderRuleViolationCount: ruleViolationCount,
+            folderUnreferencedCount: unreferencedCount,
+            folderLanguages,
+            folderDescendantPaths: descendantPaths,
           },
         ],
         sections: [],
@@ -1202,36 +1280,28 @@ function layoutByGroups(
       cursorY += filesH + (sortedChildren.length > 0 ? (isRoot ? ROOT_GAP : SUB_GAP) : 0);
     }
 
-    // 2. Scatter nested child folders organically on large repos (or balanced pack on small repos)
+    // 2. Pack nested child folders in stable architectural/alphabetical order so expanding one folder doesn't shuffle siblings
     if (sortedChildren.length > 0) {
       const childBoxes = sortedChildren.map((c) => ({ node: c, box: packFolder(c, depth + 1) }));
       const startX = isRoot ? 0 : SUB_PAD_X;
       const gap = isRoot ? ROOT_GAP : SUB_GAP;
-      const orderedBoxes =
-        isLarge && childBoxes.length > 2
-          ? [...childBoxes].sort(
-              (a, b) =>
-                b.box.width * b.box.height - a.box.width * a.box.height ||
-                a.node.name.localeCompare(b.node.name)
-            )
-          : childBoxes;
 
       const packedChildren =
-        isLarge && orderedBoxes.length > 2
+        useSpiral && childBoxes.length > 2
           ? scatterBoxesSpiral(
-              orderedBoxes.map(({ box }) => ({ width: box.width, height: box.height })),
+              childBoxes.map(({ box }) => ({ width: box.width, height: box.height })),
               gap,
               isRoot ? 1.5 : 1.35
             )
           : packBoxesBalanced(
-              orderedBoxes.map(({ box }) => ({ width: box.width, height: box.height })),
+              childBoxes.map(({ box }) => ({ width: box.width, height: box.height })),
               gap,
               isRoot ? 1.55 : 1.35,
               contentW
             );
 
-      for (let i = 0; i < orderedBoxes.length; i++) {
-        const { box } = orderedBoxes[i];
+      for (let i = 0; i < childBoxes.length; i++) {
+        const { box } = childBoxes[i];
         const pos = packedChildren.positions[i];
         const ox = startX + pos.x;
         const oy = cursorY + pos.y;
@@ -1257,10 +1327,14 @@ function layoutByGroups(
 
     const totalW = contentW + SUB_PAD_X * 2;
     const totalH = cursorY + SUB_PAD_BOTTOM;
+    const allDescendantPaths = collectAllFiles(folder).map((f) => f.file.relativePath);
     localSections.unshift({
       id: `group:${folder.path}`,
       label: folder.name,
       count: countTotalFiles(folder),
+      directCount: folder.files.length,
+      childFolderCount: folder.children.size,
+      descendantPaths: allDescendantPaths,
       x: 0,
       y: 0,
       width: totalW,
@@ -1286,7 +1360,17 @@ function layoutByGroups(
   const reroutedEdges: GraphEdge[] = [];
   const aggMap = new Map<
     string,
-    { source: string; target: string; count: number; routeCount: number; cycle: boolean; backwards: boolean; line: number; sampleLabel: string }
+    {
+      source: string;
+      target: string;
+      count: number;
+      routeCount: number;
+      cycle: boolean;
+      backwards: boolean;
+      ruleViolation: boolean;
+      line: number;
+      sampleLabel: string;
+    }
   >();
 
   for (const e of edges) {
@@ -1312,6 +1396,9 @@ function layoutByGroups(
       if (e.isBackwardsEdge) {
         existing.backwards = true;
       }
+      if (e.isRuleViolation) {
+        existing.ruleViolation = true;
+      }
     } else {
       aggMap.set(key, {
         source: src,
@@ -1320,6 +1407,7 @@ function layoutByGroups(
         routeCount: e.kind === 'routeCall' ? 1 : 0,
         cycle: e.isCycleEdge,
         backwards: e.isBackwardsEdge ?? false,
+        ruleViolation: e.isRuleViolation === true,
         line: 1,
         sampleLabel: e.label,
       });
@@ -1341,6 +1429,7 @@ function layoutByGroups(
       line: agg.line,
       isCycleEdge: agg.cycle,
       isBackwardsEdge: agg.backwards,
+      isRuleViolation: agg.ruleViolation,
     });
   }
 
