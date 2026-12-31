@@ -144,11 +144,13 @@ fn strip_prisma_line_comment(line: &str) -> &str {
 }
 
 fn strip_sql_comments(sql: &str) -> String {
-    let block_re = Regex::new(r"(?s)/\*.*?\*/").unwrap();
+    static RE_BLOCK_RE_1: OnceLock<Regex> = OnceLock::new();
+    let block_re = RE_BLOCK_RE_1.get_or_init(|| Regex::new(r"(?s)/\*.*?\*/").unwrap());
     let without_blocks = block_re.replace_all(sql, |caps: &regex::Captures| {
         caps[0].chars().map(|c| if c == '\n' { '\n' } else { ' ' }).collect::<String>()
     });
-    let line_re = Regex::new(r"--[^\n]*").unwrap();
+    static RE_LINE_RE_2: OnceLock<Regex> = OnceLock::new();
+    let line_re = RE_LINE_RE_2.get_or_init(|| Regex::new(r"--[^\n]*").unwrap());
     line_re.replace_all(&without_blocks, "").into_owned()
 }
 
@@ -389,7 +391,8 @@ pub fn parse_sql_content(
 ) {
     let sql = strip_sql_comments(raw_sql);
 
-    let enum_re = Regex::new(r#"(?i)CREATE\s+TYPE\s+(["'`\w.]+)\s+AS\s+ENUM\s*\(([^)]*)\)"#).unwrap();
+    static RE_ENUM_RE_3: OnceLock<Regex> = OnceLock::new();
+    let enum_re = RE_ENUM_RE_3.get_or_init(|| Regex::new(r#"(?i)CREATE\s+TYPE\s+(["'`\w.]+)\s+AS\s+ENUM\s*\(([^)]*)\)"#).unwrap());
     for cap in enum_re.captures_iter(&sql) {
         let name = unquote_ident(&cap[1]);
         let values: Vec<String> = split_top_level_commas(&cap[2])
@@ -410,8 +413,10 @@ pub fn parse_sql_content(
 
     // Process CREATE TABLE and DROP TABLE in source order so `DROP TABLE x; CREATE TABLE x (...)`
     // does not destroy the newly created table.
-    let create_re = Regex::new(r#"(?i)CREATE\s+(?:TEMP(?:ORARY)?\s+|UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(["'`\w.]+)\s*\("#).unwrap();
-    let drop_re = Regex::new(r#"(?i)DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([^;]+)"#).unwrap();
+    static RE_CREATE_RE_4: OnceLock<Regex> = OnceLock::new();
+    let create_re = RE_CREATE_RE_4.get_or_init(|| Regex::new(r#"(?i)CREATE\s+(?:TEMP(?:ORARY)?\s+|UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(["'`\w.]+)\s*\("#).unwrap());
+    static RE_DROP_RE_5: OnceLock<Regex> = OnceLock::new();
+    let drop_re = RE_DROP_RE_5.get_or_init(|| Regex::new(r#"(?i)DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([^;]+)"#).unwrap());
 
     enum TableStmt {
         Create { start: usize, end: usize },
@@ -485,13 +490,15 @@ pub fn parse_sql_content(
     }
 
     // RLS
-    let rls_re = Regex::new(r#"(?i)ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(["'`\w.]+)\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY"#).unwrap();
+    static RE_RLS_RE_6: OnceLock<Regex> = OnceLock::new();
+    let rls_re = RE_RLS_RE_6.get_or_init(|| Regex::new(r#"(?i)ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(["'`\w.]+)\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY"#).unwrap());
     for cap in rls_re.captures_iter(&sql) {
         if let Some(t) = tables.get_mut(&unquote_ident(&cap[1]).to_lowercase()) {
             t.rls_enabled = true;
         }
     }
-    let policy_re = Regex::new(r#"(?is)CREATE\s+POLICY\s+["'`]?([^"'`\s]+)["'`]?\s+ON\s+(["'`\w.]+)(?:\s+FOR\s+(\w+))?(?:[^;]*?USING\s*\(([^)]+)\))?"#).unwrap();
+    static RE_POLICY_RE_7: OnceLock<Regex> = OnceLock::new();
+    let policy_re = RE_POLICY_RE_7.get_or_init(|| Regex::new(r#"(?is)CREATE\s+POLICY\s+["'`]?([^"'`\s]+)["'`]?\s+ON\s+(["'`\w.]+)(?:\s+FOR\s+(\w+))?(?:[^;]*?USING\s*\(([^)]+)\))?"#).unwrap());
     for cap in policy_re.captures_iter(&sql) {
         if let Some(t) = tables.get_mut(&unquote_ident(&cap[2]).to_lowercase()) {
             t.rls_enabled = true;
@@ -504,9 +511,12 @@ pub fn parse_sql_content(
     }
 
     // ALTER TABLE (allow optional EOF if last statement lacks semicolon)
-    let alter_re = Regex::new(r#"(?is)ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(["'`\w.]+)\s+([^;]+)(?:;|$)"#).unwrap();
-    let add_col_re = Regex::new(r"(?is)^ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(.+)$").unwrap();
-    let drop_col_re = Regex::new(r#"(?i)^DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?(["'`\w]+)"#).unwrap();
+    static RE_ALTER_RE_8: OnceLock<Regex> = OnceLock::new();
+    let alter_re = RE_ALTER_RE_8.get_or_init(|| Regex::new(r#"(?is)ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(["'`\w.]+)\s+([^;]+)(?:;|$)"#).unwrap());
+    static RE_ADD_COL_RE_9: OnceLock<Regex> = OnceLock::new();
+    let add_col_re = RE_ADD_COL_RE_9.get_or_init(|| Regex::new(r"(?is)^ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(.+)$").unwrap());
+    static RE_DROP_COL_RE_10: OnceLock<Regex> = OnceLock::new();
+    let drop_col_re = RE_DROP_COL_RE_10.get_or_init(|| Regex::new(r#"(?i)^DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?(["'`\w]+)"#).unwrap());
     for cap in alter_re.captures_iter(&sql) {
         let table_key = unquote_ident(&cap[1]).to_lowercase();
         let Some(table) = tables.get_mut(&table_key) else {
@@ -532,7 +542,8 @@ pub fn parse_sql_content(
     }
 
     // CREATE [UNIQUE] INDEX
-    let idx_re = Regex::new(r#"(?i)CREATE\s+(UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(["'`\w.]+)?\s*ON\s+(?:ONLY\s+)?(["'`\w.]+)\s*(?:USING\s+\w+\s*)?\(([^)]+)\)"#).unwrap();
+    static RE_IDX_RE_11: OnceLock<Regex> = OnceLock::new();
+    let idx_re = RE_IDX_RE_11.get_or_init(|| Regex::new(r#"(?i)CREATE\s+(UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(["'`\w.]+)?\s*ON\s+(?:ONLY\s+)?(["'`\w.]+)\s*(?:USING\s+\w+\s*)?\(([^)]+)\)"#).unwrap());
     for cap in idx_re.captures_iter(&sql) {
         let unique = cap.get(1).is_some();
         let idx_name = cap.get(2).map(|m| unquote_ident(m.as_str()));
@@ -564,8 +575,10 @@ pub fn parse_prisma_content(
     relations: &mut Vec<DbRelation>,
     enums: &mut Vec<DbEnum>,
 ) -> Option<String> {
-    let ds_re = Regex::new(r"(?s)datasource\s+\w+\s*\{([^}]*)\}").unwrap();
-    let prov_re = Regex::new(r#"provider\s*=\s*"([^"]+)""#).unwrap();
+    static RE_DS_RE_12: OnceLock<Regex> = OnceLock::new();
+    let ds_re = RE_DS_RE_12.get_or_init(|| Regex::new(r"(?s)datasource\s+\w+\s*\{([^}]*)\}").unwrap());
+    static RE_PROV_RE_13: OnceLock<Regex> = OnceLock::new();
+    let prov_re = RE_PROV_RE_13.get_or_init(|| Regex::new(r#"provider\s*=\s*"([^"]+)""#).unwrap());
     let dialect = ds_re
         .captures(raw)
         .and_then(|c| c.get(1))
@@ -573,16 +586,26 @@ pub fn parse_prisma_content(
         .map(|c| c[1].to_string());
 
     let lines: Vec<&str> = raw.lines().collect();
-    let model_hdr_re = Regex::new(r"^model\s+(\w+)\s*\{").unwrap();
-    let enum_hdr_re = Regex::new(r"^enum\s+(\w+)\s*\{").unwrap();
-    let field_re = Regex::new(r"^(\w+)\s+(\w+)(\[\]|\?)?(.*)$").unwrap();
-    let rel_re = Regex::new(r"@relation\(([^)]*)\)").unwrap();
-    let fields_re = Regex::new(r"fields\s*:\s*\[([^\]]+)\]").unwrap();
-    let refs_re = Regex::new(r"references\s*:\s*\[([^\]]+)\]").unwrap();
-    let on_del_re = Regex::new(r"onDelete\s*:\s*(\w+)").unwrap();
-    let name_re = Regex::new(r#"^"([^"]+)"|name\s*:\s*"([^"]+)""#).unwrap();
-    let def_re = Regex::new(r"@default\(([^)]+(?:\([^)]*\))?)\)").unwrap();
-    let bracket_re = Regex::new(r"\[([^\]]+)\]").unwrap();
+    static RE_MODEL_HDR_RE_14: OnceLock<Regex> = OnceLock::new();
+    let model_hdr_re = RE_MODEL_HDR_RE_14.get_or_init(|| Regex::new(r"^model\s+(\w+)\s*\{").unwrap());
+    static RE_ENUM_HDR_RE_15: OnceLock<Regex> = OnceLock::new();
+    let enum_hdr_re = RE_ENUM_HDR_RE_15.get_or_init(|| Regex::new(r"^enum\s+(\w+)\s*\{").unwrap());
+    static RE_FIELD_RE_16: OnceLock<Regex> = OnceLock::new();
+    let field_re = RE_FIELD_RE_16.get_or_init(|| Regex::new(r"^(\w+)\s+(\w+)(\[\]|\?)?(.*)$").unwrap());
+    static RE_REL_RE_17: OnceLock<Regex> = OnceLock::new();
+    let rel_re = RE_REL_RE_17.get_or_init(|| Regex::new(r"@relation\(([^)]*)\)").unwrap());
+    static RE_FIELDS_RE_18: OnceLock<Regex> = OnceLock::new();
+    let fields_re = RE_FIELDS_RE_18.get_or_init(|| Regex::new(r"fields\s*:\s*\[([^\]]+)\]").unwrap());
+    static RE_REFS_RE_19: OnceLock<Regex> = OnceLock::new();
+    let refs_re = RE_REFS_RE_19.get_or_init(|| Regex::new(r"references\s*:\s*\[([^\]]+)\]").unwrap());
+    static RE_ON_DEL_RE_20: OnceLock<Regex> = OnceLock::new();
+    let on_del_re = RE_ON_DEL_RE_20.get_or_init(|| Regex::new(r"onDelete\s*:\s*(\w+)").unwrap());
+    static RE_NAME_RE_21: OnceLock<Regex> = OnceLock::new();
+    let name_re = RE_NAME_RE_21.get_or_init(|| Regex::new(r#"^"([^"]+)"|name\s*:\s*"([^"]+)""#).unwrap());
+    static RE_DEF_RE_22: OnceLock<Regex> = OnceLock::new();
+    let def_re = RE_DEF_RE_22.get_or_init(|| Regex::new(r"@default\(([^)]+(?:\([^)]*\))?)\)").unwrap());
+    static RE_BRACKET_RE_23: OnceLock<Regex> = OnceLock::new();
+    let bracket_re = RE_BRACKET_RE_23.get_or_init(|| Regex::new(r"\[([^\]]+)\]").unwrap());
 
     let mut model_names: HashSet<String> = HashSet::new();
     for line in &lines {
@@ -755,11 +778,16 @@ pub fn parse_drizzle_content(
     let mut dialect = None;
     let mut var_to_table: HashMap<String, String> = HashMap::new();
     let mut pending: Vec<(String, String, String, String, Option<String>, bool, u32)> = Vec::new();
-    let tbl_re = Regex::new(r#"(?:export\s+)?(?:const|let)\s+(\w+)\s*=\s*(pgTable|mysqlTable|sqliteTable)\s*\(\s*['"`]([^'"`]+)['"`]\s*,\s*\{"#).unwrap();
-    let col_re = Regex::new(r"(?s)^(\w+)\s*:\s*(\w+)\s*\(([^)]*)\)(.*)$").unwrap();
-    let arg_name_re = Regex::new(r#"^['"`]([^'"`]+)['"`]"#).unwrap();
-    let ref_re = Regex::new(r#"\.references\s*\(\s*\(\)\s*=>\s*(\w+)\.(\w+)(?:\s*,\s*\{([^}]*)\})?"#).unwrap();
-    let on_del_re = Regex::new(r#"onDelete\s*:\s*['"`]([^'"`]+)['"`]"#).unwrap();
+    static RE_TBL_RE_24: OnceLock<Regex> = OnceLock::new();
+    let tbl_re = RE_TBL_RE_24.get_or_init(|| Regex::new(r#"(?:export\s+)?(?:const|let)\s+(\w+)\s*=\s*(pgTable|mysqlTable|sqliteTable)\s*\(\s*['"`]([^'"`]+)['"`]\s*,\s*\{"#).unwrap());
+    static RE_COL_RE_25: OnceLock<Regex> = OnceLock::new();
+    let col_re = RE_COL_RE_25.get_or_init(|| Regex::new(r"(?s)^(\w+)\s*:\s*(\w+)\s*\(([^)]*)\)(.*)$").unwrap());
+    static RE_ARG_NAME_RE_26: OnceLock<Regex> = OnceLock::new();
+    let arg_name_re = RE_ARG_NAME_RE_26.get_or_init(|| Regex::new(r#"^['"`]([^'"`]+)['"`]"#).unwrap());
+    static RE_REF_RE_27: OnceLock<Regex> = OnceLock::new();
+    let ref_re = RE_REF_RE_27.get_or_init(|| Regex::new(r#"\.references\s*\(\s*\(\)\s*=>\s*(\w+)\.(\w+)(?:\s*,\s*\{([^}]*)\})?"#).unwrap());
+    static RE_ON_DEL_RE_28: OnceLock<Regex> = OnceLock::new();
+    let on_del_re = RE_ON_DEL_RE_28.get_or_init(|| Regex::new(r#"onDelete\s*:\s*['"`]([^'"`]+)['"`]"#).unwrap());
 
     for cap in tbl_re.captures_iter(raw) {
         let m = cap.get(0).unwrap();
@@ -848,15 +876,20 @@ pub fn parse_mongoose_content(
     tables: &mut HashMap<String, DbTable>,
     relations: &mut Vec<DbRelation>,
 ) -> String {
-    let model_re = Regex::new(r#"(?:mongoose\.)?model\s*(?:<[^>]*>)?\s*\(\s*['"`]([^'"`]+)['"`]\s*,\s*(\w+)"#).unwrap();
+    static RE_MODEL_RE_29: OnceLock<Regex> = OnceLock::new();
+    let model_re = RE_MODEL_RE_29.get_or_init(|| Regex::new(r#"(?:mongoose\.)?model\s*(?:<[^>]*>)?\s*\(\s*['"`]([^'"`]+)['"`]\s*,\s*(\w+)"#).unwrap());
     let mut var_to_model: HashMap<String, String> = HashMap::new();
     for cap in model_re.captures_iter(raw) {
         var_to_model.insert(cap[2].to_string(), cap[1].to_string());
     }
-    let schema_re = Regex::new(r"(?:export\s+)?(?:const|let)\s+(\w+)\s*=\s*(?:new\s+)?(?:mongoose\.)?Schema\s*(?:<[^>]*>)?\s*\(\s*\{").unwrap();
-    let field_re = Regex::new(r"(?s)^(\w+)\s*:\s*(.+)$").unwrap();
-    let ref_re = Regex::new(r#"ref\s*:\s*['"`]([^'"`]+)['"`]"#).unwrap();
-    let type_re = Regex::new(r"type\s*:\s*([^,\s\}]+)").unwrap();
+    static RE_SCHEMA_RE_30: OnceLock<Regex> = OnceLock::new();
+    let schema_re = RE_SCHEMA_RE_30.get_or_init(|| Regex::new(r"(?:export\s+)?(?:const|let)\s+(\w+)\s*=\s*(?:new\s+)?(?:mongoose\.)?Schema\s*(?:<[^>]*>)?\s*\(\s*\{").unwrap());
+    static RE_FIELD_RE_31: OnceLock<Regex> = OnceLock::new();
+    let field_re = RE_FIELD_RE_31.get_or_init(|| Regex::new(r"(?s)^(\w+)\s*:\s*(.+)$").unwrap());
+    static RE_REF_RE_32: OnceLock<Regex> = OnceLock::new();
+    let ref_re = RE_REF_RE_32.get_or_init(|| Regex::new(r#"ref\s*:\s*['"`]([^'"`]+)['"`]"#).unwrap());
+    static RE_TYPE_RE_33: OnceLock<Regex> = OnceLock::new();
+    let type_re = RE_TYPE_RE_33.get_or_init(|| Regex::new(r"type\s*:\s*([^,\s\}]+)").unwrap());
 
     for cap in schema_re.captures_iter(raw) {
         let m = cap.get(0).unwrap();
@@ -1103,11 +1136,16 @@ pub fn parse_sqlalchemy_content(
     relations: &mut Vec<DbRelation>,
 ) {
     let lines: Vec<&str> = raw.lines().collect();
-    let cls_re = Regex::new(r"^class\s+(\w+)\s*\(([^)]*)\)\s*:").unwrap();
-    let tn_re = Regex::new(r#"__tablename__\s*=\s*['"]([^'"]+)['"]"#).unwrap();
-    let col_re = Regex::new(r"^\s+(\w+)\s*(?::\s*([^=]+?))?\s*=\s*(?:mapped_column|Column)\s*\((.*)\)").unwrap();
-    let fk_re = Regex::new(r#"ForeignKey\s*\(\s*['"]([^'".]+)\.([^'"]+)['"]"#).unwrap();
-    let type_re = Regex::new(r"^([A-Z]\w*(?:\([^)]*\))?)").unwrap();
+    static RE_CLS_RE_34: OnceLock<Regex> = OnceLock::new();
+    let cls_re = RE_CLS_RE_34.get_or_init(|| Regex::new(r"^class\s+(\w+)\s*\(([^)]*)\)\s*:").unwrap());
+    static RE_TN_RE_35: OnceLock<Regex> = OnceLock::new();
+    let tn_re = RE_TN_RE_35.get_or_init(|| Regex::new(r#"__tablename__\s*=\s*['"]([^'"]+)['"]"#).unwrap());
+    static RE_COL_RE_36: OnceLock<Regex> = OnceLock::new();
+    let col_re = RE_COL_RE_36.get_or_init(|| Regex::new(r"^\s+(\w+)\s*(?::\s*([^=]+?))?\s*=\s*(?:mapped_column|Column)\s*\((.*)\)").unwrap());
+    static RE_FK_RE_37: OnceLock<Regex> = OnceLock::new();
+    let fk_re = RE_FK_RE_37.get_or_init(|| Regex::new(r#"ForeignKey\s*\(\s*['"]([^'".]+)\.([^'"]+)['"]"#).unwrap());
+    static RE_TYPE_RE_38: OnceLock<Regex> = OnceLock::new();
+    let type_re = RE_TYPE_RE_38.get_or_init(|| Regex::new(r"^([A-Z]\w*(?:\([^)]*\))?)").unwrap());
 
     for (i, ln) in lines.iter().enumerate() {
         let Some(cc) = cls_re.captures(ln) else {
@@ -1184,9 +1222,12 @@ pub fn parse_django_content(
     relations: &mut Vec<DbRelation>,
 ) {
     let lines: Vec<&str> = raw.lines().collect();
-    let cls_re = Regex::new(r"^class\s+(\w+)\s*\([^)]*models\.Model[^)]*\)\s*:").unwrap();
-    let field_re = Regex::new(r"^\s+(\w+)\s*=\s*models\.(\w+)\s*\((.*)\)").unwrap();
-    let target_re = Regex::new(r#"^\s*['"]?(\w+)['"]?"#).unwrap();
+    static RE_CLS_RE_39: OnceLock<Regex> = OnceLock::new();
+    let cls_re = RE_CLS_RE_39.get_or_init(|| Regex::new(r"^class\s+(\w+)\s*\([^)]*models\.Model[^)]*\)\s*:").unwrap());
+    static RE_FIELD_RE_40: OnceLock<Regex> = OnceLock::new();
+    let field_re = RE_FIELD_RE_40.get_or_init(|| Regex::new(r"^\s+(\w+)\s*=\s*models\.(\w+)\s*\((.*)\)").unwrap());
+    static RE_TARGET_RE_41: OnceLock<Regex> = OnceLock::new();
+    let target_re = RE_TARGET_RE_41.get_or_init(|| Regex::new(r#"^\s*['"]?(\w+)['"]?"#).unwrap());
 
     for (i, ln) in lines.iter().enumerate() {
         let Some(cc) = cls_re.captures(ln) else {
@@ -1276,9 +1317,12 @@ pub fn parse_diesel_content(
     tables: &mut HashMap<String, DbTable>,
     relations: &mut Vec<DbRelation>,
 ) {
-    let tbl_re = Regex::new(r"(?s)(?:diesel::)?table!\s*\{(.*?)\}\s*\}").unwrap();
-    let hdr_re = Regex::new(r"(?s)([\w.]+)\s*\(([^)]+)\)\s*\{(.*)").unwrap();
-    let col_re = Regex::new(r"(?m)^\s*(\w+)\s*->\s*([^,\n]+)").unwrap();
+    static RE_TBL_RE_42: OnceLock<Regex> = OnceLock::new();
+    let tbl_re = RE_TBL_RE_42.get_or_init(|| Regex::new(r"(?s)(?:diesel::)?table!\s*\{(.*?)\}\s*\}").unwrap());
+    static RE_HDR_RE_43: OnceLock<Regex> = OnceLock::new();
+    let hdr_re = RE_HDR_RE_43.get_or_init(|| Regex::new(r"(?s)([\w.]+)\s*\(([^)]+)\)\s*\{(.*)").unwrap());
+    static RE_COL_RE_44: OnceLock<Regex> = OnceLock::new();
+    let col_re = RE_COL_RE_44.get_or_init(|| Regex::new(r"(?m)^\s*(\w+)\s*->\s*([^,\n]+)").unwrap());
     for cap in tbl_re.captures_iter(raw) {
         let Some(hc) = hdr_re.captures(cap[1].trim()) else {
             continue;
@@ -1304,7 +1348,8 @@ pub fn parse_diesel_content(
             });
         }
     }
-    let join_re = Regex::new(r"joinable!\s*\(\s*(\w+)\s*->\s*(\w+)\s*\(\s*(\w+)\s*\)\s*\)").unwrap();
+    static RE_JOIN_RE_45: OnceLock<Regex> = OnceLock::new();
+    let join_re = RE_JOIN_RE_45.get_or_init(|| Regex::new(r"joinable!\s*\(\s*(\w+)\s*->\s*(\w+)\s*\(\s*(\w+)\s*\)\s*\)").unwrap());
     for cap in join_re.captures_iter(raw) {
         add_relation_unique(
             relations,
@@ -1330,10 +1375,14 @@ pub fn parse_gorm_content(
     tables: &mut HashMap<String, DbTable>,
     relations: &mut Vec<DbRelation>,
 ) {
-    let struct_re = Regex::new(r"(?s)type\s+(\w+)\s+struct\s*\{(.*?)\n\}").unwrap();
-    let field_re = Regex::new(r#"(?m)^\s+(\w+)\s+([^\s`]+)\s+`[^`]*gorm:"([^"]*)""#).unwrap();
-    let col_tag_re = Regex::new(r"column:([\w]+)").unwrap();
-    let fk_tag_re = Regex::new(r"(?i)foreignKey:([\w]+)").unwrap();
+    static RE_STRUCT_RE_46: OnceLock<Regex> = OnceLock::new();
+    let struct_re = RE_STRUCT_RE_46.get_or_init(|| Regex::new(r"(?s)type\s+(\w+)\s+struct\s*\{(.*?)\n\}").unwrap());
+    static RE_FIELD_RE_47: OnceLock<Regex> = OnceLock::new();
+    let field_re = RE_FIELD_RE_47.get_or_init(|| Regex::new(r#"(?m)^\s+(\w+)\s+([^\s`]+)\s+`[^`]*gorm:"([^"]*)""#).unwrap());
+    static RE_COL_TAG_RE_48: OnceLock<Regex> = OnceLock::new();
+    let col_tag_re = RE_COL_TAG_RE_48.get_or_init(|| Regex::new(r"column:([\w]+)").unwrap());
+    static RE_FK_TAG_RE_49: OnceLock<Regex> = OnceLock::new();
+    let fk_tag_re = RE_FK_TAG_RE_49.get_or_init(|| Regex::new(r"(?i)foreignKey:([\w]+)").unwrap());
     for cap in struct_re.captures_iter(raw) {
         let body = &cap[2];
         if !body.contains("gorm:\"") {
@@ -1405,10 +1454,14 @@ pub fn parse_sequelize_content(
     tables: &mut HashMap<String, DbTable>,
     relations: &mut Vec<DbRelation>,
 ) {
-    let def_re = Regex::new(r#"(?:sequelize\.define|(\w+)\.init)\s*\(\s*(?:['"`]([^'"`]+)['"`]\s*,\s*)?\{"#).unwrap();
-    let field_re = Regex::new(r"(?s)^(\w+)\s*:\s*(.+)$").unwrap();
-    let type_re = Regex::new(r"(?:DataTypes|Sequelize)\.([A-Z0-9_]+)").unwrap();
-    let ref_re = Regex::new(r#"references\s*:\s*\{[^}]*model\s*:\s*['"`]?(\w+)['"`]?[^}]*(?:key\s*:\s*['"`]?(\w+)['"`]?)?"#).unwrap();
+    static RE_DEF_RE_50: OnceLock<Regex> = OnceLock::new();
+    let def_re = RE_DEF_RE_50.get_or_init(|| Regex::new(r#"(?:sequelize\.define|(\w+)\.init)\s*\(\s*(?:['"`]([^'"`]+)['"`]\s*,\s*)?\{"#).unwrap());
+    static RE_FIELD_RE_51: OnceLock<Regex> = OnceLock::new();
+    let field_re = RE_FIELD_RE_51.get_or_init(|| Regex::new(r"(?s)^(\w+)\s*:\s*(.+)$").unwrap());
+    static RE_TYPE_RE_52: OnceLock<Regex> = OnceLock::new();
+    let type_re = RE_TYPE_RE_52.get_or_init(|| Regex::new(r"(?:DataTypes|Sequelize)\.([A-Z0-9_]+)").unwrap());
+    static RE_REF_RE_53: OnceLock<Regex> = OnceLock::new();
+    let ref_re = RE_REF_RE_53.get_or_init(|| Regex::new(r#"references\s*:\s*\{[^}]*model\s*:\s*['"`]?(\w+)['"`]?[^}]*(?:key\s*:\s*['"`]?(\w+)['"`]?)?"#).unwrap());
 
     for cap in def_re.captures_iter(raw) {
         let m = cap.get(0).unwrap();

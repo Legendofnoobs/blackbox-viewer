@@ -672,7 +672,7 @@ export class BlackboxWebviewPanel {
           });
           return;
         }
-        const secretKey = `blackbox.dbUrl.${this.currentRoot}`;
+        const secretKey = this.dbUrlSecretKey();
         let url = await this.secrets.get(secretKey);
         if (msg.prompt || !url) {
           const entered = await vscode.window.showInputBox({
@@ -696,7 +696,7 @@ export class BlackboxWebviewPanel {
         break;
       }
       case 'db:liveDisconnect': {
-        await this.secrets.delete(`blackbox.dbUrl.${this.currentRoot}`);
+        await this.secrets.delete(this.dbUrlSecretKey());
         this.postMessage({ type: 'db:liveResult', payload: null });
         break;
       }
@@ -704,7 +704,7 @@ export class BlackboxWebviewPanel {
         if (!vscode.workspace.isTrusted) {
           return;
         }
-        const url = await this.secrets.get(`blackbox.dbUrl.${this.currentRoot}`);
+        const url = await this.secrets.get(this.dbUrlSecretKey());
         if (!url) {
           this.postMessage({
             type: 'engine:error',
@@ -1080,6 +1080,10 @@ export class BlackboxWebviewPanel {
     } catch (err) {
       this.output.appendLine(`[Blackbox] api/getCatalog error: ${String(err)}`);
     }
+  }
+
+  private dbUrlSecretKey(): string {
+    return `blackbox.dbUrl.${this.currentRoot}`;
   }
 
   private async pushDbSchema(): Promise<void> {
