@@ -1117,11 +1117,58 @@ const popoverPairs: { btn: HTMLElement; panel: HTMLElement }[] = [
   { btn: btnLivePopover, panel: livePopover },
 ];
 
+const folderActionsMenu = document.createElement('div');
+folderActionsMenu.className = 'node-actions hidden';
+folderActionsMenu.setAttribute('role', 'menu');
+folderActionsMenu.setAttribute('aria-label', 'Folder actions');
+document.body.appendChild(folderActionsMenu);
+
+function closeFolderMenu(): void {
+  folderActionsMenu.classList.add('hidden');
+}
+
+document.addEventListener('pointerdown', (e) => {
+  if (!folderActionsMenu.contains(e.target as Node)) {
+    closeFolderMenu();
+  }
+});
+
+function openFolderMenu(folderPath: string, clientX: number, clientY: number): void {
+  folderActionsMenu.innerHTML = '';
+  const items: Array<{ label: string; run: () => void }> = [
+    { label: 'Expand folder', run: () => canvas.toggleFolderCollapse(folderPath) },
+    { label: 'Expand recursively', run: () => canvas.expandFolderRecursive(folderPath) },
+    { label: 'Collapse siblings', run: () => canvas.collapseSiblingFolders(folderPath) },
+    { label: 'Focus folder', run: () => canvas.focusFolder(folderPath) },
+    { label: 'Expand all folders', run: () => canvas.expandAllFolders() },
+    { label: 'Collapse all folders', run: () => canvas.collapseAllFolders() },
+  ];
+  for (const item of items) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'na-item';
+    btn.setAttribute('role', 'menuitem');
+    btn.textContent = item.label;
+    btn.addEventListener('click', () => {
+      closeFolderMenu();
+      item.run();
+    });
+    folderActionsMenu.appendChild(btn);
+  }
+  const hudH = Math.round(hudTop.getBoundingClientRect().height + 12);
+  const menuW = 190;
+  const menuH = 220;
+  folderActionsMenu.style.left = `${Math.max(12, Math.min(window.innerWidth - menuW - 12, clientX))}px`;
+  folderActionsMenu.style.top = `${Math.max(hudH, Math.min(window.innerHeight - menuH - 12, clientY))}px`;
+  folderActionsMenu.classList.remove('hidden');
+}
+
 function closeAllPopovers(): void {
   for (const { btn, panel } of popoverPairs) {
     panel.classList.add('hidden');
     btn.setAttribute('aria-expanded', 'false');
   }
+  closeFolderMenu();
   hudTop.classList.remove('popover-open');
   dockBottomLeft.classList.remove('popover-open');
 }
@@ -1298,6 +1345,13 @@ const canvas = new BlackboxCanvas(canvasRoot, {
     nodeActions.style.top = `${menuTop}px`;
     nodeActions.classList.remove('hidden');
     menuOpen = true;
+  },
+  onFolderContextMenu: (folderPath, clientX, clientY) => {
+    closeAllPopovers();
+    openFolderMenu(folderPath, clientX, clientY);
+  },
+  onCollapsedFoldersChange: (folders) => {
+    saveUiState({ collapsedFolders: folders });
   },
   onHoverFile: (relativePath, rect) => {
     if (hideActionsTimer !== null) {
@@ -3537,9 +3591,17 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       currentRoutes = routes;
       currentEdges = edges;
       lastHealthScore = typeof stats.healthScore === 'number' ? stats.healthScore : null;
+      const savedCollapsed = Array.isArray(persistedState.collapsedFolders)
+        ? (persistedState.collapsedFolders as string[]).filter((s) => typeof s === 'string')
+        : null;
+      if (wasInitialLoad && savedCollapsed) {
+        canvas.setCollapsedFolders(savedCollapsed);
+      }
       if (wasInitialLoad && nodes.length > 35 && !preserveCamera) {
         layoutButtons.forEach((b) => b.classList.toggle('active', b.dataset.layout === 'groups'));
-        canvas.collapseTopLevelFolders(nodes);
+        if (!savedCollapsed) {
+          canvas.collapseTopLevelFolders(nodes);
+        }
         canvas.setLayoutMode('groups');
         showToast(
           `${nodes.length} files: opened in Groups view (click Auto for full graph).`,
@@ -3939,6 +4001,22 @@ function buildPaletteItems(query: string): PaletteItem[] {
     { label: 'Rescan workspace', meta: 'Action', run: () => triggerRescan() },
     { label: 'Layout: Flow layers', meta: 'Layout', run: () => switchLayout('flow') },
     { label: 'Layout: Groups by folder', meta: 'Layout', run: () => switchLayout('groups') },
+    {
+      label: 'Groups: Collapse all folders',
+      meta: 'Groups',
+      run: () => {
+        switchLayout('groups');
+        canvas.collapseAllFolders();
+      },
+    },
+    {
+      label: 'Groups: Expand all folders',
+      meta: 'Groups',
+      run: () => {
+        switchLayout('groups');
+        canvas.expandAllFolders();
+      },
+    },
     { label: 'Layout: Auto islands', meta: 'Layout', run: () => switchLayout('auto') },
     { label: 'Layout: Tree map (by size)', meta: 'Layout', run: () => switchLayout('treemap') },
     { label: 'View working tree diff', meta: 'Git', run: () => vscode.postMessage({ type: 'git:diff' }) },
