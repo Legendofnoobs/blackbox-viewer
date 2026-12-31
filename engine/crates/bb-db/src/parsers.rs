@@ -228,7 +228,8 @@ fn parse_sql_column_def(
         return;
     }
 
-    let pk_re = Regex::new(r#"(?i)^(?:CONSTRAINT\s+["'`\w.]+\s+)?PRIMARY\s+KEY\s*\(([^)]+)\)"#).unwrap();
+    static RE_PK: OnceLock<Regex> = OnceLock::new();
+    let pk_re = RE_PK.get_or_init(|| Regex::new(r#"(?i)^(?:CONSTRAINT\s+["'`\w.]+\s+)?PRIMARY\s+KEY\s*\(([^)]+)\)"#).unwrap());
     if let Some(cap) = pk_re.captures(def) {
         for c in split_top_level_commas(&cap[1]).into_iter().map(|s| unquote_ident(&s)) {
             if !table.primary_key.contains(&c) {
@@ -242,7 +243,8 @@ fn parse_sql_column_def(
         return;
     }
 
-    let uniq_re = Regex::new(r#"(?i)^(?:CONSTRAINT\s+["'`\w.]+\s+)?UNIQUE\s*(?:INDEX|KEY)?\s*(?:["'`\w]+\s*)?\(([^)]+)\)"#).unwrap();
+    static RE_UNIQ: OnceLock<Regex> = OnceLock::new();
+    let uniq_re = RE_UNIQ.get_or_init(|| Regex::new(r#"(?i)^(?:CONSTRAINT\s+["'`\w.]+\s+)?UNIQUE\s*(?:INDEX|KEY)?\s*(?:["'`\w]+\s*)?\(([^)]+)\)"#).unwrap());
     if let Some(cap) = uniq_re.captures(def) {
         let cols: Vec<String> = split_top_level_commas(&cap[1]).into_iter().map(|s| unquote_ident(&s)).collect();
         if cols.len() == 1 {
@@ -258,7 +260,8 @@ fn parse_sql_column_def(
         return;
     }
 
-    let fk_re = Regex::new(r#"(?i)^(?:CONSTRAINT\s+["'`\w.]+\s+)?FOREIGN\s+KEY\s*\(([^)]+)\)\s*REFERENCES\s+(["'`\w.]+)\s*(?:\(([^)]+)\))?(?:\s+ON\s+DELETE\s+(CASCADE|SET\s+NULL|SET\s+DEFAULT|RESTRICT|NO\s+ACTION))?"#).unwrap();
+    static RE_FK: OnceLock<Regex> = OnceLock::new();
+    let fk_re = RE_FK.get_or_init(|| Regex::new(r#"(?i)^(?:CONSTRAINT\s+["'`\w.]+\s+)?FOREIGN\s+KEY\s*\(([^)]+)\)\s*REFERENCES\s+(["'`\w.]+)\s*(?:\(([^)]+)\))?(?:\s+ON\s+DELETE\s+(CASCADE|SET\s+NULL|SET\s+DEFAULT|RESTRICT|NO\s+ACTION))?"#).unwrap());
     if let Some(cap) = fk_re.captures(def) {
         let from_cols: Vec<String> = split_top_level_commas(&cap[1]).into_iter().map(|s| unquote_ident(&s)).collect();
         let to_table = unquote_ident(&cap[2]);
@@ -294,19 +297,22 @@ fn parse_sql_column_def(
         return;
     }
 
-    let skip_re = Regex::new(r"(?i)^(?:CHECK|CONSTRAINT|INDEX|KEY|FULLTEXT|SPATIAL|EXCLUDE)\b").unwrap();
+    static RE_SKIP: OnceLock<Regex> = OnceLock::new();
+    let skip_re = RE_SKIP.get_or_init(|| Regex::new(r"(?i)^(?:CHECK|CONSTRAINT|INDEX|KEY|FULLTEXT|SPATIAL|EXCLUDE)\b").unwrap());
     if skip_re.is_match(def) {
         return;
     }
 
-    let col_re = Regex::new(r#"(?s)^("[^"]+"|`[^`]+`|\[[^\]]+\]|[^\s(]+)\s+(.+)$"#).unwrap();
+    static RE_COL: OnceLock<Regex> = OnceLock::new();
+    let col_re = RE_COL.get_or_init(|| Regex::new(r#"(?s)^("[^"]+"|`[^`]+`|\[[^\]]+\]|[^\s(]+)\s+(.+)$"#).unwrap());
     let Some(cap) = col_re.captures(def) else {
         return;
     };
     let col_name = unquote_ident(&cap[1]);
     let rest = cap[2].trim();
 
-    let type_end_re = Regex::new(r"(?i)\s+(?:NOT\s+NULL|NULL|PRIMARY\s+KEY|UNIQUE|DEFAULT|REFERENCES|CHECK|CONSTRAINT|AUTO_INCREMENT|AUTOINCREMENT|GENERATED|COLLATE|COMMENT)\b").unwrap();
+    static RE_TYPE_END: OnceLock<Regex> = OnceLock::new();
+    let type_end_re = RE_TYPE_END.get_or_init(|| Regex::new(r"(?i)\s+(?:NOT\s+NULL|NULL|PRIMARY\s+KEY|UNIQUE|DEFAULT|REFERENCES|CHECK|CONSTRAINT|AUTO_INCREMENT|AUTOINCREMENT|GENERATED|COLLATE|COMMENT)\b").unwrap());
     let raw_type = type_end_re
         .find(rest)
         .map(|m| rest[..m.start()].trim())
@@ -314,13 +320,17 @@ fn parse_sql_column_def(
     let col_type = raw_type.split_whitespace().collect::<Vec<_>>().join(" ");
     let unquoted_rest = strip_sql_single_quoted(rest);
     let upper_rest = unquoted_rest.to_uppercase();
-    let is_pk = Regex::new(r"(?i)\bPRIMARY\s+KEY\b").unwrap().is_match(&unquoted_rest);
-    let is_unique = Regex::new(r"(?i)\bUNIQUE\b").unwrap().is_match(&unquoted_rest);
+    static RE_IS_PK: OnceLock<Regex> = OnceLock::new();
+    static RE_IS_UNIQ: OnceLock<Regex> = OnceLock::new();
+    static RE_DEFAULT: OnceLock<Regex> = OnceLock::new();
+    static RE_INLINE_REF: OnceLock<Regex> = OnceLock::new();
+    let is_pk = RE_IS_PK.get_or_init(|| Regex::new(r"(?i)\bPRIMARY\s+KEY\b").unwrap()).is_match(&unquoted_rest);
+    let is_unique = RE_IS_UNIQ.get_or_init(|| Regex::new(r"(?i)\bUNIQUE\b").unwrap()).is_match(&unquoted_rest);
     let is_not_null = upper_rest.contains("NOT NULL") || is_pk;
-    let default_re = Regex::new(r"(?i)\bDEFAULT\s+('(?:''|[^'])*'|\([^)]*\)|[^\s,]+)").unwrap();
+    let default_re = RE_DEFAULT.get_or_init(|| Regex::new(r"(?i)\bDEFAULT\s+('(?:''|[^'])*'|\([^)]*\)|[^\s,]+)").unwrap());
     let default_value = default_re.captures(rest).map(|c| c[1].to_string());
 
-    let inline_ref_re = Regex::new(r#"(?i)\bREFERENCES\s+(["'`\w.]+)\s*(?:\(([^)]+)\))?(?:\s+ON\s+DELETE\s+(CASCADE|SET\s+NULL|SET\s+DEFAULT|RESTRICT|NO\s+ACTION))?"#).unwrap();
+    let inline_ref_re = RE_INLINE_REF.get_or_init(|| Regex::new(r#"(?i)\bREFERENCES\s+(["'`\w.]+)\s*(?:\(([^)]+)\))?(?:\s+ON\s+DELETE\s+(CASCADE|SET\s+NULL|SET\s+DEFAULT|RESTRICT|NO\s+ACTION))?"#).unwrap());
     let foreign_key = inline_ref_re.captures(rest).map(|rc| {
         let to_table = unquote_ident(&rc[1]);
         let to_cols: Vec<String> = rc
@@ -1390,16 +1400,55 @@ pub fn parse_activerecord_content(
     tables: &mut HashMap<String, DbTable>,
     relations: &mut Vec<DbRelation>,
 ) {
-    let tbl_re = Regex::new(r#"(?s)create_table\s+['":]([\w]+)['"]?.*?\bdo\s*\|\s*(\w+)\s*\|(.*?)\n\s*end\b"#).unwrap();
-    let fk_re = Regex::new(r#"(?m)add_foreign_key\s+['"]([\w]+)['"]\s*,\s*['"]([\w]+)['"](.*)$"#).unwrap();
-    let col_opt_re = Regex::new(r#"column:\s*['"]([\w]+)['"]"#).unwrap();
+    static RE_AR_HDR: OnceLock<Regex> = OnceLock::new();
+    static RE_AR_FK: OnceLock<Regex> = OnceLock::new();
+    static RE_AR_COL_OPT: OnceLock<Regex> = OnceLock::new();
+    static RE_AR_OPEN_BLOCK: OnceLock<Regex> = OnceLock::new();
+    let hdr_re = RE_AR_HDR.get_or_init(|| {
+        Regex::new(r#"create_table\s+['":]([\w]+)['"]?.*\bdo\s*\|\s*(\w+)\s*\|"#).unwrap()
+    });
+    let fk_re = RE_AR_FK.get_or_init(|| {
+        Regex::new(r#"(?m)add_foreign_key\s+['"]([\w]+)['"]\s*,\s*['"]([\w]+)['"](.*)$"#).unwrap()
+    });
+    let col_opt_re = RE_AR_COL_OPT.get_or_init(|| Regex::new(r#"column:\s*['"]([\w]+)['"]"#).unwrap());
+    let open_block_re = RE_AR_OPEN_BLOCK.get_or_init(|| {
+        Regex::new(r"^\s*(?:if|unless|case|begin|while|until|for)\b|\bdo(?:\s*\|[^|]*\|)?\s*$").unwrap()
+    });
 
-    for cap in tbl_re.captures_iter(raw) {
-        let m = cap.get(0).unwrap();
-        let table_name = cap[1].to_string();
-        let t_var = &cap[2];
-        let body = &cap[3];
-        let line = line_number_at(raw, m.start());
+    // Extract `create_table ... do |t| ... end` using Ruby block depth instead of non-greedy regex
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut blocks: Vec<(String, String, String, u32)> = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        if let Some(cap) = hdr_re.captures(lines[i]) {
+            let table_name = cap[1].to_string();
+            let t_var = cap[2].to_string();
+            let start_line = (i + 1) as u32;
+            let mut depth = 1i32;
+            let mut body_lines = Vec::new();
+            i += 1;
+            while i < lines.len() {
+                let l = lines[i];
+                let trimmed = l.trim();
+                if !trimmed.starts_with('#') {
+                    if trimmed == "end" || trimmed.starts_with("end ") || trimmed.starts_with("end#") {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else if open_block_re.is_match(trimmed) {
+                        depth += 1;
+                    }
+                }
+                body_lines.push(l);
+                i += 1;
+            }
+            blocks.push((table_name, t_var, body_lines.join("\n"), start_line));
+        }
+        i += 1;
+    }
+
+    for (table_name, t_var, body, line) in blocks {
         let table = ensure_table(tables, &table_name, source_path, line);
         if !table.columns.iter().any(|c| c.name == "id") {
             table.columns.push(DbColumn {
@@ -1414,8 +1463,8 @@ pub fn parse_activerecord_content(
             });
             table.primary_key.push("id".to_string());
         }
-        let line_re = Regex::new(&format!(r#"(?m)^\s*{}\.(\w+)\s+['":]([\w]+)['"]?(.*)$"#, regex::escape(t_var))).unwrap();
-        for lc in line_re.captures_iter(body) {
+        let line_re = Regex::new(&format!(r#"(?m)^\s*{}\.(\w+)\s+['":]([\w]+)['"]?(.*)$"#, regex::escape(&t_var))).unwrap();
+        for lc in line_re.captures_iter(&body) {
             let col_type = &lc[1];
             let col_name = &lc[2];
             let opts = lc.get(3).map(|x| x.as_str()).unwrap_or("");
