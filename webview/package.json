@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "test": "../extension/node_modules/.bin/esbuild src/__tests__/syntax.test.ts --bundle --platform=node --format=cjs --outfile=dist/syntax.test.cjs && node --test dist/syntax.test.cjs",
+    "test": "../extension/node_modules/.bin/esbuild src/__tests__/syntax.test.ts --bundle --platform=node --format=cjs --outfile=dist/syntax.test.cjs && ../extension/node_modules/.bin/esbuild src/__tests__/groupsLayout.test.ts --bundle --platform=node --format=cjs --outfile=dist/groupsLayout.test.cjs && node --test dist/syntax.test.cjs dist/groupsLayout.test.cjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
