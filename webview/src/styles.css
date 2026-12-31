@@ -776,9 +776,15 @@ textarea:focus-visible {
 
 .leg-dot {
   display: inline-block;
-  width: 6px;
-  height: 6px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  flex-shrink: 0;
+}
+
+:root[data-theme='light'] .leg-dot {
+  border-color: rgba(24, 24, 27, 0.22);
 }
 
 .leg-label {
@@ -1543,17 +1549,50 @@ body.minimap-collapsed .inspector {
 }
 
 .help-dialog {
-  max-height: min(560px, calc(100vh - 112px));
+  width: min(520px, calc(100vw - 32px));
+  max-height: min(600px, calc(100vh - 96px));
 }
 
 .help-dialog-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 12px 16px 12px 18px;
+  padding: 10px 14px 10px 14px;
   background: var(--bg-deep);
   border-bottom: 1px solid var(--hairline);
   flex-shrink: 0;
+}
+
+.help-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--card-body);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-md);
+  padding: 2px;
+}
+
+.help-tab {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 5px 12px;
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.help-tab:hover {
+  color: var(--text-primary);
+}
+
+.help-tab.active {
+  background: var(--card-raised);
+  color: var(--text-primary);
 }
 
 .help-dialog-title {
@@ -1568,11 +1607,15 @@ body.minimap-collapsed .inspector {
   padding: 16px 18px 18px;
 }
 
+.help-tab-panel.hidden {
+  display: none;
+}
+
 .help-grid {
   display: grid;
   grid-template-columns: 1fr auto;
-  gap: 10px 16px;
-  font-size: 13px;
+  gap: 9px 16px;
+  font-size: 12.5px;
   color: var(--text-secondary);
   align-items: center;
 }
@@ -1587,29 +1630,173 @@ body.minimap-collapsed .inspector {
   font-size: 12px;
 }
 
-.help-grid kbd {
+.help-grid kbd,
+.guide-card kbd {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 11px;
   color: var(--text-primary);
   background: var(--bg-deep);
   border: 1px solid var(--hairline-strong);
   border-radius: var(--r-sm);
-  padding: 2px 7px;
+  padding: 1px 6px;
   line-height: 16px;
 }
 
 .legend-list {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 8px 12px;
+  gap: 6px 10px;
   font-size: 12px;
   color: var(--text-secondary);
 }
 
-.legend-list span {
+.legend-list span,
+.legend-item-btn {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+}
+
+.legend-item-btn {
+  appearance: none;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  padding: 4px 6px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.legend-item-btn:hover {
+  background: var(--card-raised);
+  border-color: var(--hairline-strong);
+  color: var(--text-primary);
+}
+
+.leg-line {
+  width: 24px;
+  height: 10px;
+  flex-shrink: 0;
+}
+
+.leg-zone {
+  display: inline-block;
+  width: 14px;
+  height: 10px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+.guide-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.guide-card {
+  background: var(--bg-deep);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-md);
+  padding: 10px 12px;
+}
+
+.guide-card-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-bottom: 3px;
+}
+
+.guide-card-desc {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.guide-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.canvas-legend {
+  position: fixed;
+  left: 12px;
+  bottom: 52px;
+  width: 270px;
+  max-height: min(320px, calc(100vh - 140px));
+  display: flex;
+  flex-direction: column;
+  background: var(--card-chrome);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-lg);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+  z-index: 42;
+  overflow: hidden;
+}
+
+.canvas-legend.hidden {
+  display: none;
+}
+
+.canvas-legend-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 10px 7px 12px;
+  background: var(--bg-deep);
+  border-bottom: 1px solid var(--hairline);
+}
+
+.canvas-legend-title {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+}
+
+.canvas-legend-close {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  color: var(--text-muted);
+  font-size: 15px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: var(--r-sm);
+  cursor: pointer;
+}
+
+.canvas-legend-close:hover {
+  background: var(--card-raised);
+  color: var(--text-primary);
+}
+
+.canvas-legend-body {
+  overflow-y: auto;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.canvas-legend-section-title {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.legend-note {
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.4;
 }
 
 /* Trace / Blast right-side panel (replaces Inspector while active) */
