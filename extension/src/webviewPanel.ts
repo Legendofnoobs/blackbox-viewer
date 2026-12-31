@@ -125,6 +125,7 @@ export class BlackboxWebviewPanel {
   private disposed = false;
   private autoRescanTimer: ReturnType<typeof setTimeout> | undefined;
   private dbRescanTimer: ReturnType<typeof setTimeout> | undefined;
+  private prewarmTimer: ReturnType<typeof setTimeout> | undefined;
   private lastDbSchema: DbSchemaResult | null = null;
   private lastGraphFiles: string[] = [];
   private scanGeneration = 0;
@@ -527,7 +528,7 @@ export class BlackboxWebviewPanel {
           const defaultUri = vscode.Uri.file(path.join(this.currentRoot, ext));
           const saveUri = await vscode.window.showSaveDialog({ defaultUri });
           if (saveUri) {
-            fs.writeFileSync(saveUri.fsPath, res.content, 'utf8');
+            await fs.promises.writeFile(saveUri.fsPath, res.content, 'utf8');
             vscode.window.showInformationMessage(`Exported ${path.basename(saveUri.fsPath)}`);
           }
         } catch (err) {
@@ -1102,6 +1103,10 @@ export class BlackboxWebviewPanel {
       clearTimeout(this.dbRescanTimer);
       this.dbRescanTimer = undefined;
     }
+    if (this.prewarmTimer) {
+      clearTimeout(this.prewarmTimer);
+      this.prewarmTimer = undefined;
+    }
     this.currentRoot =
       explicitRoot || this.currentRoot || (vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '');
     this.documentSync.setRootPath(this.currentRoot);
@@ -1140,7 +1145,11 @@ export class BlackboxWebviewPanel {
     }
     this.diagnosticsBridge.warmUpWorkspace(result.nodes.map((n) => n.file.relativePath));
     // Pre-warm DB schema and API catalog in the background so switching views is instant
-    setTimeout(() => {
+    if (this.prewarmTimer) {
+      clearTimeout(this.prewarmTimer);
+    }
+    this.prewarmTimer = setTimeout(() => {
+      this.prewarmTimer = undefined;
       if (!this.disposed && this.currentRoot) {
         void this.pushDbSchema();
         void this.pushApiCatalog();
@@ -1198,6 +1207,10 @@ export class BlackboxWebviewPanel {
     if (this.dbRescanTimer) {
       clearTimeout(this.dbRescanTimer);
       this.dbRescanTimer = undefined;
+    }
+    if (this.prewarmTimer) {
+      clearTimeout(this.prewarmTimer);
+      this.prewarmTimer = undefined;
     }
     BlackboxWebviewPanel.current = undefined;
     if (this.currentRoot) {

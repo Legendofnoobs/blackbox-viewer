@@ -92,7 +92,11 @@ pub fn parse_source(source: &str, language: Language, label: &str) -> Result<Par
     if language == Language::Sql {
         return Ok(extract_sql_basic(source));
     }
-    if label.ends_with(".prisma") {
+    if label
+        .rsplit('.')
+        .next()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("prisma"))
+    {
         return Ok(extract_prisma_basic(source));
     }
 

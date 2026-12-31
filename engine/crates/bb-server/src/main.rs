@@ -97,7 +97,9 @@ fn ok_json<T: serde::Serialize>(id: serde_json::Value, value: &T) -> JsonRpcResp
 struct GraphCache {
     entries: HashMap<(String, bool), GraphResult>,
     db_entries: HashMap<String, DbSchemaResult>,
+    db_order: VecDeque<String>,
     api_entries: HashMap<(String, bool), ApiCatalogResult>,
+    api_order: VecDeque<(String, bool)>,
     order: VecDeque<(String, bool)>,
     generations: HashMap<String, u64>,
 }
@@ -107,7 +109,9 @@ impl GraphCache {
         Self {
             entries: HashMap::new(),
             db_entries: HashMap::new(),
+            db_order: VecDeque::new(),
             api_entries: HashMap::new(),
+            api_order: VecDeque::new(),
             order: VecDeque::new(),
             generations: HashMap::new(),
         }
@@ -152,23 +156,33 @@ impl GraphCache {
     }
 
     fn insert_db(&mut self, key: String, value: DbSchemaResult) {
-        if self.db_entries.len() >= MAX_CACHE_ENTRIES && !self.db_entries.contains_key(&key) {
-            self.db_entries.clear();
-        }
+        self.db_order.retain(|k| k != &key);
+        self.db_order.push_back(key.clone());
         self.db_entries.insert(key, value);
+        while self.db_order.len() > MAX_CACHE_ENTRIES {
+            if let Some(oldest) = self.db_order.pop_front() {
+                self.db_entries.remove(&oldest);
+            }
+        }
     }
 
     fn insert_api(&mut self, key: (String, bool), value: ApiCatalogResult) {
-        if self.api_entries.len() >= MAX_CACHE_ENTRIES && !self.api_entries.contains_key(&key) {
-            self.api_entries.clear();
-        }
+        self.api_order.retain(|k| k != &key);
+        self.api_order.push_back(key.clone());
         self.api_entries.insert(key, value);
+        while self.api_order.len() > MAX_CACHE_ENTRIES {
+            if let Some(oldest) = self.api_order.pop_front() {
+                self.api_entries.remove(&oldest);
+            }
+        }
     }
 
     fn invalidate_derived(&mut self, root_path: &str) {
         let canon = normalize_root_key(root_path);
         self.api_entries.retain(|(r, _), _| r != &canon);
+        self.api_order.retain(|(r, _)| r != &canon);
         self.db_entries.remove(&canon);
+        self.db_order.retain(|r| r != &canon);
     }
 
     fn invalidate_root(&mut self, root_path: &str) {
@@ -726,10 +740,7 @@ fn handle_line_with_cache(raw: &str, cache: &Arc<Mutex<GraphCache>>) -> Option<J
             }
             let result = scan_db_schema(Path::new(&params.root_path));
             if let Ok(mut c) = cache.lock() {
-                if c.db_entries.len() >= MAX_CACHE_ENTRIES {
-                    c.db_entries.clear();
-                }
-                c.db_entries.insert(key, result.clone());
+                c.insert_db(key, result.clone());
             }
             ok_json(id, &result)
         }
@@ -900,16 +911,13 @@ fn handle_line_with_cache(raw: &str, cache: &Arc<Mutex<GraphCache>>) -> Option<J
                 .unwrap_or_else(|| {
                     let s = scan_db_schema(root_path);
                     if let Ok(mut c) = cache.lock() {
-                        c.db_entries.insert(db_key.clone(), s.clone());
+                        c.insert_db(db_key.clone(), s.clone());
                     }
                     s
                 });
             let result = scan_api_catalog(root_path, &graph, &db_schema);
             if let Ok(mut c) = cache.lock() {
-                if c.api_entries.len() >= MAX_CACHE_ENTRIES {
-                    c.api_entries.clear();
-                }
-                c.api_entries.insert(gkey, result.clone());
+                c.insert_api(gkey, result.clone());
             }
             ok_json(id, &result)
         }

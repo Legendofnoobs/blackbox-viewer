@@ -148,16 +148,28 @@ export async function introspectLiveDb(
         runCli('sqlite3', ['-readonly', '-json', filePath, `PRAGMA table_info("${safe}");`]),
         runCli('sqlite3', ['-readonly', '-json', filePath, `SELECT COUNT(*) AS cnt FROM "${safe}";`]),
       ]);
-      const cols = infoRes.ok
-        ? (JSON.parse(infoRes.stdout || '[]') as Array<{ name: string; type: string; notnull: number }>).map((c) => ({
-            name: c.name,
-            type: c.type || 'unknown',
-            nullable: c.notnull === 0,
-          }))
-        : [];
-      const rowCount = countRes.ok
-        ? Number((JSON.parse(countRes.stdout || '[]') as Array<{ cnt: number }>)[0]?.cnt ?? 0)
-        : 0;
+      let cols: LiveTableInfo['columns'] = [];
+      if (infoRes.ok) {
+        try {
+          cols = (JSON.parse(infoRes.stdout || '[]') as Array<{ name: string; type: string; notnull: number }>).map(
+            (c) => ({
+              name: c.name,
+              type: c.type || 'unknown',
+              nullable: c.notnull === 0,
+            })
+          );
+        } catch {
+          cols = [];
+        }
+      }
+      let rowCount = 0;
+      if (countRes.ok) {
+        try {
+          rowCount = Number((JSON.parse(countRes.stdout || '[]') as Array<{ cnt: number }>)[0]?.cnt ?? 0);
+        } catch {
+          rowCount = 0;
+        }
+      }
       tables.push({ name, rowCount, columns: cols });
     }
     return { dialect, tables, drift: computeLiveDrift(schema, tables) };
