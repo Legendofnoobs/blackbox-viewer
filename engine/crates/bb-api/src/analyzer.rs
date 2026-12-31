@@ -10,14 +10,7 @@ use bb_protocol::{
 use regex::Regex;
 
 pub fn method_str(m: RouteMethod) -> &'static str {
-    match m {
-        RouteMethod::Get => "GET",
-        RouteMethod::Post => "POST",
-        RouteMethod::Put => "PUT",
-        RouteMethod::Patch => "PATCH",
-        RouteMethod::Delete => "DELETE",
-        RouteMethod::Any => "ANY",
-    }
+    m.as_str()
 }
 
 pub fn extract_api_version(raw_path: &str) -> Option<String> {

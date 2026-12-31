@@ -1,4 +1,5 @@
 import * as http from 'node:http';
+import { isValidLocalHost } from './localhostHttp';
 import * as vscode from 'vscode';
 
 export interface RuntimeRequestEvent {
@@ -46,14 +47,6 @@ const MAX_BODY_BYTES = 256 * 1024;
 const MAX_EVENTS_PER_WINDOW = 60;
 const RATE_WINDOW_MS = 1000;
 const BATCH_FLUSH_MS = 100;
-
-function isValidLocalHost(hostHeader: string | undefined, port: number): boolean {
-  if (!hostHeader) {
-    return false;
-  }
-  const lower = hostHeader.trim().toLowerCase();
-  return lower === `127.0.0.1:${port}` || lower === `localhost:${port}`;
-}
 
 /**
  * Opt-in localhost-only HTTP receiver (127.0.0.1:4319) accepting lightweight

@@ -13,6 +13,7 @@ import {
   type ApiEnvPreset,
 } from './apiHelpers';
 import { CustomSelect } from './controls';
+import { escapeHtml, fileBasename, MAX_ZOOM, MIN_ZOOM, SVG_NS } from './shared/domUtils';
 import type {
   ApiBlastRadiusResult,
   ApiCatalogResult,
@@ -122,9 +123,6 @@ interface NodePos {
   y: number;
 }
 
-const MIN_ZOOM = 0.08;
-const MAX_ZOOM = 3.5;
-const SVG_NS = 'http://www.w3.org/2000/svg';
 const CALLER_W = 228;
 const GROUP_W = 336;
 const TARGET_W = 228;
@@ -137,19 +135,6 @@ const CARD_GAP = 14;
 const NODE_GAP = 10;
 const EDGE_MODE_KEY = 'blackbox.api.edgeMode.v1';
 const COMPACT_KEY = 'blackbox.api.compact.v1';
-
-function fileBasename(p: string): string {
-  const parts = p.split('/');
-  return parts[parts.length - 1] ?? p;
-}
-
-function escapeHtml(s: string): string {
-  return s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
 
 function methodClass(method: string): string {
   return `api-method api-method-${method.toLowerCase()}`;

@@ -1010,14 +1010,7 @@ pub fn trace_blast_radius_from_graph(graph: &GraphResult, target_path: &str) -> 
 }
 
 fn route_method_str(m: bb_protocol::RouteMethod) -> &'static str {
-    match m {
-        bb_protocol::RouteMethod::Get => "GET",
-        bb_protocol::RouteMethod::Post => "POST",
-        bb_protocol::RouteMethod::Put => "PUT",
-        bb_protocol::RouteMethod::Patch => "PATCH",
-        bb_protocol::RouteMethod::Delete => "DELETE",
-        bb_protocol::RouteMethod::Any => "ANY",
-    }
+    m.as_str()
 }
 
 fn layer_rank(cat: FileCategory) -> Option<u8> {
