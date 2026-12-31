@@ -18,9 +18,11 @@ use std::process::Command;
 
 use analyzer::{analyze_db_schema, lint_sql_migration};
 use parsers::{
-    detect_sql_dialect, parse_activerecord_content, parse_diesel_content, parse_django_content,
-    parse_drizzle_content, parse_gorm_content, parse_mongoose_content, parse_prisma_content,
-    parse_sequelize_content, parse_sql_content, parse_sqlalchemy_content, parse_typeorm_content,
+    collect_drizzle_var_table_map, collect_typeorm_class_table_map, detect_sql_dialect,
+    parse_activerecord_content, parse_diesel_content, parse_django_content, parse_drizzle_content,
+    parse_gorm_content, parse_mongoose_content, parse_prisma_content, parse_sequelize_content,
+    parse_sql_content, parse_sqlalchemy_content, parse_typeorm_content,
+    resolve_cross_file_orm_relations,
 };
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -200,6 +202,8 @@ pub fn scan_db_schema(root: &Path) -> DbSchemaResult {
     let mut warnings: Vec<String> = Vec::new();
     let mut dialect: Option<String> = None;
     let mut migrations: Vec<(String, String)> = Vec::new();
+    let mut drizzle_vars: HashMap<String, String> = HashMap::new();
+    let mut typeorm_classes: HashMap<String, String> = HashMap::new();
 
     for src in &sources {
         let full = root.join(&src.relative_path);
@@ -237,6 +241,7 @@ pub fn scan_db_schema(root: &Path) -> DbSchemaResult {
                 }
             }
             "drizzle" => {
+                collect_drizzle_var_table_map(&raw, &mut drizzle_vars);
                 if let Some(d) = parse_drizzle_content(&raw, &src.relative_path, &mut tables, &mut relations) {
                     if dialect.is_none() {
                         dialect = Some(d);
@@ -249,7 +254,10 @@ pub fn scan_db_schema(root: &Path) -> DbSchemaResult {
                     dialect = Some(d);
                 }
             }
-            "typeorm" => parse_typeorm_content(&raw, &src.relative_path, &mut tables, &mut relations),
+            "typeorm" => {
+                collect_typeorm_class_table_map(&raw, &mut typeorm_classes);
+                parse_typeorm_content(&raw, &src.relative_path, &mut tables, &mut relations);
+            }
             "sequelize" => parse_sequelize_content(&raw, &src.relative_path, &mut tables, &mut relations),
             "activerecord" => parse_activerecord_content(&raw, &src.relative_path, &mut tables, &mut relations),
             "sqlalchemy" => parse_sqlalchemy_content(&raw, &src.relative_path, &mut tables, &mut relations),
@@ -259,6 +267,8 @@ pub fn scan_db_schema(root: &Path) -> DbSchemaResult {
             _ => {}
         }
     }
+
+    resolve_cross_file_orm_relations(&mut tables, &mut relations, &drizzle_vars, &typeorm_classes);
 
     let mut table_list: Vec<DbTable> = tables.into_values().collect();
     table_list.sort_by(|a, b| a.name.cmp(&b.name));

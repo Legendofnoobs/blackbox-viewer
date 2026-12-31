@@ -934,16 +934,88 @@ pub fn parse_mongoose_content(
     "mongodb".to_string()
 }
 
+pub fn collect_drizzle_var_table_map(raw: &str, map: &mut HashMap<String, String>) {
+    static RE_DRZ_MAP: OnceLock<Regex> = OnceLock::new();
+    let tbl_re = RE_DRZ_MAP.get_or_init(|| {
+        Regex::new(r#"(?:export\s+)?(?:const|let)\s+(\w+)\s*=\s*(?:pgTable|mysqlTable|sqliteTable)\s*\(\s*['"`]([^'"`]+)['"`]"#).unwrap()
+    });
+    for cap in tbl_re.captures_iter(raw) {
+        map.entry(cap[1].to_string()).or_insert_with(|| cap[2].to_string());
+    }
+}
+
+pub fn collect_typeorm_class_table_map(raw: &str, map: &mut HashMap<String, String>) {
+    static RE_TO_ENT: OnceLock<Regex> = OnceLock::new();
+    static RE_TO_NAME: OnceLock<Regex> = OnceLock::new();
+    let ent_re = RE_TO_ENT.get_or_init(|| {
+        Regex::new(r"@Entity\s*\(([^)]*)\)\s*(?:export\s+)?class\s+(\w+)").unwrap()
+    });
+    let name_re = RE_TO_NAME.get_or_init(|| Regex::new(r#"['"`]([^'"`]+)['"`]"#).unwrap());
+    for cap in ent_re.captures_iter(raw) {
+        let cls = cap[2].to_string();
+        let tbl = name_re
+            .captures(&cap[1])
+            .map(|c| c[1].to_string())
+            .unwrap_or_else(|| cls.clone());
+        map.entry(cls).or_insert(tbl);
+    }
+}
+
+/// Rewrites JS/TS variable or class names left in `to_table` after per-file parsing
+/// to their real SQL table names discovered across all workspace Drizzle/TypeORM files.
+pub fn resolve_cross_file_orm_relations(
+    tables: &mut HashMap<String, DbTable>,
+    relations: &mut [DbRelation],
+    drizzle_vars: &HashMap<String, String>,
+    typeorm_classes: &HashMap<String, String>,
+) {
+    let remap = |name: &str| -> Option<String> {
+        if let Some(t) = drizzle_vars.get(name) {
+            if t != name {
+                return Some(t.clone());
+            }
+        }
+        if let Some(t) = typeorm_classes.get(name) {
+            if t != name {
+                return Some(t.clone());
+            }
+        }
+        None
+    };
+
+    for rel in relations.iter_mut() {
+        if let Some(resolved) = remap(&rel.to_table) {
+            rel.to_table = resolved;
+        }
+    }
+    for tbl in tables.values_mut() {
+        for col in &mut tbl.columns {
+            if let Some(ref mut fk) = col.foreign_key {
+                if let Some(resolved) = remap(&fk.table) {
+                    fk.table = resolved;
+                }
+            }
+        }
+    }
+}
+
 pub fn parse_typeorm_content(
     raw: &str,
     source_path: &str,
     tables: &mut HashMap<String, DbTable>,
     relations: &mut Vec<DbRelation>,
 ) {
-    let ent_re = Regex::new(r"@Entity\s*\(([^)]*)\)\s*(?:export\s+)?class\s+(\w+)").unwrap();
-    let name_re = Regex::new(r#"['"`]([^'"`]+)['"`]"#).unwrap();
-    let prop_re = Regex::new(r"((?:@[A-Za-z]\w*(?:\((?:[^()]|\([^)]*\))*\))?\s*)+)(\w+)\s*[!?]?\s*:\s*([^;=\n]+)").unwrap();
-    let rel_re = Regex::new(r"@(ManyToOne|OneToOne)\s*\(\s*\(\)\s*=>\s*(\w+)").unwrap();
+    static RE_ENT: OnceLock<Regex> = OnceLock::new();
+    static RE_NAME: OnceLock<Regex> = OnceLock::new();
+    static RE_PROP: OnceLock<Regex> = OnceLock::new();
+    static RE_REL: OnceLock<Regex> = OnceLock::new();
+    static RE_JOIN_COL: OnceLock<Regex> = OnceLock::new();
+
+    let ent_re = RE_ENT.get_or_init(|| Regex::new(r"@Entity\s*\(([^)]*)\)\s*(?:export\s+)?class\s+(\w+)").unwrap());
+    let name_re = RE_NAME.get_or_init(|| Regex::new(r#"['"`]([^'"`]+)['"`]"#).unwrap());
+    let prop_re = RE_PROP.get_or_init(|| Regex::new(r"((?:@[A-Za-z]\w*(?:\((?:[^()]|\([^)]*\))*\))?\s*)+)(\w+)\s*[!?]?\s*:\s*([^;=\n]+)").unwrap());
+    let rel_re = RE_REL.get_or_init(|| Regex::new(r"@(ManyToOne|OneToOne)\s*\(\s*\(\)\s*=>\s*(\w+)").unwrap());
+    let join_col_re = RE_JOIN_COL.get_or_init(|| Regex::new(r#"@JoinColumn\s*\(\s*\{[^}]*name\s*:\s*['"`]([^'"`]+)['"`]"#).unwrap());
 
     for cap in ent_re.captures_iter(raw) {
         let m = cap.get(0).unwrap();
@@ -967,23 +1039,30 @@ pub fn parse_typeorm_content(
             if let Some(rc) = rel_re.captures(dec) {
                 let target = rc[2].to_string();
                 let one_to_one = &rc[1] == "OneToOne";
+                let fk_col_name = join_col_re
+                    .captures(dec)
+                    .map(|jc| jc[1].to_string())
+                    .unwrap_or_else(|| field.clone());
                 table.columns.push(DbColumn {
-                    name: field.clone(),
+                    name: fk_col_name.clone(),
                     col_type: ftype,
-                    nullable: is_null,
+                    nullable: is_null && !is_pk,
                     primary_key: is_pk,
                     unique: is_uniq,
                     default_value: None,
                     pii_category: None,
                     foreign_key: Some(DbForeignKey { table: target.clone(), column: "id".to_string(), on_delete: None }),
                 });
+                if is_pk && !table.primary_key.contains(&fk_col_name) {
+                    table.primary_key.push(fk_col_name.clone());
+                }
                 add_relation_unique(
                     relations,
                     DbRelation {
                         id: String::new(),
                         name: None,
                         from_table: table.name.clone(),
-                        from_columns: vec![field],
+                        from_columns: vec![fk_col_name],
                         to_table: target,
                         to_columns: vec!["id".to_string()],
                         cardinality: if one_to_one { "1:1" } else { "N:1" }.to_string(),
