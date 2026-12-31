@@ -13,7 +13,7 @@ import {
   type ApiEnvPreset,
 } from './apiHelpers';
 import { CustomSelect } from './controls';
-import { escapeHtml, fileBasename, MAX_ZOOM, MIN_ZOOM, SVG_NS } from './shared/domUtils';
+import { escapeHtml, fileBasename, MAX_ZOOM, MIN_ZOOM, prefersReducedMotion, SVG_NS } from './shared/domUtils';
 import type {
   ApiBlastRadiusResult,
   ApiCatalogResult,
@@ -260,7 +260,7 @@ function placeInMasonry(
 
 function prefersReducedMotion(): boolean {
   try {
-    return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+    return prefersReducedMotion();
   } catch {
     return false;
   }
