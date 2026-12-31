@@ -870,6 +870,122 @@ pub fn parse_drizzle_content(
     dialect
 }
 
+fn parse_mongoose_schema_body(
+    body: &str,
+    table_name: &str,
+    source_path: &str,
+    line: u32,
+    tables: &mut HashMap<String, DbTable>,
+    relations: &mut Vec<DbRelation>,
+) {
+    static RE_FIELD: OnceLock<Regex> = OnceLock::new();
+    let field_re = RE_FIELD.get_or_init(|| Regex::new(r"(?s)^(\w+)\s*:\s*(.+)$").unwrap());
+    static RE_REF: OnceLock<Regex> = OnceLock::new();
+    let ref_re = RE_REF.get_or_init(|| Regex::new(r#"ref\s*:\s*['"`]([^'"`]+)['"`]"#).unwrap());
+    static RE_TYPE: OnceLock<Regex> = OnceLock::new();
+    let type_re = RE_TYPE.get_or_init(|| Regex::new(r"type\s*:\s*([^,\s\}]+)").unwrap());
+    static RE_REQUIRED: OnceLock<Regex> = OnceLock::new();
+    let req_re = RE_REQUIRED.get_or_init(|| Regex::new(r"required\s*:\s*(?:\[\s*)?true\b").unwrap());
+    static RE_UNIQUE: OnceLock<Regex> = OnceLock::new();
+    let uniq_re = RE_UNIQUE.get_or_init(|| Regex::new(r"unique\s*:\s*(?:\[\s*)?true\b").unwrap());
+
+    let table = ensure_table(tables, table_name, source_path, line);
+    if !table.columns.iter().any(|c| c.name == "_id") {
+        table.columns.push(DbColumn {
+            name: "_id".to_string(),
+            col_type: "ObjectId".to_string(),
+            nullable: false,
+            primary_key: true,
+            unique: true,
+            default_value: None,
+            pii_category: None,
+            foreign_key: None,
+        });
+        table.primary_key.push("_id".to_string());
+    }
+
+    for entry in split_top_level_commas(body) {
+        let Some(fc) = field_re.captures(&entry) else {
+            continue;
+        };
+        let field = fc[1].to_string();
+        let rhs = fc[2].trim();
+        let is_array = rhs.starts_with('[') && rhs.ends_with(']');
+        let inner = if is_array {
+            rhs[1..rhs.len() - 1].trim()
+        } else {
+            rhs
+        };
+        let col_type = if let Some(c) = type_re.captures(inner) {
+            let base = c[1]
+                .replace("mongoose.Schema.Types.", "")
+                .replace("mongoose.Types.", "")
+                .replace("Schema.Types.", "");
+            if is_array {
+                format!("{base}[]")
+            } else {
+                base
+            }
+        } else if !inner.is_empty()
+            && !inner.starts_with('{')
+            && inner
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.')
+        {
+            let base = inner
+                .replace("mongoose.Schema.Types.", "")
+                .replace("mongoose.Types.", "")
+                .replace("Schema.Types.", "");
+            if is_array {
+                format!("{base}[]")
+            } else {
+                base
+            }
+        } else if is_array {
+            "Mixed[]".to_string()
+        } else {
+            "Mixed".to_string()
+        };
+        let required = req_re.is_match(rhs);
+        let unique = uniq_re.is_match(rhs);
+        let fk = ref_re.captures(rhs).map(|rc| {
+            let target = rc[1].to_string();
+            add_relation_unique(
+                relations,
+                DbRelation {
+                    id: String::new(),
+                    name: None,
+                    from_table: table.name.clone(),
+                    from_columns: vec![field.clone()],
+                    to_table: target.clone(),
+                    to_columns: vec!["_id".to_string()],
+                    cardinality: if unique { "1:1" } else { "N:1" }.to_string(),
+                    on_delete: None,
+                    source_path: source_path.to_string(),
+                    line,
+                },
+            );
+            DbForeignKey {
+                table: target,
+                column: "_id".to_string(),
+                on_delete: None,
+            }
+        });
+        if !table.columns.iter().any(|c| c.name == field) {
+            table.columns.push(DbColumn {
+                name: field,
+                col_type,
+                nullable: !required,
+                primary_key: false,
+                unique,
+                default_value: None,
+                pii_category: None,
+                foreign_key: fk,
+            });
+        }
+    }
+}
+
 pub fn parse_mongoose_content(
     raw: &str,
     source_path: &str,
@@ -877,19 +993,26 @@ pub fn parse_mongoose_content(
     relations: &mut Vec<DbRelation>,
 ) -> String {
     static RE_MODEL_RE_29: OnceLock<Regex> = OnceLock::new();
-    let model_re = RE_MODEL_RE_29.get_or_init(|| Regex::new(r#"(?:mongoose\.)?model\s*(?:<[^>]*>)?\s*\(\s*['"`]([^'"`]+)['"`]\s*,\s*(\w+)"#).unwrap());
+    let model_re = RE_MODEL_RE_29.get_or_init(|| {
+        Regex::new(r#"(?:mongoose\.)?model\s*(?:<[^>]*>)?\s*\(\s*['"`]([^'"`]+)['"`]\s*,\s*(\w+)"#)
+            .unwrap()
+    });
     let mut var_to_model: HashMap<String, String> = HashMap::new();
     for cap in model_re.captures_iter(raw) {
-        var_to_model.insert(cap[2].to_string(), cap[1].to_string());
+        if &cap[2] != "new" {
+            var_to_model.insert(cap[2].to_string(), cap[1].to_string());
+        }
     }
     static RE_SCHEMA_RE_30: OnceLock<Regex> = OnceLock::new();
-    let schema_re = RE_SCHEMA_RE_30.get_or_init(|| Regex::new(r"(?:export\s+)?(?:const|let)\s+(\w+)\s*=\s*(?:new\s+)?(?:mongoose\.)?Schema\s*(?:<[^>]*>)?\s*\(\s*\{").unwrap());
-    static RE_FIELD_RE_31: OnceLock<Regex> = OnceLock::new();
-    let field_re = RE_FIELD_RE_31.get_or_init(|| Regex::new(r"(?s)^(\w+)\s*:\s*(.+)$").unwrap());
-    static RE_REF_RE_32: OnceLock<Regex> = OnceLock::new();
-    let ref_re = RE_REF_RE_32.get_or_init(|| Regex::new(r#"ref\s*:\s*['"`]([^'"`]+)['"`]"#).unwrap());
-    static RE_TYPE_RE_33: OnceLock<Regex> = OnceLock::new();
-    let type_re = RE_TYPE_RE_33.get_or_init(|| Regex::new(r"type\s*:\s*([^,\s\}]+)").unwrap());
+    let schema_re = RE_SCHEMA_RE_30.get_or_init(|| {
+        Regex::new(r"(?:export\s+)?(?:const|let|var)\s+(\w+)\s*=\s*(?:new\s+)?(?:mongoose\.)?Schema\s*(?:<[^>]*>)?\s*\(\s*\{")
+            .unwrap()
+    });
+    static RE_INLINE_MODEL_SCHEMA: OnceLock<Regex> = OnceLock::new();
+    let inline_re = RE_INLINE_MODEL_SCHEMA.get_or_init(|| {
+        Regex::new(r#"(?:mongoose\.)?model\s*(?:<[^>]*>)?\s*\(\s*['"`]([^'"`]+)['"`]\s*,\s*(?:new\s+)?(?:mongoose\.)?Schema\s*(?:<[^>]*>)?\s*\(\s*\{"#)
+            .unwrap()
+    });
 
     for cap in schema_re.captures_iter(raw) {
         let m = cap.get(0).unwrap();
@@ -903,66 +1026,18 @@ pub fn parse_mongoose_content(
             continue;
         };
         let line = line_number_at(raw, m.start());
-        let table = ensure_table(tables, &table_name, source_path, line);
-        if !table.columns.iter().any(|c| c.name == "_id") {
-            table.columns.push(DbColumn {
-                name: "_id".to_string(),
-                col_type: "ObjectId".to_string(),
-                nullable: false,
-                primary_key: true,
-                unique: true,
-                default_value: None,
-                pii_category: None,
-                foreign_key: None,
-            });
-            table.primary_key.push("_id".to_string());
-        }
-        for entry in split_top_level_commas(&raw[open + 1..close]) {
-            let Some(fc) = field_re.captures(&entry) else {
-                continue;
-            };
-            let field = fc[1].to_string();
-            let rhs = fc[2].trim();
-            let col_type = type_re
-                .captures(rhs)
-                .map(|c| c[1].replace("Schema.Types.", ""))
-                .unwrap_or_else(|| "Mixed".to_string());
-            let required = rhs.contains("required: true") || rhs.contains("required:true");
-            let unique = rhs.contains("unique: true") || rhs.contains("unique:true");
-            let fk = ref_re.captures(rhs).map(|rc| {
-                let target = rc[1].to_string();
-                add_relation_unique(
-                    relations,
-                    DbRelation {
-                        id: String::new(),
-                        name: None,
-                        from_table: table.name.clone(),
-                        from_columns: vec![field.clone()],
-                        to_table: target.clone(),
-                        to_columns: vec!["_id".to_string()],
-                        cardinality: if unique { "1:1" } else { "N:1" }.to_string(),
-                        on_delete: None,
-                        source_path: source_path.to_string(),
-                        line,
-                    },
-                );
-                DbForeignKey {
-                    table: target,
-                    column: "_id".to_string(),
-                    on_delete: None,
-                }
-            });
-            table.columns.push(DbColumn {
-                name: field,
-                col_type,
-                nullable: !required,
-                primary_key: false,
-                unique,
-                default_value: None,
-                pii_category: None,
-                foreign_key: fk,
-            });
-        }
+        parse_mongoose_schema_body(&raw[open + 1..close], &table_name, source_path, line, tables, relations);
+    }
+
+    for cap in inline_re.captures_iter(raw) {
+        let m = cap.get(0).unwrap();
+        let table_name = cap[1].to_string();
+        let open = m.end() - 1;
+        let Some(close) = find_matching_delim(raw, open, '{', '}') else {
+            continue;
+        };
+        let line = line_number_at(raw, m.start());
+        parse_mongoose_schema_body(&raw[open + 1..close], &table_name, source_path, line, tables, relations);
     }
     "mongodb".to_string()
 }

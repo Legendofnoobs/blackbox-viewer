@@ -150,9 +150,17 @@ pub fn scan_api_catalog(
         let hop_chain = hops_for_path(&raw_path, &proxy_rules, &service_scope);
 
         // Match callers from extracted client calls against this endpoint
+        // Supports exact normalized path match plus `/api` / `/api/vN` prefix tolerance
+        // for clients configured with `baseURL: '/api'` or unresolved router mounts.
         let mut callers: Vec<ApiCallerRef> = Vec::new();
+        let stripped_ep = strip_api_prefix(&normalized_path);
+        let stripped_raw = strip_api_prefix(&r.normalized_path);
         for c in &all_client_calls {
-            let norm_match = c.normalized_path == normalized_path || c.normalized_path == r.normalized_path;
+            let stripped_call = strip_api_prefix(&c.normalized_path);
+            let norm_match = c.normalized_path == normalized_path
+                || c.normalized_path == r.normalized_path
+                || (stripped_call.len() > 1
+                    && (stripped_call == stripped_ep || stripped_call == stripped_raw));
             if !norm_match {
                 continue;
             }
@@ -335,6 +343,23 @@ pub fn scan_api_catalog(
         open_api_files: schema_index.open_api_files,
         scan_duration_ms: started.elapsed().as_millis() as u32,
     }
+}
+
+/// Strips a leading `/api` or `/api/vN` prefix when followed by `/...`,
+/// so clients using `baseURL: '/api'` (calling `/users`) match `/api/users` and vice versa.
+fn strip_api_prefix(path: &str) -> &str {
+    if let Some(rest) = path.strip_prefix("/api/") {
+        if let Some(after_v) = rest.strip_prefix('v') {
+            let digits_len = after_v.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len > 0 {
+                if let Some(tail) = after_v[digits_len..].strip_prefix('/') {
+                    return &path[path.len() - tail.len() - 1..];
+                }
+            }
+        }
+        return &path[4..]; // keep leading '/'
+    }
+    path
 }
 
 /// Computes the blast radius for a specific API endpoint id.
