@@ -117,7 +117,7 @@ fn extract_zod_schemas(src: &str, file_path: &str, out: &mut HashMap<String, Api
         Regex::new(r#"(?m)(?:export\s+)?const\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*z\.object\(\s*\{([^}]*)\}"#).unwrap()
     });
     let re_zfield = RE_ZFIELD.get_or_init(|| {
-        Regex::new(r#"(?m)^\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*z\.([a-zA-Z]+)\([^,\n]*"#).unwrap()
+        Regex::new(r#"(?m)^\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*z\.([a-zA-Z]+)\([^\n]*"#).unwrap()
     });
     for cap in re_zod.captures_iter(src) {
         let name = cap[1].to_string();
@@ -271,30 +271,45 @@ fn extract_openapi_routes(src: &str, rel: &str, is_json: bool, out: &mut HashMap
             }
         }
     } else {
-        // Lightweight YAML `paths:` scanner
+        // Lightweight YAML `paths:` scanner (handles quoted paths and indentation)
         let mut in_paths = false;
+        let mut paths_indent = 0usize;
+        let mut path_indent: Option<usize> = None;
         let mut current_path: Option<String> = None;
         for line in src.lines() {
             let trimmed = line.trim();
-            if trimmed.starts_with("paths:") {
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = line.len() - line.trim_start().len();
+            if trimmed.starts_with("paths:") && indent == 0 {
                 in_paths = true;
+                paths_indent = indent;
+                path_indent = None;
+                current_path = None;
                 continue;
             }
             if !in_paths {
                 continue;
             }
-            if !line.starts_with(' ') && !line.starts_with('\t') && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            if indent <= paths_indent {
                 break;
             }
-            if trimmed.starts_with('/') && trimmed.ends_with(':') {
-                current_path = Some(trimmed.trim_end_matches(':').to_string());
-                continue;
-            }
-            if let Some(ref p) = current_path {
-                let key = trimmed.trim_end_matches(':').to_uppercase();
-                if matches!(key.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
-                    let norm = bb_routes::normalize_route_path(p);
-                    out.insert(format!("{key} {norm}"), format!("{rel}#{p}"));
+            if let Some(key_raw) = trimmed.strip_suffix(':') {
+                let key_unq = key_raw.trim().trim_matches(|c| c == '"' || c == '\'');
+                if key_unq.starts_with('/') && (path_indent.is_none() || indent == path_indent.unwrap()) {
+                    path_indent = Some(indent);
+                    current_path = Some(key_unq.to_string());
+                    continue;
+                }
+                if let (Some(p), Some(pi)) = (&current_path, path_indent) {
+                    if indent > pi {
+                        let key = key_unq.to_uppercase();
+                        if matches!(key.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
+                            let norm = bb_routes::normalize_route_path(p);
+                            out.insert(format!("{key} {norm}"), format!("{rel}#{p}"));
+                        }
+                    }
                 }
             }
         }
@@ -341,9 +356,10 @@ pub fn infer_contract_for_route(
     if contract.request_body.is_none() {
         static RE_ZOD_PARSE: OnceLock<Regex> = OnceLock::new();
         let re_zp = RE_ZOD_PARSE.get_or_init(|| Regex::new(r#"\b([a-zA-Z_][a-zA-Z0-9_]*)\.(?:safeParse|parse)\("#).unwrap());
-        if let Some(cap) = re_zp.captures(&window) {
+        for cap in re_zp.captures_iter(&window) {
             if let Some(shape) = schema_index.schemas.get(&cap[1]) {
                 contract.request_body = Some(shape.clone());
+                break;
             }
         }
     }

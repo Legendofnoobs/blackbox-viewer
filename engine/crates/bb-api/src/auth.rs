@@ -6,10 +6,26 @@ use regex::Regex;
 /// Infers authentication, RBAC roles, middleware names, validation, and rate-limiting
 /// around a route definition line by inspecting a local window above and at the handler.
 pub fn extract_route_auth(source: &str, line: u32, raw_path: &str) -> ApiAuthInfo {
+    static RE_ROUTE_BOUNDARY: OnceLock<Regex> = OnceLock::new();
+    let re_boundary = RE_ROUTE_BOUNDARY.get_or_init(|| {
+        Regex::new(r#"(?i)^\s*(?:(?:app|router|fastify|server)\.(?:get|post|put|patch|delete)\(|@(?:app|router)\.(?:get|post|put|patch|delete|route)\(|@(?:Get|Post|Put|Patch|Delete)Mapping\(|@(?:Get|Post|Put|Patch|Delete)\(|export\s+(?:async\s+)?(?:function|const)\s+(?:GET|POST|PUT|PATCH|DELETE)\b|#\[(?:get|post|put|patch|delete)\()"#).unwrap()
+    });
     let lines: Vec<&str> = source.lines().collect();
     let idx = line.saturating_sub(1) as usize;
-    let start = idx.saturating_sub(6);
-    let end = (idx + 8).min(lines.len());
+    let mut start = idx.saturating_sub(6);
+    for back in (start..idx).rev() {
+        if re_boundary.is_match(lines[back]) {
+            start = back + 1;
+            break;
+        }
+    }
+    let mut end = (idx + 8).min(lines.len());
+    for fwd in (idx + 1)..end {
+        if re_boundary.is_match(lines[fwd]) {
+            end = fwd;
+            break;
+        }
+    }
     let window = if start < end {
         lines[start..end].join("\n")
     } else {
@@ -127,7 +143,6 @@ pub fn extract_route_auth(source: &str, line: u32, raw_path: &str) -> ApiAuthInf
 
     for kw in [
         "zod",
-        ".parse(",
         ".safeparse(",
         "validate(",
         "validator",
@@ -139,7 +154,6 @@ pub fn extract_route_auth(source: &str, line: u32, raw_path: &str) -> ApiAuthInf
         "valid<",
         "json<",
         "classvalidator",
-        "dto",
     ] {
         if lower_win.contains(kw) {
             validated = true;
