@@ -131,6 +131,20 @@ export class CanvasMinimap {
       cctx.scale(dpr, dpr);
       cctx.clearRect(0, 0, w, h);
 
+      // Draw subtle folder zone boundaries in Groups view so spatial hierarchy reads on the minimap
+      if (state.layout.mode === 'groups') {
+        for (const s of state.layout.sections) {
+          if (s.style !== 'zone') continue;
+          const sx = offsetX + (s.x - minX) * scale;
+          const sy = offsetY + (s.y - minY) * scale;
+          const sw = Math.max(2, s.width * scale);
+          const sh = Math.max(2, s.height * scale);
+          cctx.strokeStyle = pTheme.mode === 'dark' ? 'rgba(255, 255, 255, 0.14)' : 'rgba(24, 24, 27, 0.16)';
+          cctx.lineWidth = (s.depth ?? 0) === 0 ? 1 : 0.6;
+          cctx.strokeRect(sx, sy, sw, sh);
+        }
+      }
+
       for (const node of state.layout.nodes) {
         const p = node.data.file.relativePath;
         const nx = offsetX + (node.x - minX) * scale;
@@ -148,10 +162,18 @@ export class CanvasMinimap {
           cctx.fillStyle = pTheme.accent;
         } else if (state.searchMatchPaths?.has(p)) {
           cctx.fillStyle = pTheme.minimap.searchFill;
+        } else if (node.isFolder) {
+          cctx.fillStyle = pTheme.mode === 'dark' ? 'rgba(180, 180, 196, 0.45)' : 'rgba(82, 82, 91, 0.45)';
         } else {
           cctx.fillStyle = pTheme.minimap.defaultFill;
         }
         cctx.fillRect(nx, ny, nw, nh);
+
+        if (node.isFolder) {
+          cctx.strokeStyle = pTheme.mode === 'dark' ? 'rgba(228, 228, 231, 0.5)' : 'rgba(24, 24, 27, 0.45)';
+          cctx.lineWidth = 0.75;
+          cctx.strokeRect(nx, ny, nw, nh);
+        }
 
         // Non-hue cue for colorblind users: crisp outline on errors
         if (isErr && !isLive) {
