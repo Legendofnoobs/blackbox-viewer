@@ -284,14 +284,18 @@ pub fn scan_db_schema(root: &Path) -> DbSchemaResult {
         if let Some(&idx) = tbl_idx.get(&rel.from_table.to_lowercase()) {
             let mut fk_sorted: Vec<String> = rel.from_columns.iter().map(|c| c.to_lowercase()).collect();
             fk_sorted.sort();
-            let matches_unique = table_list[idx].indexes.iter().any(|ix| {
-                if !ix.unique {
-                    return false;
-                }
-                let mut ic: Vec<String> = ix.columns.iter().map(|c| c.to_lowercase()).collect();
-                ic.sort();
-                ic == fk_sorted
-            });
+            let mut pk_sorted: Vec<String> = table_list[idx].primary_key.iter().map(|c| c.to_lowercase()).collect();
+            pk_sorted.sort();
+            let matches_pk = !pk_sorted.is_empty() && fk_sorted == pk_sorted;
+            let matches_unique = matches_pk
+                || table_list[idx].indexes.iter().any(|ix| {
+                    if !ix.unique {
+                        return false;
+                    }
+                    let mut ic: Vec<String> = ix.columns.iter().map(|c| c.to_lowercase()).collect();
+                    ic.sort();
+                    ic == fk_sorted
+                });
             if matches_unique {
                 rel.cardinality = "1:1".to_string();
             }
@@ -354,12 +358,22 @@ pub fn scan_db_schema(root: &Path) -> DbSchemaResult {
     databases.sort_by(|a, b| b.table_count.cmp(&a.table_count).then_with(|| a.id.cmp(&b.id)));
 
     // Compute topological seed/insert order (referenced parent tables before dependents)
+    let canonical_name: HashMap<String, String> = table_list
+        .iter()
+        .map(|t| (t.name.to_lowercase(), t.name.clone()))
+        .collect();
     let mut in_deg: HashMap<String, usize> = table_list.iter().map(|t| (t.name.clone(), 0)).collect();
     let mut children: HashMap<String, Vec<String>> = HashMap::new();
     for r in &relations {
-        if r.from_table != r.to_table && in_deg.contains_key(&r.from_table) && in_deg.contains_key(&r.to_table) {
-            children.entry(r.to_table.clone()).or_default().push(r.from_table.clone());
-            *in_deg.entry(r.from_table.clone()).or_insert(0) += 1;
+        let Some(from_canon) = canonical_name.get(&r.from_table.to_lowercase()) else {
+            continue;
+        };
+        let Some(to_canon) = canonical_name.get(&r.to_table.to_lowercase()) else {
+            continue;
+        };
+        if from_canon != to_canon {
+            children.entry(to_canon.clone()).or_default().push(from_canon.clone());
+            *in_deg.entry(from_canon.clone()).or_insert(0) += 1;
         }
     }
     let mut q: VecDeque<String> = table_list
@@ -429,8 +443,25 @@ pub fn scan_db_migration_timeline(root: &Path) -> Vec<DbMigrationStep> {
             continue;
         };
         let before_names: HashSet<String> = tables.values().map(|t| t.name.clone()).collect();
-        let before_counts: HashMap<String, usize> =
-            tables.values().map(|t| (t.name.clone(), t.columns.len())).collect();
+        let before_sigs: HashMap<String, Vec<(String, String, bool, bool, Option<String>)>> = tables
+            .values()
+            .map(|t| {
+                let sig = t
+                    .columns
+                    .iter()
+                    .map(|c| {
+                        (
+                            c.name.to_lowercase(),
+                            c.col_type.to_lowercase(),
+                            c.nullable,
+                            c.primary_key,
+                            c.default_value.clone(),
+                        )
+                    })
+                    .collect();
+                (t.name.clone(), sig)
+            })
+            .collect();
 
         parse_sql_content(&raw, &src.relative_path, &mut tables, &mut relations, &mut enums);
         let det = detect_sql_dialect(&raw);
@@ -454,7 +485,25 @@ pub fn scan_db_migration_timeline(root: &Path) -> Vec<DbMigrationStep> {
             .collect();
         let modified_tables: Vec<String> = after_list
             .iter()
-            .filter(|t| before_names.contains(&t.name) && before_counts.get(&t.name) != Some(&t.columns.len()))
+            .filter(|t| {
+                if !before_names.contains(&t.name) {
+                    return false;
+                }
+                let after_sig: Vec<(String, String, bool, bool, Option<String>)> = t
+                    .columns
+                    .iter()
+                    .map(|c| {
+                        (
+                            c.name.to_lowercase(),
+                            c.col_type.to_lowercase(),
+                            c.nullable,
+                            c.primary_key,
+                            c.default_value.clone(),
+                        )
+                    })
+                    .collect();
+                before_sigs.get(&t.name) != Some(&after_sig)
+            })
             .map(|t| t.name.clone())
             .collect();
 
@@ -492,27 +541,34 @@ pub fn scan_db_migration_timeline(root: &Path) -> Vec<DbMigrationStep> {
 
 /// Parallel repo-wide code usage lookup powered by `rayon` (no 500-file cap!).
 pub fn find_table_code_usages(root: &Path, schema: &DbSchemaResult, table_name: &str) -> Vec<DbCodeUsage> {
-    let source_paths: HashSet<&str> = schema.sources.iter().map(|s| s.relative_path.as_str()).collect();
-    let target = schema
-        .tables
-        .iter()
-        .find(|t| t.name.eq_ignore_ascii_case(table_name))
-        .map(|t| t.name.as_str())
-        .unwrap_or(table_name);
-    let escaped = regex::escape(target);
-    let mut lower_first = target.to_string();
-    if let Some(first) = lower_first.chars().next() {
-        lower_first = format!("{}{}", first.to_lowercase(), &lower_first[first.len_utf8()..]);
-    }
-    let esc_lower = regex::escape(&lower_first);
+    find_tables_code_usages(root, schema, &[table_name.to_string()])
+}
 
-    let patterns = vec![
-        Regex::new(&format!(r#"(?i)\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+["'`\[]?(?:\w+\.)?{escaped}["'`\]]?\b"#)).unwrap(),
-        Regex::new(&format!(r"\b(?:prisma|tx|db)\.{esc_lower}\b")).unwrap(),
-        Regex::new(&format!(r"\b{escaped}\.(?:findMany|findUnique|findFirst|findOne|find|create|update|upsert|delete|destroy|count|query|init)\b")).unwrap(),
-        Regex::new(&format!(r"\bgetRepository\(\s*{escaped}\s*\)")).unwrap(),
-        Regex::new(&format!(r"\b(?:from|into|update)\(\s*{esc_lower}s?\s*\)")).unwrap(),
-    ];
+fn find_tables_code_usages(root: &Path, schema: &DbSchemaResult, table_names: &[String]) -> Vec<DbCodeUsage> {
+    let source_paths: HashSet<&str> = schema.sources.iter().map(|s| s.relative_path.as_str()).collect();
+    let mut patterns: Vec<Regex> = Vec::with_capacity(table_names.len() * 5);
+    let mut target_tables: Vec<&str> = Vec::with_capacity(table_names.len());
+    for table_name in table_names {
+        let target = schema
+            .tables
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(table_name))
+            .map(|t| t.name.as_str())
+            .unwrap_or(table_name.as_str());
+        target_tables.push(target);
+        let escaped = regex::escape(target);
+        let mut lower_first = target.to_string();
+        if let Some(first) = lower_first.chars().next() {
+            lower_first = format!("{}{}", first.to_lowercase(), &lower_first[first.len_utf8()..]);
+        }
+        let esc_lower = regex::escape(&lower_first);
+
+        patterns.push(Regex::new(&format!(r#"(?i)\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+["'`\[]?(?:\w+\.)?{escaped}["'`\]]?\b"#)).unwrap());
+        patterns.push(Regex::new(&format!(r"\b(?:prisma|tx|db)\.{esc_lower}\b")).unwrap());
+        patterns.push(Regex::new(&format!(r"\b{escaped}\.(?:findMany|findUnique|findFirst|findOne|find|create|update|upsert|delete|destroy|count|query|init)\b")).unwrap());
+        patterns.push(Regex::new(&format!(r"\bgetRepository\(\s*{escaped}\s*\)")).unwrap());
+        patterns.push(Regex::new(&format!(r"\b(?:from|into|update)\(\s*{esc_lower}s?\s*\)")).unwrap());
+    }
     let read_re = Regex::new(r"(?i)\b(?:SELECT|FROM|JOIN|findMany|findUnique|findFirst|count|aggregate|groupBy|getRepository|findOne|find)\b").unwrap();
     let write_re = Regex::new(r"(?i)\b(?:INSERT|INTO|UPDATE|DELETE|create|createMany|update|updateMany|upsert|delete|deleteMany|save|remove|insert)\b").unwrap();
 
@@ -520,6 +576,9 @@ pub fn find_table_code_usages(root: &Path, schema: &DbSchemaResult, table_name: 
         .hidden(false)
         .git_ignore(true)
         .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
             let name = entry.file_name().to_string_lossy();
             !EXTRA_IGNORED_DIRS.iter().any(|d| *d == name)
         })
@@ -590,13 +649,15 @@ pub fn find_table_code_usages(root: &Path, schema: &DbSchemaResult, table_name: 
         })
         .collect();
 
-    if let Some(tbl) = schema.tables.iter().find(|t| t.name.eq_ignore_ascii_case(table_name)) {
-        if !usages.iter().any(|u| u.relative_path == tbl.source_path) {
-            usages.push(DbCodeUsage {
-                relative_path: tbl.source_path.clone(),
-                lines: vec![tbl.line],
-                access_kind: "schema".to_string(),
-            });
+    for target in target_tables {
+        if let Some(tbl) = schema.tables.iter().find(|t| t.name.eq_ignore_ascii_case(target)) {
+            if !usages.iter().any(|u| u.relative_path == tbl.source_path) {
+                usages.push(DbCodeUsage {
+                    relative_path: tbl.source_path.clone(),
+                    lines: vec![tbl.line],
+                    access_kind: "schema".to_string(),
+                });
+            }
         }
     }
 
@@ -651,22 +712,20 @@ pub fn compute_db_blast_radius(
     let mut all_tables = vec![table_name.to_string()];
     all_tables.extend(dependent_tables.iter().map(|d| d.table.clone()));
     let mut merged: HashMap<String, DbCodeUsage> = HashMap::new();
-    for t in &all_tables {
-        for u in find_table_code_usages(root, schema, t) {
-            merged
-                .entry(u.relative_path.clone())
-                .and_modify(|e| {
-                    if e.access_kind != u.access_kind {
-                        e.access_kind = "both".to_string();
+    for u in find_tables_code_usages(root, schema, &all_tables) {
+        merged
+            .entry(u.relative_path.clone())
+            .and_modify(|e| {
+                if e.access_kind != u.access_kind {
+                    e.access_kind = "both".to_string();
+                }
+                for ln in &u.lines {
+                    if !e.lines.contains(ln) && e.lines.len() < 12 {
+                        e.lines.push(*ln);
                     }
-                    for ln in &u.lines {
-                        if !e.lines.contains(ln) && e.lines.len() < 12 {
-                            e.lines.push(*ln);
-                        }
-                    }
-                })
-                .or_insert(u);
-        }
+                }
+            })
+            .or_insert(u);
     }
 
     let mut affected_files: Vec<DbCodeUsage> = merged.into_values().collect();
@@ -764,17 +823,26 @@ pub fn diff_db_schemas(base_tables: &[DbTable], curr_tables: &[DbTable], base_re
                         is_dest = true;
                     }
                 }
-                // Heuristic column rename detection (same type & nullability)
+                // Heuristic column rename detection: require same type, nullability, AND name similarity
+                // so unrelated drop+add pairs (e.g. `bio` + `avatar_url`) are never disguised as renames.
                 let mut renamed_columns = Vec::new();
                 let mut unmatched_rem = Vec::new();
                 for rem_name in &rem_c {
+                    let rem_norm = rem_name.to_lowercase().replace(['_', '-'], "");
                     let rem_col = b_cols.get(&rem_name.to_lowercase()).copied();
                     let found_idx = rem_col.and_then(|rc| {
                         add_c.iter().position(|an| {
-                            c_cols
-                                .get(&an.to_lowercase())
-                                .map(|ac| ac.col_type == rc.col_type && ac.nullable == rc.nullable)
-                                .unwrap_or(false)
+                            let add_norm = an.to_lowercase().replace(['_', '-'], "");
+                            let similar = add_norm == rem_norm
+                                || (add_norm.len() >= 3
+                                    && rem_norm.len() >= 3
+                                    && (add_norm.contains(&rem_norm)
+                                        || rem_norm.contains(&add_norm)));
+                            similar
+                                && c_cols
+                                    .get(&an.to_lowercase())
+                                    .map(|ac| ac.col_type == rc.col_type && ac.nullable == rc.nullable)
+                                    .unwrap_or(false)
                         })
                     });
                     if let Some(idx) = found_idx {
@@ -785,7 +853,12 @@ pub fn diff_db_schemas(base_tables: &[DbTable], curr_tables: &[DbTable], base_re
                     }
                 }
                 rem_c = unmatched_rem;
-                if rem_c.is_empty() && modified_columns_is_safe(&b_cols, &c_cols, &mod_c) && add_c.iter().all(|an| c_cols.get(&an.to_lowercase()).map(|c| c.nullable || c.default_value.is_some()).unwrap_or(true)) {
+                if rem_c.is_empty()
+                    && modified_columns_is_safe(&b_cols, &c_cols, &mod_c)
+                    && add_c
+                        .iter()
+                        .all(|an| c_cols.get(&an.to_lowercase()).map(|c| c.nullable || c.default_value.is_some()).unwrap_or(true))
+                {
                     is_dest = false;
                 }
 
@@ -817,8 +890,39 @@ pub fn diff_db_schemas(base_tables: &[DbTable], curr_tables: &[DbTable], base_re
 }
 
 pub fn compute_git_schema_diff(root: &Path, current: &DbSchemaResult, base_ref: &str) -> DbSchemaDiffResult {
-    let git_contents: Vec<(&DbSourceFile, String)> = current
-        .sources
+    let mut base_sources: Vec<DbSourceFile> = current.sources.clone();
+    let seen_paths: HashSet<String> = base_sources.iter().map(|s| s.relative_path.clone()).collect();
+    if let Ok(deleted_out) = Command::new("git")
+        .args(["diff", "--name-only", "--diff-filter=D", base_ref])
+        .current_dir(root)
+        .output()
+    {
+        if deleted_out.status.success() {
+            if let Ok(text) = String::from_utf8(deleted_out.stdout) {
+                for line in text.lines() {
+                    let rel = line.trim().replace('\\', "/");
+                    if rel.is_empty() || seen_paths.contains(&rel) {
+                        continue;
+                    }
+                    let lower = rel.to_lowercase();
+                    let kind = if lower.ends_with(".prisma") {
+                        "prisma"
+                    } else if lower.ends_with(".sql") {
+                        "sql"
+                    } else {
+                        continue;
+                    };
+                    base_sources.push(DbSourceFile {
+                        relative_path: rel,
+                        kind: kind.to_string(),
+                        is_migration: lower.contains("migration"),
+                    });
+                }
+            }
+        }
+    }
+
+    let git_contents: Vec<(&DbSourceFile, String)> = base_sources
         .par_iter()
         .filter_map(|src| {
             let output = Command::new("git")

@@ -6,12 +6,14 @@ use regex::Regex;
 
 pub fn detect_pii_category(column_name: &str) -> Option<&'static str> {
     let lower = column_name.to_lowercase();
-    if matches!(lower.as_str(), "email" | "e_mail" | "user_email" | "contact_email") {
+    let tokens: Vec<&str> = lower.split('_').filter(|t| !t.is_empty()).collect();
+    if matches!(lower.as_str(), "email" | "e_mail") || tokens.contains(&"email") {
         return Some("email");
     }
-    if ["password", "passwd", "pwd", "secret", "apikey", "api_key", "accesstoken", "access_token", "refreshtoken", "refresh_token", "privatekey", "private_key"]
+    if ["password", "passwd", "secret", "apikey", "api_key", "accesstoken", "access_token", "refreshtoken", "refresh_token", "privatekey", "private_key"]
         .iter()
         .any(|p| lower.contains(p))
+        || tokens.contains(&"pwd")
     {
         return Some("credential");
     }
@@ -27,13 +29,17 @@ pub fn detect_pii_category(column_name: &str) -> Option<&'static str> {
     {
         return Some("financial");
     }
-    if ["phone", "mobile", "cell_phone"].iter().any(|p| lower.contains(p)) {
+    if ["phone", "cell_phone"].iter().any(|p| lower.contains(p))
+        || (tokens.contains(&"mobile") && !tokens.contains(&"is") && !tokens.contains(&"app") && !tokens.contains(&"version"))
+    {
         return Some("phone");
     }
     if ["ip_address", "ipaddress", "last_ip", "client_ip"].iter().any(|p| lower.contains(p)) {
         return Some("ip");
     }
-    if ["date_of_birth", "birth_date", "dob"].iter().any(|p| lower == *p || lower.contains(p)) {
+    if ["date_of_birth", "birth_date"].iter().any(|p| lower == *p || lower.contains(p))
+        || tokens.contains(&"dob")
+    {
         return Some("dob");
     }
     if ["street_address", "home_address", "postal_code", "zip_code"].iter().any(|p| lower.contains(p)) {
@@ -125,15 +131,26 @@ pub fn lint_sql_migration(raw_sql: &str, source_path: &str, dialect: Option<&str
     let is_postgres = matches!(dialect, None | Some("postgresql") | Some("postgres") | Some("sql"));
 
     let comment_re = Regex::new(r"(?s)/\*.*?\*/").unwrap();
-    let cleaned = comment_re.replace_all(raw_sql, |caps: &regex::Captures| {
+    let without_block = comment_re.replace_all(raw_sql, |caps: &regex::Captures| {
         caps[0].chars().map(|c| if c == '\n' { '\n' } else { ' ' }).collect::<String>()
+    });
+    let line_comment_re = Regex::new(r"(?m)--[^\n]*").unwrap();
+    let cleaned = line_comment_re.replace_all(&without_block, |caps: &regex::Captures| {
+        " ".repeat(caps[0].len())
     });
 
     let add_nn_re = Regex::new(r#"(?i)ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(["'`\w.]+)\s+ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(["'`\w]+)\s+([^;,\n]+)"#).unwrap();
+    let nn_re = Regex::new(r"(?i)\bNOT\s+NULL\b").unwrap();
     for cap in add_nn_re.captures_iter(&cleaned) {
         let m = cap.get(0).unwrap();
         let tbl = cap[1].trim_matches(|c| matches!(c, '"' | '\'' | '`'));
         let col = cap[2].trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+        if matches!(
+            col.to_ascii_uppercase().as_str(),
+            "CONSTRAINT" | "PRIMARY" | "FOREIGN" | "UNIQUE" | "CHECK" | "INDEX" | "KEY"
+        ) {
+            continue;
+        }
         let rest = &cap[3];
         let upper = rest.to_uppercase();
         if upper.contains("NOT NULL") && !upper.contains("DEFAULT") {
@@ -147,7 +164,7 @@ pub fn lint_sql_migration(raw_sql: &str, source_path: &str, dialect: Option<&str
                 source_path: source_path.to_string(),
                 line,
                 message: format!("Adding NOT NULL column \"{col}\" to \"{tbl}\" without a DEFAULT will fail on non-empty tables or rewrite the table."),
-                fix_sql: Some(format!("ALTER TABLE {tbl} ADD COLUMN {col} {};", rest.replace("NOT NULL", "").replace("not null", "").trim())),
+                fix_sql: Some(format!("ALTER TABLE {tbl} ADD COLUMN {col} {};", nn_re.replace_all(rest, "").trim())),
             });
         }
         rollback.insert(0, format!("ALTER TABLE {tbl} DROP COLUMN IF EXISTS {col};"));
@@ -474,6 +491,10 @@ pub fn analyze_db_schema(
                 if i == j {
                     return false;
                 }
+                // Never flag a UNIQUE index as redundant when covered only by a non-unique index
+                if idx.unique && !other.unique {
+                    return false;
+                }
                 let o_lower: Vec<String> = other.columns.iter().map(|c| c.to_lowercase()).collect();
                 (o_lower.len() > cols_lower.len() || (o_lower.len() == cols_lower.len() && j < i))
                     && cols_lower.iter().enumerate().all(|(k, c)| o_lower[k] == *c)
@@ -496,38 +517,58 @@ pub fn analyze_db_schema(
     }
 
     // Circular FK dependency detection (excluding direct self-relations)
+    let canonical_tbl: HashMap<String, String> = tables
+        .iter()
+        .map(|t| (t.name.to_lowercase(), t.name.clone()))
+        .collect();
     let mut adj: HashMap<String, Vec<String>> = HashMap::new();
     for r in relations {
-        if r.from_table != r.to_table {
-            adj.entry(r.from_table.clone()).or_default().push(r.to_table.clone());
+        let Some(from_c) = canonical_tbl.get(&r.from_table.to_lowercase()) else {
+            continue;
+        };
+        let Some(to_c) = canonical_tbl.get(&r.to_table.to_lowercase()) else {
+            continue;
+        };
+        if from_c != to_c {
+            adj.entry(from_c.clone()).or_default().push(to_c.clone());
         }
     }
     let mut state: HashMap<String, u8> = HashMap::new(); // 0=unvisited, 1=visiting, 2=done
     let mut cycle_tables: HashSet<String> = HashSet::new();
+    let mut stack: Vec<String> = Vec::new();
     fn dfs_cycle(
         node: &str,
         adj: &HashMap<String, Vec<String>>,
         state: &mut HashMap<String, u8>,
+        stack: &mut Vec<String>,
         cycle_tables: &mut HashSet<String>,
     ) {
         state.insert(node.to_string(), 1);
+        stack.push(node.to_string());
         if let Some(nexts) = adj.get(node) {
             for next in nexts {
                 match state.get(next).copied().unwrap_or(0) {
                     1 => {
-                        cycle_tables.insert(node.to_string());
-                        cycle_tables.insert(next.clone());
+                        if let Some(pos) = stack.iter().position(|x| x == next) {
+                            for member in &stack[pos..] {
+                                cycle_tables.insert(member.clone());
+                            }
+                        } else {
+                            cycle_tables.insert(node.to_string());
+                            cycle_tables.insert(next.clone());
+                        }
                     }
-                    0 => dfs_cycle(next, adj, state, cycle_tables),
+                    0 => dfs_cycle(next, adj, state, stack, cycle_tables),
                     _ => {}
                 }
             }
         }
+        stack.pop();
         state.insert(node.to_string(), 2);
     }
     for t in tables.iter() {
         if state.get(&t.name).copied().unwrap_or(0) == 0 {
-            dfs_cycle(&t.name, &adj, &mut state, &mut cycle_tables);
+            dfs_cycle(&t.name, &adj, &mut state, &mut stack, &mut cycle_tables);
         }
     }
     for tbl in cycle_tables {
