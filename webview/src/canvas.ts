@@ -1217,11 +1217,23 @@ export class BlackboxCanvas {
       const g = new Graphics();
       if (s.style === 'zone') {
         const depth = s.depth ?? 0;
-        const fillAlpha = Math.min(0.68, 0.34 + depth * 0.08);
-        const strokeColor = palette.sectionZoneStroke[Math.min(depth, palette.sectionZoneStroke.length - 1)];
+        const isOrphans = s.variant === 'orphans';
+        const isIsland = s.variant === 'island';
+        const fillAlpha = isOrphans ? 0.22 : Math.min(0.68, 0.34 + depth * 0.08);
+        const strokeColor = isOrphans
+          ? palette.hairlineNum
+          : isIsland
+            ? palette.accentNum
+            : palette.sectionZoneStroke[Math.min(depth, palette.sectionZoneStroke.length - 1)];
+        const strokeAlpha = isOrphans ? 0.75 : isIsland ? 0.28 : 1;
         g.roundRect(s.x, s.y, s.width, s.height, RADIUS_LG);
         g.fill({ color: palette.sectionZoneFillNum, alpha: fillAlpha });
-        g.stroke({ color: strokeColor, width: depth === 0 ? 1.5 : 1, pixelLine: true });
+        g.stroke({
+          color: strokeColor,
+          width: isOrphans ? 1 : depth === 0 ? 1.5 : 1,
+          alpha: strokeAlpha,
+          pixelLine: true,
+        });
       } else {
         // Subtle column underline header for Flow mode (zero noisy boxes!)
         g.moveTo(s.x + 28, s.y + 30);
@@ -1238,8 +1250,27 @@ export class BlackboxCanvas {
         s.directCount > 0
           ? `${s.directCount}/${s.count}`
           : `${s.count}`;
+      let healthSuffix = '';
+      if (s.variant === 'island' && s.descendantPaths) {
+        let errCount = 0;
+        let cycCount = 0;
+        let modCount = 0;
+        for (const dp of s.descendantPaths) {
+          errCount += this.diagnosticsByFile.get(dp)?.errorCount ?? 0;
+          const rn = this.rawNodesByPath.get(dp);
+          if (rn?.inCycle) cycCount++;
+          if (rn?.gitStatus !== null && rn?.gitStatus !== undefined) modCount++;
+        }
+        const bits: string[] = [];
+        if (errCount > 0) bits.push(`${errCount} err`);
+        if (cycCount > 0) bits.push(`${cycCount} cyc`);
+        if (modCount > 0) bits.push(`${modCount} mod`);
+        if (bits.length > 0) {
+          healthSuffix = `  ·  ${bits.join(' · ')}`;
+        }
+      }
       const maxLabelChars = Math.max(12, Math.floor((s.width - (s.style === 'zone' ? 76 : 56)) / 7.8));
-      const fullLabel = `${s.label}  ·  ${countSuffix}`;
+      const fullLabel = `${s.label}  ·  ${countSuffix}${healthSuffix}`;
       const displayLabel =
         fullLabel.length > maxLabelChars ? `${fullLabel.slice(0, maxLabelChars - 1)}…` : fullLabel;
 
@@ -4620,6 +4651,12 @@ export class BlackboxCanvas {
     const hasSearch = this.searchQuery.length > 0;
     const hasFilter = this.activeFilter !== 'none' || this.languageFilter !== null;
     const hasGlobalMode = hasSearch || hasTrace || hasFilter || this.prOverlayActive;
+    // Don't dim the entire canvas when hovering a standalone orphan with zero edges
+    const anchorHasNoEdges =
+      !hasGlobalMode &&
+      anchor !== null &&
+      (this.neighborsByPath.get(anchor)?.size ?? 0) === 0;
+    const effectiveAnchor = anchorHasNoEdges ? null : anchor;
 
     if (forceAll || hasGlobalMode) {
       const nextHighlighted = new Set<string>();
@@ -4641,15 +4678,15 @@ export class BlackboxCanvas {
           const { touched, changed } = this.layoutNodeTouchesPrOverlay(view.node);
           this.drawBorder(view, touched, !touched, changed);
           if (touched) nextHighlighted.add(path);
-        } else if (anchor) {
-          const connected = this.isConnectedTo(anchor, path);
+        } else if (effectiveAnchor) {
+          const connected = this.isConnectedTo(effectiveAnchor, path);
           this.drawBorder(view, connected, !connected, false);
           if (connected) nextHighlighted.add(path);
         } else {
           this.drawBorder(view, false, false, false);
         }
       }
-      this.updateSectionDimming(nextHighlighted, hasGlobalMode || anchor !== null);
+      this.updateSectionDimming(nextHighlighted, hasGlobalMode || effectiveAnchor !== null);
       this.lastHighlightedPaths = nextHighlighted;
       this.staticShadowsDirty = true;
       this.requestRender();
@@ -4658,26 +4695,26 @@ export class BlackboxCanvas {
 
     // Incremental hover/unhover path: touch only previously & newly affected nodes
     const wasDimming = this.lastHighlightedPaths.size > 0;
-    const nowDimming = anchor !== null;
+    const nowDimming = effectiveAnchor !== null;
 
     if (wasDimming !== nowDimming) {
       // Switching between normal <-> dimmed needs one full pass
       const nextSet = new Set<string>();
       for (const view of this.nodeViews) {
         const path = view.node.data.file.relativePath;
-        if (anchor) {
-          const connected = this.isConnectedTo(anchor, path);
+        if (effectiveAnchor) {
+          const connected = this.isConnectedTo(effectiveAnchor, path);
           this.drawBorder(view, connected, !connected, false);
           if (connected) nextSet.add(path);
         } else {
           this.drawBorder(view, false, false, false);
         }
       }
-      this.updateSectionDimming(nextSet, anchor !== null);
+      this.updateSectionDimming(nextSet, effectiveAnchor !== null);
       this.lastHighlightedPaths = nextSet;
-    } else if (anchor) {
-      const nextSet = new Set<string>([anchor]);
-      const neighbors = this.neighborsByPath.get(anchor);
+    } else if (effectiveAnchor) {
+      const nextSet = new Set<string>([effectiveAnchor]);
+      const neighbors = this.neighborsByPath.get(effectiveAnchor);
       if (neighbors) {
         for (const nb of neighbors) {
           nextSet.add(nb);
@@ -4747,7 +4784,7 @@ export class BlackboxCanvas {
     const srcCenterX = src.x + src.width / 2;
     const dstCenterX = dst.x + dst.width / 2;
     const sameColumn =
-      (this.layoutMode === 'flow' || this.layoutMode === 'groups') &&
+      (this.layoutMode === 'flow' || this.layoutMode === 'groups' || this.layoutMode === 'auto') &&
       Math.abs(src.x - dst.x) < 40 &&
       src.data.file.relativePath !== dst.data.file.relativePath;
 
