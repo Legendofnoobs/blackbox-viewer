@@ -7,6 +7,8 @@ import {
   CARD_SUMMARY_HEIGHT,
   CARD_WRAP_CHARS,
   computeGraphLayout,
+  getAllFolderPaths,
+  getCollapsibleTopLevelFolderPaths,
   measureCardHeight,
   wrapCodeLine,
   type CanvasLayout,
@@ -60,6 +62,8 @@ export interface CanvasCallbacks {
   onOpenFile: (relativePath: string, originRect: ScreenRect, line?: number) => void;
   onSelectFile?: (relativePath: string | null) => void;
   onContextMenu?: (relativePath: string, clientX: number, clientY: number) => void;
+  onFolderContextMenu?: (folderPath: string, clientX: number, clientY: number) => void;
+  onCollapsedFoldersChange?: (folders: string[]) => void;
   onHoverFile?: (relativePath: string, rect: ScreenRect) => void;
   onHoverLeave?: () => void;
   onEdgePill?: (pill: EdgePillInfo | null) => void;
@@ -105,6 +109,9 @@ export interface CanvasPerfStats {
 interface SectionView {
   container: Container;
   label: BitmapText;
+  collapseBtn?: Graphics;
+  folderPath?: string;
+  descendantPaths?: string[];
   style: 'column' | 'zone';
   depth: number;
   x: number;
@@ -175,6 +182,7 @@ export class BlackboxCanvas {
   private nodeLayer = new Container();
   private layout: CanvasLayout | null = null;
   private rawNodes: GraphNode[] = [];
+  private rawNodesByPath = new Map<string, GraphNode>();
   private rawEdges: GraphEdge[] = [];
   private layoutMode: LayoutMode = 'auto';
   private routesByFile = new Map<string, HttpEndpoint[]>();
@@ -796,37 +804,10 @@ export class BlackboxCanvas {
   ): void {
     const preserve = options?.preserveCamera === true && this.layout !== null;
     this.rawNodes = nodes;
+    this.rawNodesByPath = new Map(nodes.map((n) => [n.file.relativePath, n]));
     this.rawEdges = edges;
-    this.neighborsByPath.clear();
-    this.edgesByPath.clear();
     this.routeCallTargets.clear();
     for (const e of edges) {
-      let srcSet = this.neighborsByPath.get(e.source);
-      if (!srcSet) {
-        srcSet = new Set();
-        this.neighborsByPath.set(e.source, srcSet);
-      }
-      srcSet.add(e.target);
-      let dstSet = this.neighborsByPath.get(e.target);
-      if (!dstSet) {
-        dstSet = new Set();
-        this.neighborsByPath.set(e.target, dstSet);
-      }
-      dstSet.add(e.source);
-      let srcEdges = this.edgesByPath.get(e.source);
-      if (!srcEdges) {
-        srcEdges = [];
-        this.edgesByPath.set(e.source, srcEdges);
-      }
-      srcEdges.push(e);
-      if (e.target !== e.source) {
-        let dstEdges = this.edgesByPath.get(e.target);
-        if (!dstEdges) {
-          dstEdges = [];
-          this.edgesByPath.set(e.target, dstEdges);
-        }
-        dstEdges.push(e);
-      }
       if (e.kind === 'routeCall') {
         this.routeCallTargets.add(e.target);
       }
@@ -847,6 +828,7 @@ export class BlackboxCanvas {
       this.collapsedFolders,
       this.currentFoldState()
     );
+    this.rebuildLayoutEdgeIndex();
     this.hoveredPath = null;
     this.hoveredLine = null;
     this.hoverLineLayer.clear();
@@ -891,7 +873,12 @@ export class BlackboxCanvas {
     );
     this.hoverLineLayer.clear();
     this.hoveredLine = null;
-    if (this.collapsedFolders.size > 0 || mode === 'treemap' || prevMode === 'treemap') {
+    this.rebuildLayoutEdgeIndex();
+    const needsFullScene =
+      (this.collapsedFolders.size > 0 && (mode === 'groups' || prevMode === 'groups')) ||
+      mode === 'treemap' ||
+      prevMode === 'treemap';
+    if (needsFullScene) {
       this.renderScene();
     } else {
       this.renderSections();
@@ -914,14 +901,119 @@ export class BlackboxCanvas {
     this.fitToView();
   }
 
-  public toggleFolderCollapse(folderPath: string): void {
-    if (this.collapsedFolders.has(folderPath)) {
-      this.collapsedFolders.delete(folderPath);
-    } else {
-      this.collapsedFolders.add(folderPath);
+  private rebuildLayoutEdgeIndex(): void {
+    this.neighborsByPath.clear();
+    this.edgesByPath.clear();
+    const edgeSource = this.layout ? this.layout.edges : this.rawEdges;
+    for (const e of edgeSource) {
+      let srcSet = this.neighborsByPath.get(e.source);
+      if (!srcSet) {
+        srcSet = new Set();
+        this.neighborsByPath.set(e.source, srcSet);
+      }
+      srcSet.add(e.target);
+      let dstSet = this.neighborsByPath.get(e.target);
+      if (!dstSet) {
+        dstSet = new Set();
+        this.neighborsByPath.set(e.target, dstSet);
+      }
+      dstSet.add(e.source);
+      let srcEdges = this.edgesByPath.get(e.source);
+      if (!srcEdges) {
+        srcEdges = [];
+        this.edgesByPath.set(e.source, srcEdges);
+      }
+      srcEdges.push(e);
+      if (e.target !== e.source) {
+        let dstEdges = this.edgesByPath.get(e.target);
+        if (!dstEdges) {
+          dstEdges = [];
+          this.edgesByPath.set(e.target, dstEdges);
+        }
+        dstEdges.push(e);
+      }
     }
+  }
+
+  private findCollapsedFolderNodeForPath(relativePath: string): LayoutNode | null {
+    if (!this.layout || this.collapsedFolders.size === 0) {
+      return null;
+    }
+    for (const n of this.layout.nodes) {
+      if (n.isFolder && n.folderDescendantPaths?.includes(relativePath)) {
+        return n;
+      }
+    }
+    return null;
+  }
+
+  private anchorForFolderToggle(folderPath: string): { cx: number; cy: number; sx: number; sy: number } | null {
+    if (!this.layout) {
+      return null;
+    }
+    const collapsedNode = this.layout.nodeByPath.get(`__folder__:${folderPath}`);
+    if (collapsedNode) {
+      const cx = collapsedNode.x + collapsedNode.width / 2;
+      const cy = collapsedNode.y + collapsedNode.height / 2;
+      return { cx, cy, sx: cx * this.zoom + this.world.position.x, sy: cy * this.zoom + this.world.position.y };
+    }
+    const sec = this.layout.sections.find((s) => s.folderPath === folderPath);
+    if (sec) {
+      const cx = sec.x + sec.width / 2;
+      const cy = sec.y + sec.height / 2;
+      return { cx, cy, sx: cx * this.zoom + this.world.position.x, sy: cy * this.zoom + this.world.position.y };
+    }
+    return null;
+  }
+
+  private restoreFolderAnchor(folderPath: string, anchor: { sx: number; sy: number } | null): void {
+    if (!anchor || !this.layout) {
+      return;
+    }
+    const collapsedNode = this.layout.nodeByPath.get(`__folder__:${folderPath}`);
+    if (collapsedNode) {
+      const ncx = collapsedNode.x + collapsedNode.width / 2;
+      const ncy = collapsedNode.y + collapsedNode.height / 2;
+      this.world.position.set(anchor.sx - ncx * this.zoom, anchor.sy - ncy * this.zoom);
+      return;
+    }
+    const sec = this.layout.sections.find((s) => s.folderPath === folderPath);
+    if (sec) {
+      const ncx = sec.x + sec.width / 2;
+      const ncy = sec.y + sec.height / 2;
+      this.world.position.set(anchor.sx - ncx * this.zoom, anchor.sy - ncy * this.zoom);
+    }
+  }
+
+  public getCollapsedFolders(): string[] {
+    return Array.from(this.collapsedFolders);
+  }
+
+  public setCollapsedFolders(folders: string[]): void {
+    this.collapsedFolders = new Set(folders);
+  }
+
+  public toggleFolderCollapse(folderPath: string): void {
+    const anchor = this.anchorForFolderToggle(folderPath);
+    const willCollapse = !this.collapsedFolders.has(folderPath);
+    if (willCollapse) {
+      this.collapsedFolders.add(folderPath);
+    } else {
+      this.collapsedFolders.delete(folderPath);
+    }
+    this.callbacks.onCollapsedFoldersChange?.(Array.from(this.collapsedFolders));
     if (this.rawNodes.length === 0) {
       return;
+    }
+    // Clear selection if selected file is now hidden inside the newly collapsed folder
+    if (
+      willCollapse &&
+      this.selectedPath &&
+      !this.selectedPath.startsWith('__folder__:') &&
+      (this.selectedPath === folderPath || this.selectedPath.startsWith(`${folderPath}/`))
+    ) {
+      this.selectedPath = null;
+      this.callbacks.onSelectFile?.(null);
     }
     this.layout = computeGraphLayout(
       this.rawNodes,
@@ -930,22 +1022,177 @@ export class BlackboxCanvas {
       this.collapsedFolders,
       this.currentFoldState()
     );
+    this.rebuildLayoutEdgeIndex();
+    this.restoreFolderAnchor(folderPath, anchor);
     this.hoverLineLayer.clear();
     this.hoveredLine = null;
     this.hoveredPath = null;
     this.renderScene();
+    this.emitMinimap();
+  }
+
+  public collapseAllFolders(): void {
+    if (this.rawNodes.length === 0) {
+      return;
+    }
+    const targets = getCollapsibleTopLevelFolderPaths(this.rawNodes);
+    this.collapsedFolders = new Set(targets);
+    this.callbacks.onCollapsedFoldersChange?.(Array.from(this.collapsedFolders));
+    if (this.selectedPath && !this.selectedPath.startsWith('__folder__:')) {
+      const hidden = targets.some(
+        (fp) => this.selectedPath === fp || this.selectedPath!.startsWith(`${fp}/`)
+      );
+      if (hidden) {
+        this.selectedPath = null;
+        this.callbacks.onSelectFile?.(null);
+      }
+    }
+    this.layout = computeGraphLayout(
+      this.rawNodes,
+      this.rawEdges,
+      this.layoutMode,
+      this.collapsedFolders,
+      this.currentFoldState()
+    );
+    this.rebuildLayoutEdgeIndex();
+    this.hoverLineLayer.clear();
+    this.hoveredLine = null;
+    this.hoveredPath = null;
+    this.renderScene();
+    this.fitToView();
+  }
+
+  public expandAllFolders(): void {
+    if (this.collapsedFolders.size === 0 || this.rawNodes.length === 0) {
+      return;
+    }
+    this.collapsedFolders.clear();
+    this.callbacks.onCollapsedFoldersChange?.([]);
+    this.layout = computeGraphLayout(
+      this.rawNodes,
+      this.rawEdges,
+      this.layoutMode,
+      this.collapsedFolders,
+      this.currentFoldState()
+    );
+    this.rebuildLayoutEdgeIndex();
+    this.hoverLineLayer.clear();
+    this.hoveredLine = null;
+    this.hoveredPath = null;
+    this.renderScene();
+    this.fitToView();
+  }
+
+  public expandFolderRecursive(folderPath: string): void {
+    let changed = false;
+    for (const fp of Array.from(this.collapsedFolders)) {
+      if (fp === folderPath || fp.startsWith(`${folderPath}/`)) {
+        this.collapsedFolders.delete(fp);
+        changed = true;
+      }
+    }
+    if (!changed || this.rawNodes.length === 0) {
+      return;
+    }
+    this.callbacks.onCollapsedFoldersChange?.(Array.from(this.collapsedFolders));
+    const anchor = this.anchorForFolderToggle(folderPath);
+    this.layout = computeGraphLayout(
+      this.rawNodes,
+      this.rawEdges,
+      this.layoutMode,
+      this.collapsedFolders,
+      this.currentFoldState()
+    );
+    this.rebuildLayoutEdgeIndex();
+    this.restoreFolderAnchor(folderPath, anchor);
+    this.hoverLineLayer.clear();
+    this.hoveredLine = null;
+    this.hoveredPath = null;
+    this.renderScene();
+    this.emitMinimap();
+  }
+
+  public collapseSiblingFolders(folderPath: string): void {
+    if (this.rawNodes.length === 0) {
+      return;
+    }
+    const all = getAllFolderPaths(this.rawNodes);
+    const parentPrefix = folderPath.includes('/')
+      ? folderPath.slice(0, folderPath.lastIndexOf('/'))
+      : '';
+    const targets = parentPrefix
+      ? all.filter(
+          (p) =>
+            p !== folderPath &&
+            p.startsWith(`${parentPrefix}/`) &&
+            !p.slice(parentPrefix.length + 1).includes('/')
+        )
+      : getCollapsibleTopLevelFolderPaths(this.rawNodes).filter((p) => p !== folderPath);
+    if (targets.length === 0) {
+      return;
+    }
+    for (const t of targets) {
+      this.collapsedFolders.add(t);
+    }
+    this.callbacks.onCollapsedFoldersChange?.(Array.from(this.collapsedFolders));
+    const anchor = this.anchorForFolderToggle(folderPath);
+    this.layout = computeGraphLayout(
+      this.rawNodes,
+      this.rawEdges,
+      this.layoutMode,
+      this.collapsedFolders,
+      this.currentFoldState()
+    );
+    this.rebuildLayoutEdgeIndex();
+    this.restoreFolderAnchor(folderPath, anchor);
+    this.renderScene();
+    this.emitMinimap();
+  }
+
+  public focusFolder(folderPath: string): void {
+    if (!this.layout) {
+      return;
+    }
+    const collapsed = this.layout.nodeByPath.get(`__folder__:${folderPath}`);
+    if (collapsed) {
+      this.fitPaths([collapsed.data.file.relativePath]);
+      return;
+    }
+    const sec = this.layout.sections.find((s) => s.folderPath === folderPath);
+    if (!sec) {
+      return;
+    }
+    const viewW = this.host.clientWidth || 800;
+    const viewH = this.host.clientHeight || 600;
+    const pad = 72;
+    const targetZoom = Math.max(
+      this.getMinZoom(),
+      Math.min(
+        1.05,
+        Math.min(
+          Math.max(120, viewW - pad * 2) / Math.max(1, sec.width),
+          Math.max(120, viewH - pad * 2) / Math.max(1, sec.height)
+        )
+      )
+    );
+    const tx = viewW / 2 - (sec.x + sec.width / 2) * targetZoom;
+    const ty = viewH / 2 - (sec.y + sec.height / 2) * targetZoom;
+    this.animateCameraTo(tx, ty, targetZoom, 240);
+  }
+
+  public areAllFoldersCollapsed(): boolean {
+    if (this.rawNodes.length === 0) {
+      return false;
+    }
+    const targets = getCollapsibleTopLevelFolderPaths(this.rawNodes);
+    return targets.length > 0 && targets.every((fp) => this.collapsedFolders.has(fp));
   }
 
   public collapseTopLevelFolders(nodes: GraphNode[]): void {
-    const topDirs = new Set<string>();
-    for (const n of nodes) {
-      const seg = n.file.directory ? n.file.directory.split('/').filter(Boolean)[0] : '';
-      if (seg) {
-        topDirs.add(seg);
-      }
-    }
-    if (topDirs.size > 1) {
-      this.collapsedFolders = new Set(topDirs);
+    const targets = getCollapsibleTopLevelFolderPaths(nodes);
+    if (targets.length > 0) {
+      this.collapsedFolders = new Set(targets);
+      this.callbacks.onCollapsedFoldersChange?.(Array.from(this.collapsedFolders));
     }
   }
 
@@ -983,40 +1230,81 @@ export class BlackboxCanvas {
       }
       sectionContainer.addChild(g);
 
+      const countSuffix =
+        s.style === 'zone' &&
+        s.directCount !== undefined &&
+        s.childFolderCount !== undefined &&
+        s.childFolderCount > 0 &&
+        s.directCount > 0
+          ? `${s.directCount}/${s.count}`
+          : `${s.count}`;
+      const maxLabelChars = Math.max(12, Math.floor((s.width - (s.style === 'zone' ? 76 : 56)) / 7.8));
+      const fullLabel = `${s.label}  ·  ${countSuffix}`;
+      const displayLabel =
+        fullLabel.length > maxLabelChars ? `${fullLabel.slice(0, maxLabelChars - 1)}…` : fullLabel;
+
       const label = new BitmapText({
-        text: `${s.label}  ·  ${s.count}`,
+        text: displayLabel,
         style: labelStyle,
       });
       label.position.set(s.style === 'zone' ? s.x + 18 : s.x + 28, s.y + 11);
       this.sectionLabelLayer.addChild(label);
 
-      // Interactive collapse toggle button on Groups folder headers
+      // Interactive zoom-invariant collapse toggle button on Groups folder headers
+      let collapseBtn: Graphics | undefined;
       if (s.style === 'zone' && s.folderPath) {
-        const btnSize = 22;
-        const bx = s.x + s.width - btnSize - 14;
-        const by = s.y + 10;
+        const btnSize = 20;
         const btn = new Graphics();
-        btn.roundRect(0, 0, btnSize, btnSize, RADIUS_SM);
-        btn.fill({ color: palette.sectionBtnFillNum, alpha: 0.92 });
-        btn.stroke({ color: palette.sectionBtnStrokeNum, width: 1, pixelLine: true });
-        btn.moveTo(6, btnSize / 2);
-        btn.lineTo(btnSize - 6, btnSize / 2);
-        btn.stroke({ color: palette.sectionBtnIconNum, width: 1.5 });
-        btn.position.set(bx, by);
+        const drawBtn = (hovered: boolean) => {
+          btn.clear();
+          btn.roundRect(0, 0, btnSize, btnSize, RADIUS_SM);
+          btn.fill({
+            color: hovered ? palette.cardRaisedNum : palette.sectionBtnFillNum,
+            alpha: hovered ? 1 : 0.92,
+          });
+          btn.stroke({
+            color: hovered ? palette.selectedBorderNum : palette.sectionBtnStrokeNum,
+            width: 1,
+            pixelLine: true,
+          });
+          btn.moveTo(5.5, btnSize / 2);
+          btn.lineTo(btnSize - 5.5, btnSize / 2);
+          btn.stroke({
+            color: hovered ? palette.accentNum : palette.sectionBtnIconNum,
+            width: 1.5,
+          });
+        };
+        drawBtn(false);
+        btn.position.set(s.x + s.width - btnSize - 14, s.y + 10);
         btn.eventMode = 'static';
         btn.cursor = 'pointer';
         const fp = s.folderPath;
+        btn.on('pointerover', () => {
+          drawBtn(true);
+          this.requestRender();
+        });
+        btn.on('pointerout', () => {
+          drawBtn(false);
+          this.requestRender();
+        });
+        btn.on('pointerdown', (e) => {
+          e.stopPropagation();
+        });
         btn.on('pointertap', (e) => {
           e.stopPropagation();
           this.toggleFolderCollapse(fp);
         });
-        sectionContainer.addChild(btn);
+        this.sectionLabelLayer.addChild(btn);
+        collapseBtn = btn;
       }
 
       this.sectionLayer.addChild(sectionContainer);
       this.sectionViews.push({
         container: sectionContainer,
         label,
+        collapseBtn,
+        folderPath: s.folderPath,
+        descendantPaths: s.descendantPaths,
         style: s.style,
         depth: s.depth ?? 0,
         x: s.x,
@@ -1073,6 +1361,9 @@ export class BlackboxCanvas {
           : this.layoutMode === 'auto'
             ? 'Auto'
             : 'Map';
+    if (target.isFolder) {
+      return `${modeLabel} › ${target.folderPath ?? target.data.file.name} (${target.folderFileCount ?? 0} files)`;
+    }
     const dir = target.data.file.directory ? `${target.data.file.directory} › ` : '';
     return `${modeLabel} › ${dir}${target.data.file.name}`;
   }
@@ -1170,9 +1461,21 @@ export class BlackboxCanvas {
     if (!this.layout || !this.searchQuery) {
       return [];
     }
-    return this.layout.nodes
-      .filter((n) => this.matchesSearch(n.data))
-      .map((n) => n.data.file.relativePath);
+    const matches: string[] = [];
+    for (const n of this.layout.nodes) {
+      if (n.isFolder) {
+        const descendants = n.folderDescendantPaths ?? [];
+        for (const p of descendants) {
+          const raw = this.rawNodesByPath.get(p);
+          if (raw && this.matchesSearch(raw)) {
+            matches.push(p);
+          }
+        }
+      } else if (this.matchesSearch(n.data)) {
+        matches.push(n.data.file.relativePath);
+      }
+    }
+    return matches;
   }
 
   public focusMatchAt(index: number): string | null {
@@ -1266,11 +1569,68 @@ export class BlackboxCanvas {
     }
   }
 
+  private matchesLayoutNodeFilter(n: LayoutNode): boolean {
+    if (n.isFolder && n.folderDescendantPaths) {
+      return n.folderDescendantPaths.some((p) => {
+        const raw = this.rawNodesByPath.get(p);
+        return raw ? this.matchesActiveFilter(raw) : false;
+      });
+    }
+    return this.matchesActiveFilter(n.data);
+  }
+
+  private matchesLayoutNodeSearch(n: LayoutNode): boolean {
+    if (!this.searchQuery) {
+      return true;
+    }
+    if (n.isFolder && n.folderDescendantPaths) {
+      return n.folderDescendantPaths.some((p) => {
+        const raw = this.rawNodesByPath.get(p);
+        return raw ? this.matchesSearch(raw) : false;
+      });
+    }
+    return this.matchesSearch(n.data);
+  }
+
+  private layoutNodeTouchesPrOverlay(n: LayoutNode): { touched: boolean; changed: boolean } {
+    if (n.isFolder && n.folderDescendantPaths) {
+      let changed = false;
+      let touched = false;
+      for (const p of n.folderDescendantPaths) {
+        if (this.prChangedFiles.has(p)) {
+          changed = true;
+          touched = true;
+          break;
+        }
+        if (this.prBlastFiles.has(p)) {
+          touched = true;
+        }
+      }
+      return { touched, changed };
+    }
+    const p = n.data.file.relativePath;
+    const changed = this.prChangedFiles.has(p);
+    return { touched: changed || this.prBlastFiles.has(p), changed };
+  }
+
   public getFilterMatchCount(): number {
     if (!this.layout) {
       return 0;
     }
-    return this.layout.nodes.filter((n) => this.matchesActiveFilter(n.data)).length;
+    let count = 0;
+    for (const n of this.layout.nodes) {
+      if (n.isFolder && n.folderDescendantPaths) {
+        for (const p of n.folderDescendantPaths) {
+          const raw = this.rawNodesByPath.get(p);
+          if (raw && this.matchesActiveFilter(raw)) {
+            count++;
+          }
+        }
+      } else if (this.matchesActiveFilter(n.data)) {
+        count++;
+      }
+    }
+    return count;
   }
 
   public fitPaths(paths: string[]): void {
@@ -1637,7 +1997,8 @@ export class BlackboxCanvas {
       const edges = this.rawEdges.filter(
         (e) => this.tracedPaths.has(e.source) && this.tracedPaths.has(e.target)
       );
-      return computeGraphLayout(nodes, edges, 'flow', this.collapsedFolders, this.currentFoldState());
+      const traceMode: LayoutMode = this.layoutMode === 'groups' ? 'groups' : 'flow';
+      return computeGraphLayout(nodes, edges, traceMode, new Set(), this.currentFoldState());
     }
     return computeGraphLayout(
       this.rawNodes,
@@ -1865,6 +2226,19 @@ export class BlackboxCanvas {
           this.redrawEdges();
         }
         this.rebakeSingleNode(relativePath);
+      } else {
+        const collapsedFolder = this.findCollapsedFolderNodeForPath(relativePath);
+        if (collapsedFolder) {
+          const folderKey = collapsedFolder.data.file.relativePath;
+          this.activePulses.set(folderKey, {
+            kind: 'edit',
+            addedLines,
+            removedLines,
+            startedAt: performance.now(),
+            pulseDurationMs: PULSE_DURATION_MS,
+          });
+          this.rebakeSingleNode(folderKey);
+        }
       }
     }
     this.emitMinimap();
@@ -1991,8 +2365,16 @@ export class BlackboxCanvas {
     if (affected.size === 0) {
       return;
     }
+    const rebakeFolders = new Set<string>();
     for (const path of affected) {
       this.rebakeSingleNode(path);
+      const cf = this.findCollapsedFolderNodeForPath(path);
+      if (cf) {
+        rebakeFolders.add(cf.data.file.relativePath);
+      }
+    }
+    for (const folderKey of rebakeFolders) {
+      this.rebakeSingleNode(folderKey);
     }
     this.applyHighlightState(true);
     this.emitMinimap();
@@ -2019,7 +2401,7 @@ export class BlackboxCanvas {
     const isFolder = node.isFolder === true;
     const isTreemap = !isFolder && this.layoutMode === 'treemap';
     const dpr = isFolder
-      ? 2
+      ? Math.max(1, Math.min(3, this.desiredRasterScale(node.width, node.height)))
       : isTreemap
         ? Math.min(
             this.desiredRasterScale(node.width, node.height),
@@ -2084,7 +2466,8 @@ export class BlackboxCanvas {
       return;
     }
     if (nv.node.isFolder) {
-      const folderBuilt = this.renderCollapsedFolderTexture(nv.node, 2);
+      const folderDpr = Math.max(1, Math.min(3, this.desiredRasterScale(nv.node.width, nv.node.height)));
+      const folderBuilt = this.renderCollapsedFolderTexture(nv.node, folderDpr);
       this.destroyMacroTexture(nv);
       nv.macroTexture = folderBuilt.texture;
       nv.macroCanvas = folderBuilt.canvas;
@@ -2586,6 +2969,9 @@ export class BlackboxCanvas {
         sv.y - labelCullPad <= maxY;
       sv.container.visible = visible;
       sv.label.visible = false;
+      if (sv.collapseBtn) {
+        sv.collapseBtn.visible = false;
+      }
       if (!visible) {
         continue;
       }
@@ -2640,7 +3026,21 @@ export class BlackboxCanvas {
       }
 
       sv.label.visible = true;
-      placedLabelRects.push({ x1: sx1, y1: sy1, x2: sx2, y2: sy2 });
+      if (sv.collapseBtn) {
+        sv.collapseBtn.visible = true;
+        sv.collapseBtn.scale.set(labelScale);
+        const btnX = labelLiftAbove
+          ? lx + sv.label.width + 6 * labelScale
+          : sv.x + sv.width - 34;
+        const btnY = labelLiftAbove ? ly - 2 * labelScale : sv.y + 10;
+        sv.collapseBtn.position.set(btnX, btnY);
+      }
+      placedLabelRects.push({
+        x1: sx1,
+        y1: sy1,
+        x2: sv.collapseBtn && labelLiftAbove ? sx2 + 28 : sx2,
+        y2: sy2,
+      });
     }
 
     // Hide previously visible views, then reveal only views intersecting the spatial grid cells
@@ -2831,13 +3231,15 @@ export class BlackboxCanvas {
     this.drawBorder(view, false, false, false);
 
     container.on('pointerover', (e) => {
-      if (node.isFolder || this.isDragging || !this.isCanvasTarget(e.nativeEvent)) {
+      if (this.isDragging || !this.isCanvasTarget(e.nativeEvent)) {
         return;
       }
       this.hoveredPath = data.file.relativePath;
-      const rect = this.getNodeScreenRect(data.file.relativePath);
-      if (rect) {
-        this.callbacks.onHoverFile?.(data.file.relativePath, rect);
+      if (!node.isFolder) {
+        const rect = this.getNodeScreenRect(data.file.relativePath);
+        if (rect) {
+          this.callbacks.onHoverFile?.(data.file.relativePath, rect);
+        }
       }
       this.applyHighlightState();
       this.redrawEdges();
@@ -2848,7 +3250,12 @@ export class BlackboxCanvas {
         return;
       }
       const local = e.getLocalPosition(container);
-      container.cursor = !node.isFolder && local.y <= CARD_HEADER_HEIGHT ? 'grab' : 'pointer';
+      if (node.isFolder) {
+        const onExpandBtn = local.x >= view.node.width - 42 && local.y <= 44;
+        container.cursor = onExpandBtn ? 'pointer' : local.y <= 44 ? 'grab' : 'pointer';
+      } else {
+        container.cursor = local.y <= CARD_HEADER_HEIGHT ? 'grab' : 'pointer';
+      }
       if (this.isDragging || this.hoveredPath !== data.file.relativePath) {
         return;
       }
@@ -2887,11 +3294,13 @@ export class BlackboxCanvas {
       }
     });
     container.on('pointerdown', (e) => {
-      if (e.button !== 0 || node.isFolder || this.spacePanActive) {
+      if (e.button !== 0 || this.spacePanActive) {
         return;
       }
       const local = e.getLocalPosition(container);
-      if (local.y <= CARD_HEADER_HEIGHT) {
+      const onFolderExpandBtn =
+        node.isFolder && local.x >= view.node.width - 42 && local.y <= 44;
+      if (local.y <= CARD_HEADER_HEIGHT && !onFolderExpandBtn) {
         e.stopPropagation();
         this.hoverLineLayer.clear();
         this.hoveredLine = null;
@@ -2962,19 +3371,26 @@ export class BlackboxCanvas {
         } else {
           this.callbacks.onOpenFile(data.file.relativePath, rect, line);
         }
-      } else if (!node.isFolder) {
+      } else {
         this.setSelectedPath(data.file.relativePath);
-        this.focusNode(data.file.relativePath);
+        if (!node.isFolder) {
+          this.focusNode(data.file.relativePath);
+        }
       }
     });
 
     container.on('rightclick', (e) => {
-      if (node.isFolder) {
+      e.stopPropagation();
+      const nativeEv = e.nativeEvent as MouseEvent | undefined;
+      if (node.isFolder && node.folderPath) {
+        this.callbacks.onFolderContextMenu?.(
+          node.folderPath,
+          nativeEv?.clientX ?? e.global.x,
+          nativeEv?.clientY ?? e.global.y
+        );
         return;
       }
-      e.stopPropagation();
       this.setSelectedPath(data.file.relativePath);
-      const nativeEv = e.nativeEvent as MouseEvent | undefined;
       this.callbacks.onContextMenu?.(
         data.file.relativePath,
         nativeEv?.clientX ?? e.global.x,
@@ -3025,9 +3441,18 @@ export class BlackboxCanvas {
     ctx.textBaseline = 'middle';
     ctx.fillStyle = pal.textPrimary;
     ctx.font = '600 14px ui-sans-serif, system-ui, -apple-system, sans-serif';
-    ctx.fillText(node.data.file.name, 46, 23);
+    // Truncate long compressed folder names so they never collide with the `+` button
+    const maxTitleW = width - 46 - 48;
+    let title = node.data.file.name;
+    if (ctx.measureText(title).width > maxTitleW) {
+      while (title.length > 1 && ctx.measureText(`${title}…`).width > maxTitleW) {
+        title = title.slice(0, -1);
+      }
+      title = `${title}…`;
+    }
+    ctx.fillText(title, 46, 23);
 
-    // Expand `+` hint badge on right
+    // Expand `+` badge on right (single-click target)
     const bx = width - 36;
     ctx.fillStyle = pal.cardBody;
     roundRectPath(ctx, bx, 11, 22, 22, RADIUS_SM);
@@ -3047,20 +3472,80 @@ export class BlackboxCanvas {
     const lines = node.folderTotalLines ?? 0;
     const mod = node.folderModifiedCount ?? 0;
     const cyc = node.folderCycleCount ?? 0;
-    const parts = [`${files} files`, `${lines} lines`];
-    if (mod > 0) {
-      parts.push(`${mod} modified`);
+    const descendants = node.folderDescendantPaths ?? [];
+    let errCount = 0;
+    for (const dp of descendants) {
+      errCount += this.diagnosticsByFile.get(dp)?.errorCount ?? 0;
     }
-    if (cyc > 0) {
-      parts.push(`${cyc} cycle`);
-    }
+
+    const parts = [`${files} ${files === 1 ? 'file' : 'files'}`, `${lines.toLocaleString()} lines`];
     ctx.fillStyle = pal.textSecondary;
     ctx.font = `400 12px ${CODE_FONT}`;
-    ctx.fillText(parts.join('  ·  '), 16, 72);
+    ctx.fillText(parts.join('  ·  '), 16, 66);
 
+    // Compact status pills row (modified, errors, cycles)
+    let pillX = 16;
+    const pillY = 82;
+    const drawMiniPill = (text: string, fg: string, bg: string, border: string) => {
+      ctx.font = '600 10px ui-sans-serif, system-ui, -apple-system, sans-serif';
+      const pw = Math.ceil(ctx.measureText(text).width) + 12;
+      if (pillX + pw > width - 16) return;
+      ctx.fillStyle = bg;
+      roundRectPath(ctx, pillX, pillY, pw, 18, 4);
+      ctx.fill();
+      ctx.strokeStyle = border;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.fillStyle = fg;
+      ctx.textAlign = 'center';
+      ctx.fillText(text, pillX + pw / 2, pillY + 9.5);
+      ctx.textAlign = 'left';
+      pillX += pw + 6;
+    };
+    if (errCount > 0) {
+      drawMiniPill(
+        `${errCount} ${errCount === 1 ? 'error' : 'errors'}`,
+        pal.negativeText,
+        pal.negativeSoft,
+        pal.negativeBorder
+      );
+    }
+    if (cyc > 0) {
+      drawMiniPill(
+        `${cyc} ${cyc === 1 ? 'cycle' : 'cycles'}`,
+        pal.cycle,
+        pal.cycleSoft,
+        pal.cycle
+      );
+    }
+    if (mod > 0) {
+      drawMiniPill(`${mod} modified`, pal.positive, pal.positiveSoft, pal.positive);
+    }
+
+    // Hint text on right if pills leave room
     ctx.fillStyle = pal.textMuted;
-    ctx.font = '400 11px ui-sans-serif, system-ui, -apple-system, sans-serif';
-    ctx.fillText('Double-click to expand folder', 16, 98);
+    ctx.font = '400 10.5px ui-sans-serif, system-ui, -apple-system, sans-serif';
+    if (pillX < width - 170) {
+      ctx.textAlign = 'right';
+      ctx.fillText('Click + or double-click', width - 16, pillY + 9.5);
+      ctx.textAlign = 'left';
+    }
+
+    // Mini language composition bar along bottom edge
+    const langs = node.folderLanguages ?? [];
+    if (langs.length > 0 && files > 0) {
+      const barY = height - 6;
+      let bxBar = 0;
+      const langPalette = [pal.accent, pal.positive, pal.warning, pal.incoming, pal.route];
+      langs.slice(0, 5).forEach((entry, idx) => {
+        const segW = (entry.count / files) * width;
+        ctx.fillStyle = langPalette[idx % langPalette.length];
+        ctx.globalAlpha = 0.72;
+        ctx.fillRect(bxBar, barY, Math.ceil(segW), 6);
+        bxBar += segW;
+      });
+      ctx.globalAlpha = 1;
+    }
 
     ctx.restore();
     return { texture: Texture.from(offscreen), canvas: offscreen };
@@ -4125,7 +4610,7 @@ export class BlackboxCanvas {
       for (const view of this.nodeViews) {
         const path = view.node.data.file.relativePath;
         if (hasSearch) {
-          const match = this.matchesSearch(view.node.data);
+          const match = this.matchesLayoutNodeSearch(view.node);
           this.drawBorder(view, match, !match, false);
           if (match) nextHighlighted.add(path);
         } else if (hasTrace) {
@@ -4133,12 +4618,12 @@ export class BlackboxCanvas {
           this.drawBorder(view, inTrace, !inTrace, inTrace);
           if (inTrace) nextHighlighted.add(path);
         } else if (hasFilter) {
-          const matched = this.matchesActiveFilter(view.node.data);
+          const matched = this.matchesLayoutNodeFilter(view.node);
           this.drawBorder(view, matched, !matched, false);
           if (matched) nextHighlighted.add(path);
         } else if (this.prOverlayActive) {
-          const touched = this.prChangedFiles.has(path) || this.prBlastFiles.has(path);
-          this.drawBorder(view, touched, !touched, this.prChangedFiles.has(path));
+          const { touched, changed } = this.layoutNodeTouchesPrOverlay(view.node);
+          this.drawBorder(view, touched, !touched, changed);
           if (touched) nextHighlighted.add(path);
         } else if (anchor) {
           const connected = this.isConnectedTo(anchor, path);
@@ -4148,6 +4633,7 @@ export class BlackboxCanvas {
           this.drawBorder(view, false, false, false);
         }
       }
+      this.updateSectionDimming(nextHighlighted, hasGlobalMode || anchor !== null);
       this.lastHighlightedPaths = nextHighlighted;
       this.staticShadowsDirty = true;
       this.requestRender();
@@ -4171,6 +4657,7 @@ export class BlackboxCanvas {
           this.drawBorder(view, false, false, false);
         }
       }
+      this.updateSectionDimming(nextSet, anchor !== null);
       this.lastHighlightedPaths = nextSet;
     } else if (anchor) {
       const nextSet = new Set<string>([anchor]);
@@ -4188,6 +4675,7 @@ export class BlackboxCanvas {
           this.drawBorder(view, connected, !connected, false);
         }
       }
+      this.updateSectionDimming(nextSet, true);
       this.lastHighlightedPaths = nextSet;
     } else if (this.selectedPath) {
       const sv = this.nodeViewByPath.get(this.selectedPath);
@@ -4198,10 +4686,28 @@ export class BlackboxCanvas {
     this.requestRender();
   }
 
+  private updateSectionDimming(highlighted: Set<string>, dimmingActive: boolean): void {
+    for (const sv of this.sectionViews) {
+      if (!dimmingActive || sv.style !== 'zone' || !sv.descendantPaths) {
+        sv.container.alpha = 1;
+        sv.label.alpha = 1;
+        if (sv.collapseBtn) sv.collapseBtn.alpha = 1;
+        continue;
+      }
+      const hasHit = sv.descendantPaths.some((p) => highlighted.has(p));
+      const a = hasHit ? 1 : 0.25;
+      sv.container.alpha = a;
+      sv.label.alpha = a;
+      if (sv.collapseBtn) sv.collapseBtn.alpha = a;
+    }
+  }
+
   private edgeEndpoints(edge: GraphEdge, src: LayoutNode, dst: LayoutNode) {
     const srcView = this.nodeViewByPath.get(src.data.file.relativePath);
     let srcY: number;
-    if (srcView && srcView.sourceLineToVisualRow.has(edge.line || 1)) {
+    if (src.isFolder) {
+      srcY = src.y + src.height / 2;
+    } else if (srcView && srcView.sourceLineToVisualRow.has(edge.line || 1)) {
       const vRow = srcView.sourceLineToVisualRow.get(edge.line || 1)!;
       srcY = Math.min(
         src.y + src.height - CARD_FOOTER_HEIGHT - 8,
@@ -4220,12 +4726,12 @@ export class BlackboxCanvas {
         src.y + codeTop + CARD_PAD_Y + (clampedLine - 0.5) * CARD_LINE_HEIGHT
       );
     }
-    const dstY = dst.y + CARD_HEADER_HEIGHT / 2;
+    const dstY = dst.isFolder ? dst.y + dst.height / 2 : dst.y + CARD_HEADER_HEIGHT / 2;
 
     const srcCenterX = src.x + src.width / 2;
     const dstCenterX = dst.x + dst.width / 2;
     const sameColumn =
-      this.layoutMode === 'flow' &&
+      (this.layoutMode === 'flow' || this.layoutMode === 'groups') &&
       Math.abs(src.x - dst.x) < 40 &&
       src.data.file.relativePath !== dst.data.file.relativePath;
 
@@ -4343,28 +4849,37 @@ export class BlackboxCanvas {
                   : isRoute
                     ? pal.routeNum
                     : pal.edgeRestNum;
-      const alpha = isRule
-        ? Math.max(0.75, baseOpacity + 0.35)
-        : edge.isCycleEdge
-          ? Math.max(0.58, baseOpacity + 0.25)
-          : edge.isBackwardsEdge
-            ? Math.max(0.55, baseOpacity + 0.22)
-            : isCochange || isAsync
-              ? Math.max(0.48, baseOpacity + 0.12)
-              : isDb
-                ? Math.max(0.52, baseOpacity + 0.16)
-                : isRoute
+      const isCrossFolder =
+        this.layoutMode === 'groups' &&
+        (src.isFolder || dst.isFolder || src.data.file.directory !== dst.data.file.directory);
+      const groupAlphaScale =
+        this.layoutMode === 'groups' ? (isCrossFolder ? 1.15 : 0.55) : 1;
+      const alpha = Math.min(
+        1,
+        (isRule
+          ? Math.max(0.75, baseOpacity + 0.35)
+          : edge.isCycleEdge
+            ? Math.max(0.58, baseOpacity + 0.25)
+            : edge.isBackwardsEdge
+              ? Math.max(0.55, baseOpacity + 0.22)
+              : isCochange || isAsync
+                ? Math.max(0.48, baseOpacity + 0.12)
+                : isDb
                   ? Math.max(0.52, baseOpacity + 0.16)
-                  : baseOpacity;
-      const width = isRule
-        ? 2.0
-        : edge.isCycleEdge || edge.isBackwardsEdge
-          ? 1.7
-          : isCochange || isAsync || isDb
-            ? 1.4
-            : isRoute
-              ? 1.5
-              : 1.1;
+                  : isRoute
+                    ? Math.max(0.52, baseOpacity + 0.16)
+                    : baseOpacity) * groupAlphaScale
+      );
+      const width =
+        (isRule
+          ? 2.0
+          : edge.isCycleEdge || edge.isBackwardsEdge
+            ? 1.7
+            : isCochange || isAsync || isDb
+              ? 1.4
+              : isRoute
+                ? 1.5
+                : 1.1) * (this.layoutMode === 'groups' && (src.isFolder || dst.isFolder) ? 1.2 : 1);
 
       this.drawSingleEdge(this.edgeLayer, edge, src, dst, color, width, alpha, false);
     }
@@ -4440,6 +4955,8 @@ export class BlackboxCanvas {
         } else if (anchor !== null) {
           this.edgeLayer.alpha = 0.14;
           const anchorEdges = this.edgesByPath.get(anchor) ?? [];
+          const anchorIsFolder = anchor.startsWith('__folder__:');
+          let bestAggEdge: { edge: GraphEdge; x: number; y: number; variant: 'default' | 'route' } | null = null;
           for (const edge of anchorEdges) {
             const src = this.layout.nodeByPath.get(edge.source);
             const dst = this.layout.nodeByPath.get(edge.target);
@@ -4452,7 +4969,24 @@ export class BlackboxCanvas {
               : edge.target === anchor
                 ? pal.incomingNum
                 : pal.accentNum;
-            this.drawSingleEdge(this.activeEdgeLayer, edge, src, dst, color, 1.65, 0.95, true);
+            const ep = this.drawSingleEdge(this.activeEdgeLayer, edge, src, dst, color, 1.65, 0.95, true);
+            if (anchorIsFolder && !bestAggEdge && edge.label) {
+              const mid = evalCubicBezier(0.5, ep.x1, ep.y1, ep.cx1, ep.cy1, ep.cx2, ep.cy2, ep.x2, ep.y2);
+              bestAggEdge = {
+                edge,
+                x: mid.x * this.zoom + this.world.position.x,
+                y: mid.y * this.zoom + this.world.position.y,
+                variant: isRoute ? 'route' : 'default',
+              };
+            }
+          }
+          if (bestAggEdge) {
+            matchedPill = {
+              label: bestAggEdge.edge.label,
+              x: bestAggEdge.x,
+              y: bestAggEdge.y,
+              variant: bestAggEdge.variant,
+            };
           }
         } else {
           this.edgeLayer.alpha = 1;
