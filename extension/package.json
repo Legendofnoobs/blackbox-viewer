@@ -38,9 +38,35 @@
     }
   },
   "activationEvents": [
-    "onCommand:blackbox.openCanvas"
+    "onCommand:blackbox.openCanvas",
+    "onView:blackbox.launcher"
   ],
   "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "blackbox-sidebar",
+          "title": "Blackbox Viewer",
+          "icon": "media/blackbox-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "blackbox-sidebar": [
+        {
+          "id": "blackbox.launcher",
+          "name": "Canvas",
+          "icon": "media/blackbox-icon.svg",
+          "contextualTitle": "Blackbox Viewer"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "blackbox.launcher",
+        "contents": "Visualize your codebase, API flows, and database schema on an interactive canvas.\n[Open Canvas](command:blackbox.openCanvas)\n[Trace Active File](command:blackbox.traceActiveFile)\n[Show Engine Logs](command:blackbox.showLogs)"
+      }
+    ],
     "commands": [
       {
         "command": "blackbox.openCanvas",

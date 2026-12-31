@@ -85,10 +85,25 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.window.showInformationMessage('Copied Blackbox diagnostics to clipboard.');
   });
 
+  const launcherView = vscode.window.createTreeView('blackbox.launcher', {
+    treeDataProvider: {
+      getTreeItem: (item: never) => item,
+      getChildren: () => [],
+    },
+  });
+
+  const launcherVisibility = launcherView.onDidChangeVisibility((e) => {
+    if (e.visible) {
+      BlackboxWebviewPanel.createOrShow(context, engine, output);
+    }
+  });
+
   context.subscriptions.push(
     output,
     statusItem,
     serializer,
+    launcherView,
+    launcherVisibility,
     openCanvas,
     backToCanvas,
     traceActiveFile,
