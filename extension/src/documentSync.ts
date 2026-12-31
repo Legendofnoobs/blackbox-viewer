@@ -365,6 +365,7 @@ export class DocumentSyncManager implements vscode.Disposable {
         this.stormStaleTimer = setTimeout(() => {
           this.stormStaleTimer = undefined;
           this.headBaselines.clear();
+          this.headBaselinesBytes = 0;
           this.emitStale('*', 'edit');
         }, 350);
         return;
@@ -399,8 +400,18 @@ export class DocumentSyncManager implements vscode.Disposable {
         return;
       }
       this.newFilePaths.delete(rel);
-      this.lastSnapshots.delete(rel);
-      this.headBaselines.delete(rel);
+      const oldSnap = this.lastSnapshots.get(rel);
+      if (oldSnap !== undefined) {
+        this.lastSnapshotsBytes = Math.max(0, this.lastSnapshotsBytes - oldSnap.length * 2);
+        this.lastSnapshots.delete(rel);
+      }
+      const oldHead = this.headBaselines.get(rel);
+      if (oldHead !== undefined) {
+        if (oldHead !== null) {
+          this.headBaselinesBytes = Math.max(0, this.headBaselinesBytes - oldHead.length * 2);
+        }
+        this.headBaselines.delete(rel);
+      }
       this.emitStale(rel, 'delete');
     });
   }
@@ -670,6 +681,10 @@ export class DocumentSyncManager implements vscode.Disposable {
       clearTimeout(this.stormStaleTimer);
       this.stormStaleTimer = undefined;
     }
+    for (const t of this.editorDebounceTimers.values()) {
+      clearTimeout(t);
+    }
+    this.editorDebounceTimers.clear();
     for (const t of this.diskDebounceTimers.values()) {
       clearTimeout(t);
     }
@@ -921,6 +936,9 @@ export function computeLineDiff(
   return { addedLines, removedLines, changedLines };
 }
 
+const IMPORT_LINE_RE =
+  /^\s*(import\b|export\b.*\bfrom\b|from\s+\S+\s+import\b|use\s+|pub(?:\([^)]*\))?\s+use\s+|mod\s+|.*require\s*\()/;
+
 export function hasImportChange(prev: string, next: string): boolean {
   if (prev === next) {
     return false;
@@ -939,16 +957,15 @@ export function hasImportChange(prev: string, next: string): boolean {
   ) {
     suffix++;
   }
-  const importRe = /^\s*(import\b|export\b.*\bfrom\b|from\s+\S+\s+import\b|use\s+|pub(?:\([^)]*\))?\s+use\s+|mod\s+|.*require\s*\()/;
   const endOld = a.length - suffix;
   for (let i = prefix; i < endOld && i - prefix < 80; i++) {
-    if (importRe.test(a[i] ?? '')) {
+    if (IMPORT_LINE_RE.test(a[i] ?? '')) {
       return true;
     }
   }
   const endNew = b.length - suffix;
   for (let i = prefix; i < endNew && i - prefix < 80; i++) {
-    if (importRe.test(b[i] ?? '')) {
+    if (IMPORT_LINE_RE.test(b[i] ?? '')) {
       return true;
     }
   }

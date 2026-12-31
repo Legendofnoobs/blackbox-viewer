@@ -85,6 +85,13 @@ export class RuntimeTelemetryServer implements vscode.Disposable {
     }
     const bucketKey = `${ev.traceId ?? ev.route ?? 'global'}::${ev.table.toLowerCase()}`;
     const now = ev.timestamp;
+    if (this.queryWindows.size > 256) {
+      for (const [k, v] of this.queryWindows) {
+        if (now - v.started > 1500) {
+          this.queryWindows.delete(k);
+        }
+      }
+    }
     const prev = this.queryWindows.get(bucketKey);
     if (!prev || now - prev.started > 1500) {
       this.queryWindows.set(bucketKey, { count: 1, totalMs: ev.durationMs, started: now, lastAlertAt: 0 });

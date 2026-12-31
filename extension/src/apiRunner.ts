@@ -92,6 +92,33 @@ export async function executeApiRequest(req: ApiRunRequest): Promise<ApiRunRespo
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
+    const parsedUrl = new URL(req.url);
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      return {
+        endpointId: req.endpointId,
+        ok: false,
+        status: 0,
+        statusText: 'Invalid URL protocol',
+        durationMs: 0,
+        headers: {},
+        body: '',
+        error: `Only http:// and https:// URLs are allowed (got ${parsedUrl.protocol})`,
+      };
+    }
+  } catch {
+    return {
+      endpointId: req.endpointId,
+      ok: false,
+      status: 0,
+      statusText: 'Invalid URL',
+      durationMs: 0,
+      headers: {},
+      body: '',
+      error: `Invalid URL: ${req.url}`,
+    };
+  }
+
+  try {
     const res = await fetch(req.url, {
       method,
       headers,
