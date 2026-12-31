@@ -312,6 +312,19 @@ pub enum RouteMethod {
     Any,
 }
 
+impl RouteMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+            Self::Any => "ANY",
+        }
+    }
+}
+
 /// A discovered backend HTTP route endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

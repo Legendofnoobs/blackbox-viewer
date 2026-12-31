@@ -1,4 +1,5 @@
 import { CustomSelect, CustomSlider } from './controls';
+import { fileBasename, SVG_NS } from './shared/domUtils';
 import { exportToDbml, exportToMermaid, exportToSqlDdl } from './erdExport';
 import { checkIndexCoverage, findShortestJoinPath, type JoinPathResult } from './erdQueries';
 import { cloneSchemaForDraft, generateDraftMigrationSql } from './erdScratchpad';
@@ -59,12 +60,6 @@ const CARD_ROW_H = 26;
 const CARD_PAD_BOTTOM = 6;
 const COL_GAP = 72;
 const ROW_GAP = 48;
-const SVG_NS = 'http://www.w3.org/2000/svg';
-
-function fileBasename(rel: string): string {
-  const parts = rel.split('/');
-  return parts[parts.length - 1] ?? rel;
-}
 
 function formatCount(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;

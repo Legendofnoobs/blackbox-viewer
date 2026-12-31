@@ -1,5 +1,6 @@
 import * as crypto from 'node:crypto';
 import * as http from 'node:http';
+import { isValidLocalHost } from './localhostHttp';
 import * as vscode from 'vscode';
 import type { EngineClient } from './engineClient';
 import { isNoisePath, toRelativePosix } from './pathUtils';
@@ -148,14 +149,6 @@ const TOOL_DEFINITIONS = [
     },
   },
 ];
-
-function isValidLocalHost(hostHeader: string | undefined, port: number): boolean {
-  if (!hostHeader) {
-    return false;
-  }
-  const lower = hostHeader.trim().toLowerCase();
-  return lower === `127.0.0.1:${port}` || lower === `localhost:${port}`;
-}
 
 function constantTimeTokenMatch(header: string | undefined, expectedToken: string): boolean {
   if (!header || !header.startsWith('Bearer ')) {
