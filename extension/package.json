@@ -4,6 +4,25 @@
   "description": "Rust-powered multi-language code canvas that eliminates the black box in AI-accelerated development.",
   "version": "0.1.0",
   "publisher": "blackbox-viewer",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Legendofnoobs/blackbox-viewer.git"
+  },
+  "homepage": "https://github.com/Legendofnoobs/blackbox-viewer#readme",
+  "bugs": {
+    "url": "https://github.com/Legendofnoobs/blackbox-viewer/issues"
+  },
+  "keywords": [
+    "architecture",
+    "code-visualization",
+    "canvas",
+    "erd",
+    "database",
+    "api",
+    "rust",
+    "mcp"
+  ],
   "engines": {
     "vscode": "^1.85.0"
   },
