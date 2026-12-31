@@ -202,9 +202,9 @@
               <div id="pr-base-select"></div>
             </div>
             <div id="heatmap-legend" class="heatmap-legend hidden">
-              <span class="leg-item"><span class="leg-dot" style="background:#38bdf8"></span>1–2</span>
-              <span class="leg-item"><span class="leg-dot" style="background:#f59e0b"></span>3–5</span>
-              <span class="leg-item"><span class="leg-dot" style="background:#ef4444"></span>6+</span>
+              <span class="leg-item"><span class="leg-dot" style="background:var(--accent, #38bdf8)"></span>1–2</span>
+              <span class="leg-item"><span class="leg-dot" style="background:var(--warning, #e5a93b)"></span>3–5</span>
+              <span class="leg-item"><span class="leg-dot" style="background:var(--negative, #e5484d)"></span>6+</span>
               <span class="leg-label">commits (30d)</span>
             </div>
             <div class="switch-row">
@@ -326,6 +326,14 @@
 
     <div id="edge-pill" class="edge-pill hidden"></div>
 
+    <div id="canvas-legend" class="canvas-legend hidden" role="region" aria-label="Canvas legend">
+      <div class="canvas-legend-header">
+        <span id="canvas-legend-title" class="canvas-legend-title">Legend</span>
+        <button id="canvas-legend-close" type="button" class="canvas-legend-close" aria-label="Hide legend" title="Hide legend">×</button>
+      </div>
+      <div id="canvas-legend-body" class="canvas-legend-body"></div>
+    </div>
+
     <div id="dock-bottom-left" class="dock-bottom-left">
       <div class="zoom-controls" role="group" aria-label="Zoom controls">
         <button id="btn-zoom-out" type="button" title="Zoom out (-)" aria-label="Zoom out">−</button>
@@ -333,61 +341,61 @@
         <button id="btn-zoom-in" type="button" title="Zoom in (+)" aria-label="Zoom in">+</button>
       </div>
       <button id="btn-fit" type="button" class="dock-btn" title="Fit all files in view (0)">Fit</button>
-      <span id="lod-badge" class="lod" title="Current level of detail tier">MESO</span>
+      <span id="lod-badge" class="lod" title="Zoom detail tier: MACRO = summary tiles · MESO = code preview · MICRO = full-resolution code">MESO</span>
       <span id="spatial-breadcrumb" class="spatial-breadcrumb hidden" title="Current viewport location"></span>
+      <button id="btn-legend" type="button" class="dock-btn" aria-pressed="false" aria-label="Toggle floating legend" title="Toggle floating legend">Legend</button>
       <button id="btn-settings-dock" type="button" class="dock-btn help-btn" aria-label="Settings" title="Settings">⚙</button>
-      <button id="btn-help" type="button" class="dock-btn help-btn" aria-haspopup="dialog" aria-label="Shortcuts and legend" title="Shortcuts &amp; legend">?</button>
+      <button id="btn-help" type="button" class="dock-btn help-btn" aria-haspopup="dialog" aria-label="Guide, legend, and shortcuts (?)" title="Guide, legend &amp; shortcuts (?)">?</button>
     </div>
 
-    <div id="help-backdrop" class="prompt-backdrop hidden" role="dialog" aria-modal="true" aria-label="Shortcuts and legend">
+    <div id="help-backdrop" class="prompt-backdrop hidden" role="dialog" aria-modal="true" aria-label="Guide, legend, and shortcuts">
       <div class="palette-dialog help-dialog">
         <div class="help-dialog-header">
-          <div class="help-dialog-title">Shortcuts &amp; Legend</div>
-          <button id="help-close" type="button" class="insp-close" aria-label="Close shortcuts">×</button>
+          <div class="help-tabs" role="tablist" aria-label="Help sections">
+            <button type="button" role="tab" class="help-tab active" data-help-tab="legend" aria-selected="true">Legend</button>
+            <button type="button" role="tab" class="help-tab" data-help-tab="guide" aria-selected="false">Guide</button>
+            <button type="button" role="tab" class="help-tab" data-help-tab="shortcuts" aria-selected="false">Shortcuts</button>
+          </div>
+          <button id="help-close" type="button" class="insp-close" aria-label="Close help dialog">×</button>
         </div>
         <div class="help-dialog-body">
-          <div class="popover-section">
-            <div class="popover-title">Controls</div>
-            <div class="help-grid">
-              <span>Pan canvas</span><span class="help-keys"><kbd>Arrows</kbd> or <kbd>Drag</kbd></span>
-              <span>Pan faster</span><span class="help-keys"><kbd>Shift + Arrows</kbd></span>
-              <span>Next / prev file</span><span class="help-keys"><kbd>Tab</kbd> / <kbd>Shift+Tab</kbd></span>
-              <span>Open selected file</span><span class="help-keys"><kbd>Enter</kbd></span>
-              <span>Quick peek</span><span class="help-keys"><kbd>Space</kbd></span>
-              <span>Trace / Blast / Exports</span><span class="help-keys"><kbd>T</kbd> / <kbd>B</kbd> / <kbd>E</kbd></span>
-              <span>Fold / Focus neighbors</span><span class="help-keys"><kbd>F</kbd> / <kbd>N</kbd></span>
-              <span>Scroll card</span><span class="help-keys"><kbd>Shift + Wheel</kbd></span>
-              <span>Search</span><span class="help-keys"><kbd>Cmd/Ctrl+F</kbd> or <kbd>/</kbd></span>
-              <span>Cycle matches</span><span class="help-keys"><kbd>Enter</kbd> / <kbd>Shift+Enter</kbd></span>
-              <span>Fit to view</span><span class="help-keys"><kbd>0</kbd></span>
-              <span>Zoom</span><span class="help-keys"><kbd>+</kbd> / <kbd>−</kbd></span>
-              <span>Close / clear</span><span class="help-keys"><kbd>Esc</kbd></span>
-              <span>Return to canvas</span><span class="help-keys"><kbd>Cmd/Ctrl+Alt+B</kbd></span>
+          <div class="help-tab-panel" data-help-panel="legend" role="tabpanel">
+            <div id="help-legend-dynamic"></div>
+          </div>
+
+          <div class="help-tab-panel hidden" data-help-panel="guide" role="tabpanel">
+            <div class="popover-section">
+              <div class="popover-title">Quick workflows</div>
+              <div class="guide-cards">
+                <div class="guide-card">
+                  <div class="guide-card-title">Trace dependencies &amp; blast radius</div>
+                  <div class="guide-card-desc">Select any file card and press <kbd>T</kbd> to trace forward imports, or <kbd>B</kbd> to see everything affected upstream.</div>
+                </div>
+                <div class="guide-card">
+                  <div class="guide-card-title">Navigate Auto &amp; Groups views</div>
+                  <div class="guide-card-desc">Click any zone or island header to fit it to screen. In <strong>Groups</strong>, click <kbd>−</kbd> / <kbd>+</kbd>, double-click, or press <kbd>Enter</kbd> on a selected collapsed folder.</div>
+                </div>
+                <div class="guide-card">
+                  <div class="guide-card-title">Inspect &amp; edit code</div>
+                  <div class="guide-card-desc">Double-click a card (or press <kbd>Enter</kbd>) to jump to source. Press <kbd>Space</kbd> for quick peek, or right-click any card or folder for actions.</div>
+                </div>
+              </div>
+            </div>
+            <div class="popover-sep"></div>
+            <div class="popover-section">
+              <div class="popover-title">Jump to control</div>
+              <div class="guide-actions">
+                <button type="button" class="chip" data-guide-target="search-input">Search files &amp; symbols</button>
+                <button type="button" class="chip" data-guide-target="btn-view-popover" data-guide-open="true">View &amp; quick filters</button>
+                <button type="button" class="chip" data-guide-target="btn-live-popover" data-guide-open="true">Live &amp; MCP</button>
+                <button type="button" class="chip" data-guide-target="btn-palette" data-guide-open="true">Command palette</button>
+                <button type="button" class="chip" id="btn-open-settings">Settings</button>
+              </div>
             </div>
           </div>
-          <div class="popover-sep"></div>
-          <div class="popover-section">
-            <div class="popover-title">Guide</div>
-            <div class="chip-grid">
-              <button type="button" class="chip" data-guide-target="search-input">Search</button>
-              <button type="button" class="chip" data-guide-target="btn-view-popover">Filters</button>
-              <button type="button" class="chip" data-guide-target="btn-live-popover">Live &amp; MCP</button>
-              <button type="button" class="chip" data-guide-target="btn-palette">Commands</button>
-              <button type="button" class="chip" id="btn-open-settings">Settings</button>
-            </div>
-          </div>
-          <div class="popover-sep"></div>
-          <div class="popover-section">
-            <div class="popover-title">Signals</div>
-            <div class="legend-list">
-              <span><i class="leg-dot" style="background:#38bdf8"></i>Forward trace</span>
-              <span><i class="leg-dot" style="background:#a78bfa"></i>Incoming caller</span>
-              <span><i class="leg-dot" style="background:#e07a47"></i>Blast / reverse</span>
-              <span><i class="leg-dot" style="background:#f43f5e"></i>Cycle</span>
-              <span><i class="leg-dot" style="background:#e5484d"></i>Error</span>
-              <span><i class="leg-dot" style="background:#e5a93b"></i>HTTP route</span>
-              <span><i class="leg-dot" style="background:#4cc38a"></i>Live edit</span>
-            </div>
+
+          <div class="help-tab-panel hidden" data-help-panel="shortcuts" role="tabpanel">
+            <div id="help-shortcuts-dynamic"></div>
           </div>
         </div>
       </div>
