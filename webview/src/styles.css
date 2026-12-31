@@ -4165,7 +4165,6 @@ body.mode-api #trace-bar {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  backdrop-filter: blur(12px);
 }
 
 .api-insp-actions {
@@ -5083,7 +5082,6 @@ body.mode-api #trace-bar {
   background: var(--bg-card);
   border: 1px solid var(--hairline-strong);
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
-  backdrop-filter: blur(12px);
 }
 .api-ctx-item {
   width: 100%;
