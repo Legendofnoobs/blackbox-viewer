@@ -1149,19 +1149,7 @@ export class BlackboxCanvas {
     this.emitMinimap();
   }
 
-  public focusFolder(folderPath: string): void {
-    if (!this.layout) {
-      return;
-    }
-    const collapsed = this.layout.nodeByPath.get(`__folder__:${folderPath}`);
-    if (collapsed) {
-      this.fitPaths([collapsed.data.file.relativePath]);
-      return;
-    }
-    const sec = this.layout.sections.find((s) => s.folderPath === folderPath);
-    if (!sec) {
-      return;
-    }
+  private focusSectionBounds(sec: { x: number; y: number; width: number; height: number }): void {
     const viewW = this.host.clientWidth || 800;
     const viewH = this.host.clientHeight || 600;
     const pad = 72;
@@ -1178,6 +1166,22 @@ export class BlackboxCanvas {
     const tx = viewW / 2 - (sec.x + sec.width / 2) * targetZoom;
     const ty = viewH / 2 - (sec.y + sec.height / 2) * targetZoom;
     this.animateCameraTo(tx, ty, targetZoom, 240);
+  }
+
+  public focusFolder(folderPath: string): void {
+    if (!this.layout) {
+      return;
+    }
+    const collapsed = this.layout.nodeByPath.get(`__folder__:${folderPath}`);
+    if (collapsed) {
+      this.fitPaths([collapsed.data.file.relativePath]);
+      return;
+    }
+    const sec = this.layout.sections.find((s) => s.folderPath === folderPath);
+    if (!sec) {
+      return;
+    }
+    this.focusSectionBounds(sec);
   }
 
   public areAllFoldersCollapsed(): boolean {
@@ -1279,6 +1283,16 @@ export class BlackboxCanvas {
         style: labelStyle,
       });
       label.position.set(s.style === 'zone' ? s.x + 18 : s.x + 28, s.y + 11);
+      if (s.style === 'zone') {
+        label.eventMode = 'static';
+        label.cursor = 'pointer';
+        const secBounds = { x: s.x, y: s.y, width: s.width, height: s.height };
+        label.on('pointerdown', (e) => e.stopPropagation());
+        label.on('pointertap', (e) => {
+          e.stopPropagation();
+          this.focusSectionBounds(secBounds);
+        });
+      }
       this.sectionLabelLayer.addChild(label);
 
       // Interactive zoom-invariant collapse toggle button on Groups folder headers
@@ -4875,6 +4889,17 @@ export class BlackboxCanvas {
     const baseOpacity =
       totalEdges <= 40 ? 0.52 : totalEdges <= 100 ? 0.4 : totalEdges <= 180 ? 0.3 : 0.24;
 
+    // Fast node -> island lookup in Auto view so cross-island bridge edges stand out cleanly
+    const nodeIslandMap = new Map<string, string>();
+    if (this.layoutMode === 'auto') {
+      for (const s of this.layout.sections) {
+        if (s.variant !== 'island' || !s.descendantPaths) continue;
+        for (const p of s.descendantPaths) {
+          nodeIslandMap.set(p, s.id);
+        }
+      }
+    }
+
     for (const edge of this.layout.edges) {
       const src = this.layout.nodeByPath.get(edge.source);
       const dst = this.layout.nodeByPath.get(edge.target);
@@ -4905,8 +4930,19 @@ export class BlackboxCanvas {
       const isCrossFolder =
         this.layoutMode === 'groups' &&
         (src.isFolder || dst.isFolder || src.data.file.directory !== dst.data.file.directory);
+      const isCrossIsland =
+        this.layoutMode === 'auto' &&
+        nodeIslandMap.get(edge.source) !== nodeIslandMap.get(edge.target);
       const groupAlphaScale =
-        this.layoutMode === 'groups' ? (isCrossFolder ? 1.15 : 0.55) : 1;
+        this.layoutMode === 'groups'
+          ? isCrossFolder
+            ? 1.15
+            : 0.55
+          : this.layoutMode === 'auto'
+            ? isCrossIsland
+              ? 1.25
+              : 0.85
+            : 1;
       const alpha = Math.min(
         1,
         (isRule
