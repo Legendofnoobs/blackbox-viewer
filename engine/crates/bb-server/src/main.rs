@@ -45,22 +45,23 @@ fn write_stream_ok<T: serde::Serialize>(
     id: &serde_json::Value,
     result: &T,
 ) -> bool {
-    let Ok(mut out) = writer.lock() else {
-        return false;
-    };
     let envelope = StreamOkResponse {
         jsonrpc: "2.0",
         id,
         result,
     };
-    if let Err(err) = serde_json::to_writer(&mut *out, &envelope) {
-        if err.io_error_kind() == Some(io::ErrorKind::BrokenPipe) {
+    let mut buf = match serde_json::to_vec(&envelope) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("[blackbox-engine] stdout serialize error: {err}");
             return false;
         }
-        eprintln!("[blackbox-engine] stdout serialize error: {err}");
+    };
+    buf.push(b'\n');
+    let Ok(mut out) = writer.lock() else {
         return false;
-    }
-    if let Err(err) = out.write_all(b"\n").and_then(|_| out.flush()) {
+    };
+    if let Err(err) = out.write_all(&buf).and_then(|_| out.flush()) {
         if err.kind() == io::ErrorKind::BrokenPipe {
             return false;
         }
@@ -150,10 +151,31 @@ impl GraphCache {
         }
     }
 
+    fn insert_db(&mut self, key: String, value: DbSchemaResult) {
+        if self.db_entries.len() >= MAX_CACHE_ENTRIES && !self.db_entries.contains_key(&key) {
+            self.db_entries.clear();
+        }
+        self.db_entries.insert(key, value);
+    }
+
+    fn insert_api(&mut self, key: (String, bool), value: ApiCatalogResult) {
+        if self.api_entries.len() >= MAX_CACHE_ENTRIES && !self.api_entries.contains_key(&key) {
+            self.api_entries.clear();
+        }
+        self.api_entries.insert(key, value);
+    }
+
+    fn invalidate_derived(&mut self, root_path: &str) {
+        let canon = normalize_root_key(root_path);
+        self.api_entries.retain(|(r, _), _| r != &canon);
+        self.db_entries.remove(&canon);
+    }
+
     fn invalidate_root(&mut self, root_path: &str) {
         let canon = normalize_root_key(root_path);
         self.entries.retain(|(r, _), _| r != &canon);
         self.api_entries.retain(|(r, _), _| r != &canon);
+        self.db_entries.remove(&canon);
         self.order.retain(|(r, _)| r != &canon);
     }
 }
@@ -265,14 +287,15 @@ fn write_response(writer: &Arc<Mutex<io::BufWriter<io::Stdout>>>, response: &Jso
     let Ok(mut out) = writer.lock() else {
         return false;
     };
-    if let Err(err) = serde_json::to_writer(&mut *out, response) {
-        if err.io_error_kind() == Some(io::ErrorKind::BrokenPipe) {
+    let mut buf = match serde_json::to_vec(response) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("[blackbox-engine] stdout serialize error: {err}");
             return false;
         }
-        eprintln!("[blackbox-engine] stdout serialize error: {err}");
-        return false;
-    }
-    if let Err(err) = out.write_all(b"\n").and_then(|_| out.flush()) {
+    };
+    buf.push(b'\n');
+    if let Err(err) = out.write_all(&buf).and_then(|_| out.flush()) {
         if err.kind() == io::ErrorKind::BrokenPipe {
             return false;
         }
@@ -465,16 +488,29 @@ fn main() -> anyhow::Result<()> {
         }
 
         let raw = trimmed.to_string();
-        let req_meta = serde_json::from_str::<serde_json::Value>(&raw)
-            .ok()
+        let req_val = serde_json::from_str::<serde_json::Value>(&raw).ok();
+        let req_method = req_val
+            .as_ref()
             .and_then(|v| v.get("method").and_then(|m| m.as_str()).map(|s| s.to_string()));
 
-        // Run heavy graph/scan requests on a bounded worker pool so pings/explodes stay responsive
-        if matches!(req_meta.as_deref(), Some("repo/graph") | Some("repo/scan")) {
+        // Run heavy graph/scan requests on a bounded worker pool so pings/explodes stay responsive.
+        // Bump generation on the main stdin loop BEFORE submitting so out-of-order workers cannot
+        // overwrite a newer request's cache entry.
+        if matches!(req_method.as_deref(), Some("repo/graph") | Some("repo/scan")) {
+            let pre_gen = if req_method.as_deref() == Some("repo/graph") {
+                req_val
+                    .as_ref()
+                    .and_then(|v| v.get("params"))
+                    .and_then(|p| p.get("rootPath").or_else(|| p.get("root_path")))
+                    .and_then(|r| r.as_str())
+                    .and_then(|root_path| cache.lock().ok().map(|mut c| c.bump_generation(root_path)))
+            } else {
+                None
+            };
             let stdout_ref = Arc::clone(&stdout);
             let cache_ref = Arc::clone(&cache);
             pool.submit(Box::new(move || {
-                handle_heavy_streaming(&raw, &cache_ref, &stdout_ref);
+                handle_heavy_streaming(&raw, &cache_ref, &stdout_ref, pre_gen);
             }));
         } else if let Some(resp) = handle_line_with_cache(&raw, &cache) {
             if !write_response(&stdout, &resp) {
@@ -491,6 +527,7 @@ fn handle_heavy_streaming(
     raw: &str,
     cache: &Arc<Mutex<GraphCache>>,
     stdout: &Arc<Mutex<io::BufWriter<io::Stdout>>>,
+    pre_bumped_gen: Option<u64>,
 ) {
     let raw_val: serde_json::Value = match serde_json::from_str(raw) {
         Ok(v) => v,
@@ -538,10 +575,12 @@ fn handle_heavy_streaming(
                     return;
                 }
             };
-            let req_gen = cache
-                .lock()
-                .map(|mut c| c.bump_generation(&params.root_path))
-                .unwrap_or(0);
+            let req_gen = pre_bumped_gen.unwrap_or_else(|| {
+                cache
+                    .lock()
+                    .map(|mut c| c.bump_generation(&params.root_path))
+                    .unwrap_or(0)
+            });
             match build_repository_graph(Path::new(&params.root_path), params.include_hidden) {
                 Ok(result) => {
                     // Stream straight to stdout without building a serde_json::Value DOM tree
@@ -579,6 +618,7 @@ fn handle_heavy_streaming(
             match scan_repository(Path::new(&params.root_path), params.include_hidden) {
                 Ok(result) => {
                     if let Ok(mut c) = cache.lock() {
+                        c.bump_generation(&params.root_path);
                         c.invalidate_root(&params.root_path);
                     }
                     if !is_notification {
@@ -662,6 +702,7 @@ fn handle_line_with_cache(raw: &str, cache: &Arc<Mutex<GraphCache>>) -> Option<J
                 }
             };
             if let Ok(mut c) = cache.lock() {
+                c.bump_generation(&params.root_path);
                 c.invalidate_root(&params.root_path);
                 let db_key = normalize_root_key(&params.root_path);
                 c.db_entries.remove(&db_key);
@@ -721,7 +762,7 @@ fn handle_line_with_cache(raw: &str, cache: &Arc<Mutex<GraphCache>>) -> Option<J
                 .unwrap_or_else(|| {
                     let s = scan_db_schema(Path::new(&params.root_path));
                     if let Ok(mut c) = cache.lock() {
-                        c.db_entries.insert(key.clone(), s.clone());
+                        c.insert_db(key.clone(), s.clone());
                     }
                     s
                 });
@@ -745,7 +786,7 @@ fn handle_line_with_cache(raw: &str, cache: &Arc<Mutex<GraphCache>>) -> Option<J
                 .unwrap_or_else(|| {
                     let s = scan_db_schema(Path::new(&params.root_path));
                     if let Ok(mut c) = cache.lock() {
-                        c.db_entries.insert(key.clone(), s.clone());
+                        c.insert_db(key.clone(), s.clone());
                     }
                     s
                 });
@@ -774,7 +815,7 @@ fn handle_line_with_cache(raw: &str, cache: &Arc<Mutex<GraphCache>>) -> Option<J
                 .unwrap_or_else(|| {
                     let s = scan_db_schema(Path::new(&params.root_path));
                     if let Ok(mut c) = cache.lock() {
-                        c.db_entries.insert(key.clone(), s.clone());
+                        c.insert_db(key.clone(), s.clone());
                     }
                     s
                 });
@@ -813,7 +854,7 @@ fn handle_line_with_cache(raw: &str, cache: &Arc<Mutex<GraphCache>>) -> Option<J
                 .unwrap_or_else(|| {
                     let s = scan_db_schema(Path::new(&params.root_path));
                     if let Ok(mut c) = cache.lock() {
-                        c.db_entries.insert(key.clone(), s.clone());
+                        c.insert_db(key.clone(), s.clone());
                     }
                     s
                 });
@@ -909,7 +950,7 @@ fn handle_line_with_cache(raw: &str, cache: &Arc<Mutex<GraphCache>>) -> Option<J
                         .unwrap_or_else(|| scan_db_schema(root_path));
                     let cat = scan_api_catalog(root_path, &graph, &db_schema);
                     if let Ok(mut c) = cache.lock() {
-                        c.api_entries.insert(gkey.clone(), cat.clone());
+                        c.insert_api(gkey.clone(), cat.clone());
                     }
                     cat
                 }
@@ -931,17 +972,28 @@ fn handle_line_with_cache(raw: &str, cache: &Arc<Mutex<GraphCache>>) -> Option<J
             let catalog = match cache.lock().ok().and_then(|c| c.api_entries.get(&gkey).cloned()) {
                 Some(cat) => cat,
                 None => {
-                    let graph = match build_repository_graph(root_path, false) {
+                    let graph = match get_or_build_graph(cache, &gkey, &params.root_path, false) {
                         Ok(g) => g,
                         Err(err) => {
                             return (!is_notification)
-                                .then(|| JsonRpcResponse::err(id, INTERNAL_ERROR, err.to_string()));
+                                .then(|| JsonRpcResponse::err(id, INTERNAL_ERROR, err));
                         }
                     };
-                    let db_schema = scan_db_schema(root_path);
+                    let db_key = normalize_root_key(&params.root_path);
+                    let db_schema = cache
+                        .lock()
+                        .ok()
+                        .and_then(|c| c.db_entries.get(&db_key).cloned())
+                        .unwrap_or_else(|| {
+                            let s = scan_db_schema(root_path);
+                            if let Ok(mut c) = cache.lock() {
+                                c.insert_db(db_key.clone(), s.clone());
+                            }
+                            s
+                        });
                     let cat = scan_api_catalog(root_path, &graph, &db_schema);
                     if let Ok(mut c) = cache.lock() {
-                        c.api_entries.insert(gkey, cat.clone());
+                        c.insert_api(gkey, cat.clone());
                     }
                     cat
                 }
@@ -966,6 +1018,7 @@ fn handle_line_with_cache(raw: &str, cache: &Arc<Mutex<GraphCache>>) -> Option<J
             match scan_repository(Path::new(&params.root_path), params.include_hidden) {
                 Ok(result) => {
                     if let Ok(mut c) = cache.lock() {
+                        c.bump_generation(&params.root_path);
                         c.invalidate_root(&params.root_path);
                     }
                     ok_json(id, &result)
@@ -1036,8 +1089,11 @@ fn handle_line_with_cache(raw: &str, cache: &Arc<Mutex<GraphCache>>) -> Option<J
                 params.include_hidden,
             ) {
                 Ok(()) => {
+                    strip_preview_lines(&mut graph);
                     let resp = ok_json(id, &graph);
                     if let Ok(mut c) = cache.lock() {
+                        c.bump_generation(&params.root_path);
+                        c.invalidate_derived(&params.root_path);
                         c.insert(key, graph);
                     }
                     resp
@@ -1068,6 +1124,8 @@ fn handle_line_with_cache(raw: &str, cache: &Arc<Mutex<GraphCache>>) -> Option<J
             remove_file_from_graph(&mut graph, &params.file_path);
             let resp = ok_json(id, &graph);
             if let Ok(mut c) = cache.lock() {
+                c.bump_generation(&params.root_path);
+                c.invalidate_derived(&params.root_path);
                 c.insert(key, graph);
             }
             resp
