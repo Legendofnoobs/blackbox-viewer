@@ -2205,6 +2205,7 @@ function setVisualizerMode(mode: VisualizerMode): void {
   } else if (mode === 'api') {
     apiView.setSearchQuery(searchInput.value);
   }
+  refreshLegendAndHelp();
 }
 
 modePopover.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
@@ -4251,14 +4252,267 @@ function closePalette(): void {
   paletteBackdrop.classList.add('hidden');
 }
 
-function openHelp(): void {
+const btnLegend = document.getElementById('btn-legend')!;
+const canvasLegend = document.getElementById('canvas-legend')!;
+const canvasLegendTitle = document.getElementById('canvas-legend-title')!;
+const canvasLegendBody = document.getElementById('canvas-legend-body')!;
+const canvasLegendClose = document.getElementById('canvas-legend-close')!;
+const helpLegendDynamic = document.getElementById('help-legend-dynamic')!;
+const helpShortcutsDynamic = document.getElementById('help-shortcuts-dynamic')!;
+const helpTabs = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-help-tab]'));
+const helpPanels = Array.from(document.querySelectorAll<HTMLElement>('[data-help-panel]'));
+const isMacPlatform = /Mac|iPod|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
+const MOD_KEY = isMacPlatform ? '⌘' : 'Ctrl';
+const ALT_KEY = isMacPlatform ? '⌥' : 'Alt';
+const SHIFT_KEY = isMacPlatform ? '⇧' : 'Shift';
+
+function svgLineSwatch(color: string, dashed = false): string {
+  const dashAttr = dashed ? ' stroke-dasharray="4 3"' : '';
+  return `<svg class="leg-line" viewBox="0 0 24 10" aria-hidden="true"><line x1="1" y1="5" x2="19" y2="5" stroke="${color}" stroke-width="2"${dashAttr}/><polygon points="18,2 23,5 18,8" fill="${color}"/></svg>`;
+}
+
+function renderLegendHtml(mode: VisualizerMode, compact: boolean): string {
+  if (mode === 'db') {
+    return `
+      <div class="popover-section">
+        <div class="${compact ? 'canvas-legend-section-title' : 'popover-title'}">Schema Badges</div>
+        <div class="legend-list">
+          <span><i class="leg-dot" style="background:var(--warning, #e5a93b)"></i>PK · Primary key</span>
+          <span><i class="leg-dot" style="background:var(--accent, #38bdf8)"></i>FK · Foreign key</span>
+          <span><i class="leg-dot" style="background:var(--positive, #4cc38a)"></i>UQ · Unique</span>
+          <span><i class="leg-dot" style="background:#a78bfa"></i>IX · Indexed</span>
+        </div>
+      </div>
+      <div class="popover-sep"></div>
+      <div class="popover-section">
+        <div class="${compact ? 'canvas-legend-section-title' : 'popover-title'}">Cardinality</div>
+        <div class="legend-list">
+          <span>${svgLineSwatch('#38bdf8', false)}One (1)</span>
+          <span>${svgLineSwatch('#a78bfa', false)}Many (N)</span>
+        </div>
+        <div class="legend-note" style="margin-top:6px;">Crow's-foot forks point to the many side of a relationship.</div>
+      </div>
+    `;
+  }
+  if (mode === 'api') {
+    return `
+      <div class="popover-section">
+        <div class="${compact ? 'canvas-legend-section-title' : 'popover-title'}">HTTP Methods</div>
+        <div class="legend-list">
+          <span><i class="leg-dot" style="background:#4cc38a"></i>GET</span>
+          <span><i class="leg-dot" style="background:#38bdf8"></i>POST</span>
+          <span><i class="leg-dot" style="background:#e5a93b"></i>PUT / PATCH</span>
+          <span><i class="leg-dot" style="background:#e5484d"></i>DELETE</span>
+        </div>
+      </div>
+      <div class="popover-sep"></div>
+      <div class="popover-section">
+        <div class="${compact ? 'canvas-legend-section-title' : 'popover-title'}">Edge Flows</div>
+        <div class="legend-list">
+          <span>${svgLineSwatch('#38bdf8', false)}Client → Endpoint</span>
+          <span>${svgLineSwatch('#a78bfa', false)}Endpoint → DB</span>
+          <span>${svgLineSwatch('#e5a93b', true)}External / Async</span>
+          <span>${svgLineSwatch('#e5484d', false)}Error (4xx / 5xx)</span>
+        </div>
+      </div>
+    `;
+  }
+  const showHeat = toggleHeatmap.checked;
+  const heatmapSection = showHeat
+    ? `
+      <div class="popover-sep"></div>
+      <div class="popover-section">
+        <div class="${compact ? 'canvas-legend-section-title' : 'popover-title'}">Churn Heatmap (30d)</div>
+        <div class="legend-list">
+          <span><i class="leg-dot" style="background:#38bdf8"></i>1–2 commits</span>
+          <span><i class="leg-dot" style="background:#e5a93b"></i>3–5 commits</span>
+          <span><i class="leg-dot" style="background:#e5484d"></i>6+ commits</span>
+        </div>
+      </div>
+    `
+    : '';
+  const layoutSection = compact
+    ? ''
+    : `
+      <div class="popover-sep"></div>
+      <div class="popover-section">
+        <div class="popover-title">Zones &amp; Layouts</div>
+        <div class="legend-list">
+          <span><i class="leg-zone" style="border:1.5px solid rgba(56,189,248,0.65);background:rgba(56,189,248,0.12)"></i>Auto flow island</span>
+          <span><i class="leg-zone" style="border:1px dashed rgba(148,148,156,0.55);background:transparent"></i>Standalone shelf</span>
+          <span><i class="leg-zone" style="border:1.5px solid rgba(148,148,156,0.55);background:rgba(148,148,156,0.14)"></i>Groups folder zone</span>
+          <span><i class="leg-zone" style="border:1px solid #38bdf8;background:rgba(56,189,248,0.16)"></i>Collapsed folder card</span>
+        </div>
+        <div class="legend-note" style="margin-top:6px;">Origin dot → arrowhead shows caller → callee direction. Click any signal above to filter the canvas.</div>
+      </div>
+    `;
+  return `
+    <div class="popover-section">
+      <div class="${compact ? 'canvas-legend-section-title' : 'popover-title'}">Edge Styles &amp; Signals</div>
+      <div class="legend-list">
+        <button type="button" class="legend-item-btn" data-legend-filter="none" title="Show all files">${svgLineSwatch('#38bdf8', false)}Forward import</button>
+        <button type="button" class="legend-item-btn" data-legend-filter="routes" title="Filter HTTP routes">${svgLineSwatch('#f59e0b', false)}HTTP route</button>
+        <button type="button" class="legend-item-btn" data-legend-filter="none" title="Incoming caller">${svgLineSwatch('#a78bfa', false)}Incoming / DB</button>
+        <button type="button" class="legend-item-btn" data-legend-filter="cycles" title="Filter cycles">${svgLineSwatch('#f43f5e', true)}Cycle</button>
+        <button type="button" class="legend-item-btn" data-legend-filter="backwards" title="Filter backwards edges">${svgLineSwatch('#d97706', true)}Backwards edge</button>
+        <button type="button" class="legend-item-btn" data-legend-filter="rules" title="Filter rule violations">${svgLineSwatch('#e5484d', true)}Rule violation</button>
+        <button type="button" class="legend-item-btn" data-legend-filter="errors" title="Filter errors"><i class="leg-dot" style="background:#e5484d"></i>Error</button>
+        <button type="button" class="legend-item-btn" data-legend-filter="changed" title="Filter modified files"><i class="leg-dot" style="background:#4cc38a"></i>Modified / Live</button>
+        ${compact ? '' : `
+          <button type="button" class="legend-item-btn" data-legend-filter="none" title="Blast radius">${svgLineSwatch('#e07a47', false)}Blast / reverse</button>
+          <button type="button" class="legend-item-btn" data-legend-filter="none" title="Async event">${svgLineSwatch('#38bdf8', true)}Async event</button>
+          <button type="button" class="legend-item-btn" data-legend-filter="none" title="Co-change">${svgLineSwatch('#e5a93b', true)}Co-change (git)</button>
+          <button type="button" class="legend-item-btn" data-legend-filter="unused" title="Filter unused files"><i class="leg-dot" style="background:#8f8f99"></i>Unreferenced</button>
+        `}
+      </div>
+    </div>
+    ${heatmapSection}
+    ${layoutSection}
+  `;
+}
+
+function renderShortcutsHtml(mode: VisualizerMode): string {
+  const k = (...keys: string[]) => keys.map((x) => `<kbd>${x}</kbd>`).join(' ');
+  const viewSwitchRows = `
+    <span>Code / DB / API view</span><span class="help-keys">${k(`${ALT_KEY}+1`)} ${k(`${ALT_KEY}+2`)} ${k(`${ALT_KEY}+3`)}</span>
+    <span>Command palette</span><span class="help-keys">${k(`${MOD_KEY}+K`)}</span>
+    <span>Guide, legend &amp; shortcuts</span><span class="help-keys">${k('?')}</span>
+    <span>Search</span><span class="help-keys">${k(`${MOD_KEY}+F`)} or ${k('/')}</span>
+    <span>Close / clear</span><span class="help-keys">${k('Esc')}</span>
+  `;
+  const navRows = `
+    <span>Pan canvas</span><span class="help-keys">${k('Arrows')} or ${k('Drag')}</span>
+    <span>Pan over cards</span><span class="help-keys">${k('Space+Drag')}</span>
+    <span>Pan faster</span><span class="help-keys">${k(`${SHIFT_KEY}+Arrows`)}</span>
+    <span>Fit to view</span><span class="help-keys">${k('0')}</span>
+    <span>Zoom in / out</span><span class="help-keys">${k('+')} / ${k('−')}</span>
+    <span>Return to canvas</span><span class="help-keys">${k(`${MOD_KEY}+${ALT_KEY}+B`)}</span>
+  `;
+  if (mode !== 'code') {
+    return `
+      <div class="popover-section">
+        <div class="popover-title">Navigation</div>
+        <div class="help-grid">${navRows}</div>
+      </div>
+      <div class="popover-sep"></div>
+      <div class="popover-section">
+        <div class="popover-title">Views &amp; Search</div>
+        <div class="help-grid">${viewSwitchRows}</div>
+      </div>
+    `;
+  }
+  return `
+    <div class="popover-section">
+      <div class="popover-title">Navigation</div>
+      <div class="help-grid">${navRows}</div>
+    </div>
+    <div class="popover-sep"></div>
+    <div class="popover-section">
+      <div class="popover-title">Inspect &amp; Trace</div>
+      <div class="help-grid">
+        <span>Next / previous file</span><span class="help-keys">${k('Tab')} / ${k(`${SHIFT_KEY}+Tab`)}</span>
+        <span>Open file / expand folder</span><span class="help-keys">${k('Enter')}</span>
+        <span>Quick peek</span><span class="help-keys">${k('Space')}</span>
+        <span>Trace / Blast / Exports</span><span class="help-keys">${k('T')} / ${k('B')} / ${k('E')}</span>
+        <span>Fold / Focus neighbors</span><span class="help-keys">${k('F')} / ${k('N')}</span>
+        <span>Scroll card</span><span class="help-keys">${k(`${SHIFT_KEY}+Wheel`)}</span>
+        <span>Context menu</span><span class="help-keys">${k('Right-click')}</span>
+      </div>
+    </div>
+    <div class="popover-sep"></div>
+    <div class="popover-section">
+      <div class="popover-title">Views &amp; Search</div>
+      <div class="help-grid">${viewSwitchRows}</div>
+    </div>
+  `;
+}
+
+function bindLegendFilterClicks(root: HTMLElement, closeHelpOnClick: boolean): void {
+  root.querySelectorAll<HTMLButtonElement>('[data-legend-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const f = btn.dataset.legendFilter as QuickFilter | undefined;
+      if (!f) return;
+      if (closeHelpOnClick) closeHelp();
+      const chip = document.querySelector<HTMLButtonElement>(
+        `#quick-filter-chips .chip[data-filter="${f}"]`
+      );
+      if (chip) {
+        chip.click();
+      } else {
+        canvas.setActiveFilter(f);
+      }
+    });
+  });
+}
+
+function refreshLegendAndHelp(): void {
+  const title =
+    currentMode === 'db' ? 'DB Legend' : currentMode === 'api' ? 'API Legend' : 'Code Legend';
+  canvasLegendTitle.textContent = title;
+  canvasLegendBody.innerHTML = renderLegendHtml(currentMode, true);
+  bindLegendFilterClicks(canvasLegendBody, false);
+  helpLegendDynamic.innerHTML = renderLegendHtml(currentMode, false);
+  bindLegendFilterClicks(helpLegendDynamic, true);
+  helpShortcutsDynamic.innerHTML = renderShortcutsHtml(currentMode);
+}
+
+function setFloatingLegendOpen(open: boolean): void {
+  canvasLegend.classList.toggle('hidden', !open);
+  btnLegend.setAttribute('aria-pressed', open ? 'true' : 'false');
+  btnLegend.classList.toggle('active', open);
+  saveUiState({ legendOpen: open });
+  if (open) {
+    refreshLegendAndHelp();
+  }
+}
+
+function selectHelpTab(tab: string): void {
+  for (const t of helpTabs) {
+    const active = t.dataset.helpTab === tab;
+    t.classList.toggle('active', active);
+    t.setAttribute('aria-selected', active ? 'true' : 'false');
+  }
+  for (const p of helpPanels) {
+    p.classList.toggle('hidden', p.dataset.helpPanel !== tab);
+  }
+}
+
+for (const t of helpTabs) {
+  t.addEventListener('click', () => {
+    if (t.dataset.helpTab) {
+      selectHelpTab(t.dataset.helpTab);
+    }
+  });
+}
+
+btnLegend.addEventListener('click', (e) => {
+  e.stopPropagation();
+  setFloatingLegendOpen(canvasLegend.classList.contains('hidden'));
+});
+canvasLegendClose.addEventListener('click', () => setFloatingLegendOpen(false));
+
+function openHelp(initialTab?: string): void {
   closeAllPopovers();
   closeNodeMenu(true);
+  refreshLegendAndHelp();
+  if (initialTab) {
+    selectHelpTab(initialTab);
+  }
   helpBackdrop.classList.remove('hidden');
+  helpClose.focus();
 }
 
 function closeHelp(): void {
+  if (helpBackdrop.classList.contains('hidden')) {
+    return;
+  }
   helpBackdrop.classList.add('hidden');
+  btnHelp.focus();
+}
+
+refreshLegendAndHelp();
+if (persistedState.legendOpen === true) {
+  setFloatingLegendOpen(true);
 }
 
 btnHelp.addEventListener('click', (e) => {
@@ -4562,7 +4816,11 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
-  if (e.key === '/') {
+  if (e.key === '?') {
+    e.preventDefault();
+    if (helpBackdrop.classList.contains('hidden')) openHelp('legend');
+    else closeHelp();
+  } else if (e.key === '/') {
     e.preventDefault();
     searchInput.focus();
     searchInput.select();
@@ -4587,6 +4845,10 @@ window.addEventListener('keydown', (e) => {
 toggleHeatmap.onChange((checked) => {
   canvas.setHeatmapMode(checked);
   heatmapLegend.classList.toggle('hidden', !checked);
+  refreshLegendAndHelp();
+  if (checked && canvasLegend.classList.contains('hidden')) {
+    setFloatingLegendOpen(true);
+  }
 });
 
 const toggleHotspotsMount = document.getElementById('toggle-hotspots');
@@ -4869,6 +5131,7 @@ rootSelect.onChange(() => {
 document.querySelectorAll<HTMLButtonElement>('[data-guide-target]').forEach((btn) => {
   btn.addEventListener('click', () => {
     const id = btn.dataset.guideTarget;
+    const shouldOpen = btn.dataset.guideOpen === 'true';
     closeAllPopovers();
     closeHelp();
     if (!id) {
@@ -4878,7 +5141,11 @@ document.querySelectorAll<HTMLButtonElement>('[data-guide-target]').forEach((btn
     if (!target) {
       return;
     }
-    target.focus();
+    if (shouldOpen) {
+      target.click();
+    } else {
+      target.focus();
+    }
     target.classList.add('guide-highlight');
     window.setTimeout(() => target.classList.remove('guide-highlight'), 1800);
   });
