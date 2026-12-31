@@ -190,6 +190,9 @@ pub fn detect_frameworks(root: &Path) -> Vec<DetectedFramework> {
         .git_global(true)
         .git_exclude(true)
         .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
             if entry.file_type().is_some_and(|ft| ft.is_dir()) {
                 let name = entry.file_name().to_string_lossy().to_lowercase();
                 return !EXCLUDED_DIRS.contains(&name.as_str());
@@ -315,7 +318,12 @@ pub fn merge_route_frameworks(
             "actix" => &[("actix", "Actix Web", FrameworkKind::Backend, "rust")],
             "gin" => &[("gin", "Gin", FrameworkKind::Backend, "go")],
             "chi" => &[("chi", "Chi", FrameworkKind::Backend, "go")],
-            "spring" => &[("spring-boot", "Spring Boot", FrameworkKind::Backend, "java")],
+            "spring" => {
+                if seen.contains_key("spring") {
+                    continue;
+                }
+                &[("spring-boot", "Spring Boot", FrameworkKind::Backend, "java")]
+            }
             "aspnet" => &[("aspnet", "ASP.NET Core", FrameworkKind::Backend, "csharp")],
             _ => continue,
         };
@@ -409,6 +417,7 @@ fn parse_cargo_toml(
     found: &mut BTreeMap<String, DetectedFramework>,
 ) {
     let mut in_deps = false;
+    let mut table_dep: Option<String> = None;
     for raw_line in text.lines() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
@@ -416,20 +425,52 @@ fn parse_cargo_toml(
         }
         if line.starts_with('[') && line.ends_with(']') {
             let header = line[1..line.len() - 1].trim().to_ascii_lowercase();
+            table_dep = None;
             in_deps = header == "dependencies"
                 || header == "dev-dependencies"
                 || header == "build-dependencies"
                 || header == "workspace.dependencies"
-                || header.ends_with(".dependencies");
-            continue;
-        }
-        if !in_deps {
+                || header.ends_with(".dependencies")
+                || header.ends_with(".dev-dependencies")
+                || header.ends_with(".build-dependencies");
+            if !in_deps {
+                for marker in [
+                    "dependencies.",
+                    "dev-dependencies.",
+                    "build-dependencies.",
+                ] {
+                    if let Some(pos) = header.rfind(marker) {
+                        let before = &header[..pos];
+                        if before.is_empty() || before.ends_with('.') {
+                            let crate_name = header[pos + marker.len()..].trim_matches('"');
+                            if !crate_name.is_empty() && !crate_name.contains('.') {
+                                table_dep = Some(crate_name.to_string());
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
             continue;
         }
         let Some((lhs, rhs)) = line.split_once('=') else {
             continue;
         };
         let key = lhs.trim().trim_matches('"').to_ascii_lowercase();
+        if let Some(ref crate_name) = table_dep {
+            if key == "version" {
+                let ver = extract_toml_version(rhs);
+                for rule in RUST_CRATES {
+                    if crate_name == rule.needle {
+                        insert_framework(found, rule, "rust", rel, ver.clone());
+                    }
+                }
+            }
+            continue;
+        }
+        if !in_deps {
+            continue;
+        }
         let dep_name = key.split('.').next().unwrap_or(&key);
         for rule in RUST_CRATES {
             if dep_name == rule.needle {
@@ -446,12 +487,18 @@ fn extract_toml_version(rhs: &str) -> Option<String> {
         let end = stripped.find('"')?;
         return Some(stripped[..end].to_string());
     }
-    if let Some(pos) = trimmed.find("version") {
-        let after = &trimmed[pos + "version".len()..];
-        let after_eq = after.split_once('=')?.1.trim();
-        if let Some(stripped) = after_eq.strip_prefix('"') {
-            let end = stripped.find('"')?;
-            return Some(stripped[..end].to_string());
+    if let Some(inner) = trimmed.strip_prefix('{') {
+        let inner = inner.rsplit_once('}').map(|(a, _)| a).unwrap_or(inner);
+        for entry in inner.split(',') {
+            if let Some((k, v)) = entry.split_once('=') {
+                if k.trim().trim_matches('"') == "version" {
+                    let val = v.trim();
+                    if let Some(stripped) = val.strip_prefix('"') {
+                        let end = stripped.find('"')?;
+                        return Some(stripped[..end].to_string());
+                    }
+                }
+            }
         }
     }
     None
@@ -462,7 +509,12 @@ fn parse_python_manifest(
     rel: &str,
     found: &mut BTreeMap<String, DetectedFramework>,
 ) {
-    let lower = text.to_ascii_lowercase();
+    let stripped: String = text
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let lower = stripped.to_ascii_lowercase();
     for rule in PYTHON_PACKAGES {
         if has_package_token(&lower, rule.needle) {
             insert_framework(found, rule, "python", rel, None);
@@ -492,6 +544,7 @@ fn parse_go_mod(text: &str, rel: &str, found: &mut BTreeMap<String, DetectedFram
         if line.is_empty() || line.starts_with("module ") || line.starts_with("go ") {
             continue;
         }
+        let line = line.strip_prefix("require ").map(str::trim).unwrap_or(line);
         let mut parts = line.split_whitespace();
         let Some(mod_path) = parts.next() else {
             continue;
@@ -499,7 +552,7 @@ fn parse_go_mod(text: &str, rel: &str, found: &mut BTreeMap<String, DetectedFram
         let lower_mod = mod_path.to_ascii_lowercase();
         let ver = parts.next().map(|s| s.to_string());
         for rule in GO_MODULES {
-            if lower_mod.starts_with(rule.needle) {
+            if lower_mod == rule.needle || lower_mod.starts_with(&format!("{}/", rule.needle)) {
                 insert_framework(found, rule, "go", rel, ver.clone());
             }
         }
