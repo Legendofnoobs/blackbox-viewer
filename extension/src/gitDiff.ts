@@ -98,19 +98,34 @@ function runGitStreamTruncated(
   });
 }
 
+const defaultBranchCache = new Map<string, string>();
+
 async function resolveDefaultBranch(rootPath: string): Promise<string> {
+  const cached = defaultBranchCache.get(rootPath);
+  if (cached) {
+    return cached;
+  }
   const sym = (await runGit(rootPath, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'])).trim();
   if (sym && isSafeGitRef(sym)) {
+    defaultBranchCache.set(rootPath, sym);
     return sym;
   }
-  for (const candidate of ['main', 'master', 'develop', 'trunk']) {
-    const verify = (await runGit(rootPath, ['rev-parse', '--verify', candidate])).trim();
-    if (verify) {
-      return candidate;
-    }
+  const candidates = ['main', 'master', 'develop', 'trunk'];
+  const checks = await Promise.all(
+    candidates.map(async (candidate) => ({
+      candidate,
+      ok: Boolean((await runGit(rootPath, ['rev-parse', '--verify', candidate])).trim()),
+    }))
+  );
+  const found = checks.find((c) => c.ok)?.candidate;
+  if (found) {
+    defaultBranchCache.set(rootPath, found);
+    return found;
   }
   const hasPrev = (await runGit(rootPath, ['rev-parse', '--verify', 'HEAD~1'])).trim();
-  return hasPrev ? 'HEAD~1' : 'HEAD';
+  const result = hasPrev ? 'HEAD~1' : 'HEAD';
+  defaultBranchCache.set(rootPath, result);
+  return result;
 }
 
 export async function listRecentCommits(

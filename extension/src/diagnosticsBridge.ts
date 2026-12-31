@@ -137,6 +137,12 @@ export class DiagnosticsBridge implements vscode.Disposable {
     this.tscRunning = true;
     const root = this.rootPath;
     try {
+      const hasVscodeTsDiags = vscode.languages
+        .getDiagnostics()
+        .some(([uri, diags]) => diags.length > 0 && /\.(ts|tsx|mts|cts)$/i.test(uri.fsPath));
+      if (hasVscodeTsDiags) {
+        return;
+      }
       const tsconfig = path.join(root, 'tsconfig.json');
       const output = await new Promise<string>((resolve) => {
         execFile(
