@@ -108,18 +108,16 @@ pub fn scan_api_catalog(
         outbound_deps.extend(extract_outbound_deps(src, rel));
     }
 
-    // Index routeCall edges by target route file + normalized path hint
-    let mut callers_by_endpoint_file: HashMap<&str, Vec<(&str, u32)>> = HashMap::new();
+    // 5. Build enriched ApiEndpoint list
+    let mut import_adj: HashMap<&str, Vec<&str>> = HashMap::new();
     for e in &graph.edges {
-        if e.kind == EdgeKind::RouteCall {
-            callers_by_endpoint_file
-                .entry(e.target.as_str())
+        if e.kind == EdgeKind::Import {
+            import_adj
+                .entry(e.source.as_str())
                 .or_default()
-                .push((e.source.as_str(), e.line));
+                .push(e.target.as_str());
         }
     }
-
-    // 5. Build enriched ApiEndpoint list
     let mut endpoints: Vec<ApiEndpoint> = Vec::new();
     let mut matched_call_keys: HashSet<(String, u32)> = HashSet::new();
 
@@ -176,13 +174,21 @@ pub fn scan_api_catalog(
         // Cross-layer DB table correlation
         let touched_tables = find_touched_tables(&r.file_path, graph, db_schema);
 
-        // Link outbound deps directly in the route file or its direct imports
+        // Link outbound deps across the route file and its import graph (BFS depth 3, matching find_touched_tables)
         let mut ep_outbound = Vec::new();
-        let mut reachable_files = HashSet::new();
+        let mut reachable_files: HashSet<&str> = HashSet::new();
+        let mut bfs = std::collections::VecDeque::from([(r.file_path.as_str(), 0usize)]);
         reachable_files.insert(r.file_path.as_str());
-        for e in &graph.edges {
-            if e.kind == EdgeKind::Import && e.source == r.file_path {
-                reachable_files.insert(e.target.as_str());
+        while let Some((curr, depth)) = bfs.pop_front() {
+            if depth >= 3 {
+                continue;
+            }
+            if let Some(nexts) = import_adj.get(curr) {
+                for n in nexts {
+                    if reachable_files.insert(*n) {
+                        bfs.push_back((*n, depth + 1));
+                    }
+                }
             }
         }
         for dep in outbound_deps.iter_mut() {

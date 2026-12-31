@@ -67,25 +67,80 @@ pub fn build_schema_index(files: &[(String, String)]) -> SchemaIndex {
     index
 }
 
+fn find_matching_brace(text: &str, open_idx: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for (rel, ch) in text[open_idx..].char_indices() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        if matches!(ch, '"' | '\'' | '`') {
+            in_quote = Some(ch);
+            continue;
+        }
+        if ch == '{' {
+            depth += 1;
+        } else if ch == '}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(open_idx + rel);
+            }
+        }
+    }
+    None
+}
+
+fn top_level_lines(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut depth = 0i32;
+    for line in body.lines() {
+        if depth == 0 {
+            out.push_str(line);
+            out.push('\n');
+        }
+        for ch in line.chars() {
+            if ch == '{' {
+                depth += 1;
+            } else if ch == '}' {
+                depth = (depth - 1).max(0);
+            }
+        }
+    }
+    out
+}
+
 fn extract_ts_interfaces(src: &str, file_path: &str, out: &mut HashMap<String, ApiSchemaShape>) {
     static RE_IFACE: OnceLock<Regex> = OnceLock::new();
     static RE_FIELD: OnceLock<Regex> = OnceLock::new();
     let re_iface = RE_IFACE.get_or_init(|| {
-        Regex::new(r#"(?m)(?:export\s+)?interface\s+([A-Z][a-zA-Z0-9_]*)\s*\{([^}]*)\}"#).unwrap()
+        Regex::new(r#"(?m)(?:export\s+)?interface\s+([A-Z][a-zA-Z0-9_]*)\s*\{"#).unwrap()
     });
     let re_field = RE_FIELD.get_or_init(|| {
         Regex::new(r#"(?m)^\s*([a-zA-Z_][a-zA-Z0-9_]*)(\?)?\s*:\s*([^;\n,]+)"#).unwrap()
     });
     for cap in re_iface.captures_iter(src) {
+        let m = cap.get(0).unwrap();
         let name = cap[1].to_string();
-        let body = &cap[2];
-        let base_line = src[..cap.get(0).map(|m| m.start()).unwrap_or(0)]
+        let open_idx = m.end() - 1;
+        let Some(close_idx) = find_matching_brace(src, open_idx) else {
+            continue;
+        };
+        let body = top_level_lines(&src[open_idx + 1..close_idx]);
+        let base_line = src[..m.start()]
             .bytes()
             .filter(|&b| b == b'\n')
             .count() as u32
             + 1;
         let mut fields = Vec::new();
-        for fcap in re_field.captures_iter(body) {
+        for fcap in re_field.captures_iter(&body) {
             let ftype = fcap[3].trim().trim_end_matches(';').to_string();
             let nullable = ftype.contains("null");
             fields.push(ApiSchemaField {
@@ -114,21 +169,26 @@ fn extract_zod_schemas(src: &str, file_path: &str, out: &mut HashMap<String, Api
     static RE_ZOD: OnceLock<Regex> = OnceLock::new();
     static RE_ZFIELD: OnceLock<Regex> = OnceLock::new();
     let re_zod = RE_ZOD.get_or_init(|| {
-        Regex::new(r#"(?m)(?:export\s+)?const\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*z\.object\(\s*\{([^}]*)\}"#).unwrap()
+        Regex::new(r#"(?m)(?:export\s+)?const\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*z\.object\(\s*\{"#).unwrap()
     });
     let re_zfield = RE_ZFIELD.get_or_init(|| {
         Regex::new(r#"(?m)^\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*z\.([a-zA-Z]+)\([^\n]*"#).unwrap()
     });
     for cap in re_zod.captures_iter(src) {
+        let m = cap.get(0).unwrap();
         let name = cap[1].to_string();
-        let body = &cap[2];
-        let base_line = src[..cap.get(0).map(|m| m.start()).unwrap_or(0)]
+        let open_idx = m.end() - 1;
+        let Some(close_idx) = find_matching_brace(src, open_idx) else {
+            continue;
+        };
+        let body = top_level_lines(&src[open_idx + 1..close_idx]);
+        let base_line = src[..m.start()]
             .bytes()
             .filter(|&b| b == b'\n')
             .count() as u32
             + 1;
         let mut fields = Vec::new();
-        for fcap in re_zfield.captures_iter(body) {
+        for fcap in re_zfield.captures_iter(&body) {
             let line_txt = fcap.get(0).map(|m| m.as_str()).unwrap_or("");
             let optional = line_txt.contains(".optional()");
             let nullable = line_txt.contains(".nullable()");
@@ -214,21 +274,26 @@ fn extract_rust_structs(src: &str, file_path: &str, out: &mut HashMap<String, Ap
     static RE_STRUCT: OnceLock<Regex> = OnceLock::new();
     static RE_RSFIELD: OnceLock<Regex> = OnceLock::new();
     let re_struct = RE_STRUCT.get_or_init(|| {
-        Regex::new(r#"(?m)(?:pub\s+)?struct\s+([A-Z][a-zA-Z0-9_]*)\s*\{([^}]*)\}"#).unwrap()
+        Regex::new(r#"(?m)(?:pub\s+)?struct\s+([A-Z][a-zA-Z0-9_]*)\s*\{"#).unwrap()
     });
     let re_rsfield = RE_RSFIELD.get_or_init(|| {
         Regex::new(r#"(?m)^\s*(?:pub\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*([^,\n]+)"#).unwrap()
     });
     for cap in re_struct.captures_iter(src) {
+        let m = cap.get(0).unwrap();
         let name = cap[1].to_string();
-        let body = &cap[2];
-        let base_line = src[..cap.get(0).map(|m| m.start()).unwrap_or(0)]
+        let open_idx = m.end() - 1;
+        let Some(close_idx) = find_matching_brace(src, open_idx) else {
+            continue;
+        };
+        let body = top_level_lines(&src[open_idx + 1..close_idx]);
+        let base_line = src[..m.start()]
             .bytes()
             .filter(|&b| b == b'\n')
             .count() as u32
             + 1;
         let mut fields = Vec::new();
-        for fc in re_rsfield.captures_iter(body) {
+        for fc in re_rsfield.captures_iter(&body) {
             let ftype = fc[2].trim().trim_end_matches(',').to_string();
             let nullable = ftype.starts_with("Option<");
             fields.push(ApiSchemaField {
