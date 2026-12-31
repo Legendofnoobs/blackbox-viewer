@@ -158,6 +158,7 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
     let mut import_edge_idx: HashMap<(String, String), usize> = HashMap::new();
     let mut seen_route_edges: HashSet<(String, String, String)> = HashSet::new();
     let mut edges: Vec<GraphEdge> = Vec::new();
+    let py_index = build_python_suffix_index(&sorted_paths);
 
     for af in &analyzed_files {
         let Some(&src_idx) = node_indices.get(&af.file.relative_path) else {
@@ -169,7 +170,7 @@ pub fn build_repository_graph(root: &Path, include_hidden: bool) -> Result<Graph
                 &af.file,
                 &raw.specifier,
                 &path_set,
-                &sorted_paths,
+                &py_index,
                 &ts_configs,
                 &js_packages,
                 &rust_crates,
@@ -407,6 +408,7 @@ pub fn update_file_in_graph(
         .collect();
     let mut sorted_paths: Vec<&str> = path_set.iter().map(|s| s.as_str()).collect();
     sorted_paths.sort_unstable();
+    let py_index = build_python_suffix_index(&sorted_paths);
     let ts_configs = load_ts_configs(&root_path);
     let js_packages = load_js_workspace_packages(&root_path, &path_set);
     let rust_crates = discover_rust_crates(&root_path, &path_set);
@@ -417,7 +419,7 @@ pub fn update_file_in_graph(
             &scanned,
             &raw.specifier,
             &path_set,
-            &sorted_paths,
+            &py_index,
             &ts_configs,
             &js_packages,
             &rust_crates,
@@ -1559,11 +1561,33 @@ fn discover_rust_crates(root: &Path, known: &HashSet<String>) -> Vec<RustCrateIn
     crates
 }
 
+/// Indexes Python files by their trailing module name so unresolved stdlib/third-party
+/// imports fail in O(1) instead of scanning all repository paths.
+fn build_python_suffix_index<'a>(sorted_paths: &[&'a str]) -> HashMap<&'a str, Vec<&'a str>> {
+    let mut index: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+    for &p in sorted_paths {
+        if !p.ends_with(".py") {
+            continue;
+        }
+        let key = if let Some(dir) = p.strip_suffix("/__init__.py") {
+            dir.rsplit('/').next().unwrap_or(dir)
+        } else if let Some(base) = p.rsplit('/').next() {
+            base.strip_suffix(".py").unwrap_or(base)
+        } else {
+            p.strip_suffix(".py").unwrap_or(p)
+        };
+        if !key.is_empty() {
+            index.entry(key).or_default().push(p);
+        }
+    }
+    index
+}
+
 fn resolve_import(
     file: &ScannedFile,
     specifier: &str,
     known_paths: &HashSet<String>,
-    sorted_paths: &[&str],
+    py_index: &HashMap<&str, Vec<&str>>,
     ts_configs: &[TsConfigAlias],
     js_packages: &HashMap<String, String>,
     rust_crates: &[RustCrateInfo],
@@ -1572,7 +1596,7 @@ fn resolve_import(
         Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx | Language::Html => {
             resolve_js_ts_import(file, specifier, known_paths, ts_configs, js_packages)
         }
-        Language::Python => resolve_python_import(file, specifier, known_paths, sorted_paths),
+        Language::Python => resolve_python_import(file, specifier, known_paths, py_index),
         Language::Rust => resolve_rust_import(file, specifier, known_paths, rust_crates),
         _ => None,
     }
@@ -1710,7 +1734,7 @@ fn resolve_python_import(
     file: &ScannedFile,
     spec: &str,
     known: &HashSet<String>,
-    sorted_paths: &[&str],
+    py_index: &HashMap<&str, Vec<&str>>,
 ) -> Option<String> {
     let leading_dots = spec.chars().take_while(|&c| c == '.').count();
     let rest = &spec[leading_dots..];
@@ -1755,10 +1779,12 @@ fn resolve_python_import(
         if known.contains(&init_cand) {
             return Some(init_cand);
         }
+        let last_seg = module_path.rsplit('/').next().unwrap_or(&module_path);
+        let candidates = py_index.get(last_seg)?;
         let ends_py = format!("/{py_cand}");
         let ends_init = format!("/{init_cand}");
-        // Deterministic match over sorted paths
-        return sorted_paths
+        // Deterministic match over pre-sorted candidate bucket
+        return candidates
             .iter()
             .find(|p| p.ends_with(&ends_py) || p.ends_with(&ends_init))
             .map(|s| (*s).to_string());
