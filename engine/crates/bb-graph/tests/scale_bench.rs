@@ -40,12 +40,22 @@ fn indexes_5000_files_within_budget() {
         f.write_all(body.as_bytes()).unwrap();
     }
 
+    let prisma_dir = root.join("prisma");
+    fs::create_dir_all(&prisma_dir).unwrap();
+    let mut prisma_body = String::from("datasource db { provider = \"postgresql\" }\n");
+    for t in 0..20 {
+        prisma_body.push_str(&format!(
+            "model Table_{t} {{\n  id Int @id\n  name String\n}}\n"
+        ));
+    }
+    fs::write(prisma_dir.join("schema.prisma"), prisma_body).unwrap();
+
     let start = Instant::now();
     let graph = build_repository_graph(root, false).unwrap();
     let elapsed_ms = start.elapsed().as_millis();
 
     println!(
-        "5,000-file benchmark: nodes={}, edges={}, symbols={}, routes={}, scan={}ms, parse={}ms, total={}ms",
+        "5,000-file (+schema) benchmark: nodes={}, edges={}, symbols={}, routes={}, scan={}ms, parse={}ms, total={}ms",
         graph.stats.total_nodes,
         graph.stats.total_edges,
         graph.stats.total_symbols,
@@ -55,7 +65,7 @@ fn indexes_5000_files_within_budget() {
         elapsed_ms
     );
 
-    assert_eq!(graph.stats.total_nodes, 5000);
+    assert_eq!(graph.stats.total_nodes, 5001);
     assert!(
         graph.stats.total_edges > 1000,
         "Expected realistic edges in scale benchmark, got {}",
