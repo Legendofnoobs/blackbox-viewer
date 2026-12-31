@@ -4238,12 +4238,19 @@ body.mode-api #trace-bar {
 .api-viewport.panning {
   cursor: grabbing;
 }
+.api-viewport.panning .api-edge-hit,
+.api-viewport.panning .api-edge {
+  pointer-events: none;
+  transition: none;
+}
 
 .api-world {
   position: absolute;
   top: 0;
   left: 0;
   transform-origin: 0 0;
+  will-change: transform;
+  contain: layout style;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;

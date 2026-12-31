@@ -5019,6 +5019,8 @@ settingMaxZoom.onInput((val) => {
 settingNavMode.onChange((val) => {
   const mode = val as NavMode;
   canvas.setNavMode(mode);
+  erdView.setNavMode(mode);
+  apiView.setNavMode(mode);
   saveUiState({ navMode: mode });
 });
 
@@ -5300,8 +5302,11 @@ if (typeof persistedState.theme === 'string') {
   applyTheme(persistedState.theme);
 }
 if (typeof persistedState.navMode === 'string') {
+  const mode = persistedState.navMode as NavMode;
   settingNavMode.value = persistedState.navMode;
-  canvas.setNavMode(persistedState.navMode as NavMode);
+  canvas.setNavMode(mode);
+  erdView.setNavMode(mode);
+  apiView.setNavMode(mode);
 }
 if (typeof persistedState.maxZoom === 'number') {
   settingMaxZoom.value = persistedState.maxZoom;
