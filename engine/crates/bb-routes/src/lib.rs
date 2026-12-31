@@ -308,10 +308,12 @@ fn extract_js_ts_client_calls(
     let extra_re = if extra_client_names.is_empty() {
         None
     } else {
+        const BUILTIN_CLIENTS: &[&str] = &["axios", "apiClient", "http", "client"];
         let escaped: Vec<String> = extra_client_names
             .iter()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| regex::escape(s.trim()))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !BUILTIN_CLIENTS.contains(s))
+            .map(regex::escape)
             .collect();
         if escaped.is_empty() {
             None
@@ -349,23 +351,32 @@ fn extract_js_ts_client_calls(
                 line: line_no,
             });
         }
-        if !matched_fetch && line.trim_end().ends_with("fetch(") {
-            if let Some(next_line) = lines.get(idx + 1) {
-                static RE_QUOTED_FIRST: OnceLock<Regex> = OnceLock::new();
-                let re_q = RE_QUOTED_FIRST
-                    .get_or_init(|| Regex::new(r#"^\s*['"`]([^'"`]+)['"`]"#).unwrap());
-                if let Some(cap) = re_q.captures(next_line) {
-                    let raw = cap[1].to_string();
-                    if looks_like_route(&raw) {
-                        let call_start = line.find("fetch(").unwrap_or(0);
-                        let method = extract_fetch_method(&lines, idx, call_start, re_method);
-                        out.push(ClientHttpCall {
-                            method,
-                            normalized_path: normalize_route_path(&raw),
-                            raw_path: raw,
-                            file_path: file_path.to_string(),
-                            line: line_no,
-                        });
+        if !matched_fetch {
+            let trimmed_end = line.trim_end();
+            if let Some(before) = trimmed_end.strip_suffix("fetch(") {
+                let boundary_ok = before
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '$');
+                if boundary_ok {
+                    if let Some(next_line) = lines.get(idx + 1) {
+                        static RE_QUOTED_FIRST: OnceLock<Regex> = OnceLock::new();
+                        let re_q = RE_QUOTED_FIRST
+                            .get_or_init(|| Regex::new(r#"^\s*['"`]([^'"`]+)['"`]"#).unwrap());
+                        if let Some(cap) = re_q.captures(next_line) {
+                            let raw = cap[1].to_string();
+                            if looks_like_route(&raw) {
+                                let call_start = before.len();
+                                let method = extract_fetch_method(&lines, idx, call_start, re_method);
+                                out.push(ClientHttpCall {
+                                    method,
+                                    normalized_path: normalize_route_path(&raw),
+                                    raw_path: raw,
+                                    file_path: file_path.to_string(),
+                                    line: line_no,
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -433,13 +444,48 @@ fn extract_fetch_method(lines: &[&str], idx: usize, call_start: usize, re_method
     let mut depth = 0i32;
     let mut started = false;
     let mut done = false;
+    let mut in_quote: Option<char> = None;
+    let mut in_block_comment = false;
     for (w_off, wline) in lines[idx..window_end].iter().enumerate() {
         let slice = if w_off == 0 {
             wline.get(call_start..).unwrap_or(wline)
         } else {
             *wline
         };
-        for ch in slice.chars() {
+        let mut chars = slice.chars().peekable();
+        let mut escaped = false;
+        while let Some(ch) = chars.next() {
+            if in_block_comment {
+                if ch == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    in_block_comment = false;
+                }
+                continue;
+            }
+            if let Some(q) = in_quote {
+                window.push(ch);
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == q {
+                    in_quote = None;
+                }
+                continue;
+            }
+            if ch == '/' && chars.peek() == Some(&'/') {
+                break;
+            }
+            if ch == '/' && chars.peek() == Some(&'*') {
+                chars.next();
+                in_block_comment = true;
+                continue;
+            }
+            if ch == '\'' || ch == '"' || ch == '`' {
+                in_quote = Some(ch);
+                window.push(ch);
+                continue;
+            }
             window.push(ch);
             if ch == '(' {
                 started = true;
@@ -569,7 +615,7 @@ fn extract_js_ts_backend_routes(source: &str, file_path: &str, out: &mut Vec<Htt
         Regex::new(r#"\b(?:app|router|fastify|server)\.(get|post|put|patch|delete)\(\s*['"`]([^'"`]+)['"`](?:\s*,\s*([a-zA-Z0-9_$.]+))?"#).unwrap()
     });
     let re_nest_ctrl = RE_NEST_CTRL
-        .get_or_init(|| Regex::new(r#"@Controller\(\s*['"]([^'"]*)['"]\s*\)"#).unwrap());
+        .get_or_init(|| Regex::new(r#"@Controller\(\s*(?:['"]([^'"]*)['"])?\s*\)"#).unwrap());
     let re_nest_verb = RE_NEST_VERB.get_or_init(|| {
         Regex::new(r#"@(Get|Post|Put|Patch|Delete)\(\s*(?:['"]([^'"]*)['"])?\s*\)"#).unwrap()
     });
@@ -586,9 +632,16 @@ fn extract_js_ts_backend_routes(source: &str, file_path: &str, out: &mut Vec<Htt
         0
     };
     if suffix_len > 0 {
-        let base_route = if let Some(app_idx) = lower_path.find("/app/") {
+        let base_route = if let Some(after) = lower_path.strip_prefix("app/") {
+            let end = after.len() + "app".len() - suffix_len;
+            Some(strip_nextjs_route_groups(&file_path["app".len()..end]))
+        } else if let Some(app_idx) = lower_path.find("/app/") {
             let after_app = &file_path[app_idx + "/app".len()..file_path.len() - suffix_len];
             Some(strip_nextjs_route_groups(after_app))
+        } else if lower_path.starts_with("api/") {
+            Some(strip_nextjs_route_groups(
+                &file_path[..file_path.len() - suffix_len],
+            ))
         } else if let Some(api_idx) = lower_path.find("/api/") {
             Some(strip_nextjs_route_groups(
                 &file_path[api_idx..file_path.len() - suffix_len],
@@ -620,7 +673,10 @@ fn extract_js_ts_backend_routes(source: &str, file_path: &str, out: &mut Vec<Htt
     // SvelteKit endpoints: `.../src/routes/**/+server.ts` (strip `(group)` segments)
     if lower_path.ends_with("/+server.ts") || lower_path.ends_with("/+server.js") {
         let svelte_suffix = "/+server.ts".len();
-        let route_raw = if let Some(routes_idx) = lower_path.find("/routes/") {
+        let route_raw = if lower_path.starts_with("routes/") {
+            let after_routes = &file_path["routes".len()..file_path.len() - svelte_suffix];
+            strip_nextjs_route_groups(after_routes)
+        } else if let Some(routes_idx) = lower_path.find("/routes/") {
             let after_routes =
                 &file_path[routes_idx + "/routes".len()..file_path.len() - svelte_suffix];
             strip_nextjs_route_groups(after_routes)
@@ -648,13 +704,19 @@ fn extract_js_ts_backend_routes(source: &str, file_path: &str, out: &mut Vec<Htt
 
     // Remix resource routes: `.../routes/*.ts(x)` exporting `loader` / `action`
     let is_remix_file = source.contains("@remix-run/");
-    if is_remix_file && lower_path.contains("/routes/") {
+    let remix_routes_after = if lower_path.starts_with("routes/") {
+        Some(&file_path["routes".len()..])
+    } else {
+        lower_path
+            .find("/routes/")
+            .map(|routes_idx| &file_path[routes_idx + "/routes".len()..])
+    };
+    if is_remix_file {
+        if let Some(after) = remix_routes_after {
         static RE_REMIX_EXPORT: OnceLock<Regex> = OnceLock::new();
         let re_remix = RE_REMIX_EXPORT.get_or_init(|| {
             Regex::new(r#"export\s+(?:async\s+)?(?:function|const)\s+(loader|action)\b"#).unwrap()
         });
-        let routes_idx = lower_path.find("/routes/").unwrap();
-        let after = &file_path[routes_idx + "/routes".len()..];
         let trimmed = after
             .rsplit_once('.')
             .map(|(stem, _)| stem)
@@ -686,6 +748,7 @@ fn extract_js_ts_backend_routes(source: &str, file_path: &str, out: &mut Vec<Htt
                 });
             }
         }
+        }
     }
 
     let is_hono = source.contains("from 'hono'")
@@ -709,6 +772,24 @@ fn extract_js_ts_backend_routes(source: &str, file_path: &str, out: &mut Vec<Htt
         }
     }
 
+    let custom_express_re = {
+        let mut names: Vec<String> = router_prefixes
+            .keys()
+            .filter(|k| !matches!(k.as_str(), "app" | "router" | "fastify" | "server"))
+            .map(|k| regex::escape(k))
+            .collect();
+        names.sort();
+        if names.is_empty() {
+            None
+        } else {
+            Regex::new(&format!(
+                r#"\b(?:{})\.(get|post|put|patch|delete)\(\s*['"`]([^'"`]+)['"`](?:\s*,\s*([a-zA-Z0-9_$.]+))?"#,
+                names.join("|")
+            ))
+            .ok()
+        }
+    };
+
     let mut current_nest_prefix = String::new();
     for (idx, line) in source.lines().enumerate() {
         if is_comment_line(line, false) {
@@ -717,15 +798,18 @@ fn extract_js_ts_backend_routes(source: &str, file_path: &str, out: &mut Vec<Htt
         let line_no = idx as u32 + 1;
 
         if let Some(ctrl_cap) = re_nest_ctrl.captures(line) {
-            current_nest_prefix = ctrl_cap[1].trim().to_string();
+            current_nest_prefix = ctrl_cap
+                .get(1)
+                .map(|m| m.as_str().trim().to_string())
+                .unwrap_or_default();
         }
 
-        for cap in re_express.captures_iter(line) {
+        let mut handle_express_cap = |cap: regex::Captures<'_>| {
             let method = parse_method(&cap[1]);
             let raw_sub = cap[2].to_string();
             // Skip Express config getters like `app.get('port')` or `app.get('env')`
             if !looks_like_route(&raw_sub) {
-                continue;
+                return;
             }
             let full_match = cap.get(0).map(|m| m.as_str()).unwrap_or("");
             let receiver = full_match.split('.').next().unwrap_or("");
@@ -747,6 +831,14 @@ fn extract_js_ts_backend_routes(source: &str, file_path: &str, out: &mut Vec<Htt
                 handler_name: handler,
                 framework: express_or_hono.to_string(),
             });
+        };
+        for cap in re_express.captures_iter(line) {
+            handle_express_cap(cap);
+        }
+        if let Some(ref re_custom) = custom_express_re {
+            for cap in re_custom.captures_iter(line) {
+                handle_express_cap(cap);
+            }
         }
 
         if let Some(cap) = re_nest_verb.captures(line) {
@@ -772,10 +864,12 @@ fn extract_python_routes(source: &str, file_path: &str, out: &mut Vec<HttpEndpoi
     static RE_FLASK: OnceLock<Regex> = OnceLock::new();
     static RE_DJANGO: OnceLock<Regex> = OnceLock::new();
 
-    let re_prefix = RE_ROUTER_PREFIX
-        .get_or_init(|| Regex::new(r#"APIRouter\([^)]*prefix\s*=\s*['"]([^'"]+)['"]"#).unwrap());
+    let re_prefix = RE_ROUTER_PREFIX.get_or_init(|| {
+        Regex::new(r#"([a-zA-Z0-9_]+)\s*=\s*APIRouter\([^)]*prefix\s*=\s*['"]([^'"]+)['"]"#)
+            .unwrap()
+    });
     let re_fastapi = RE_FASTAPI.get_or_init(|| {
-        Regex::new(r#"@[a-zA-Z0-9_]+\.(get|post|put|patch|delete)\(\s*['"]([^'"]+)['"]"#).unwrap()
+        Regex::new(r#"@([a-zA-Z0-9_]+)\.(get|post|put|patch|delete)\(\s*['"]([^'"]+)['"]"#).unwrap()
     });
     let re_flask = RE_FLASK.get_or_init(|| {
         Regex::new(r#"@[a-zA-Z0-9_]+\.route\(\s*['"]([^'"]+)['"](?:.*methods=\[([^\]]+)\])?"#).unwrap()
@@ -784,10 +878,10 @@ fn extract_python_routes(source: &str, file_path: &str, out: &mut Vec<HttpEndpoi
         Regex::new(r#"\bpath\(\s*['"]([^'"]+)['"]\s*,\s*([a-zA-Z0-9_.]+)"#).unwrap()
     });
 
-    let router_prefix = re_prefix
-        .captures(source)
-        .map(|c| c[1].trim().to_string())
-        .unwrap_or_default();
+    let mut router_prefixes: HashMap<String, String> = HashMap::new();
+    for cap in re_prefix.captures_iter(source) {
+        router_prefixes.insert(cap[1].to_string(), cap[2].trim().to_string());
+    }
     let is_django_urls = file_path.to_ascii_lowercase().ends_with("urls.py")
         || source.contains("django.urls");
 
@@ -800,14 +894,14 @@ fn extract_python_routes(source: &str, file_path: &str, out: &mut Vec<HttpEndpoi
 
         if let Some(cap) = re_fastapi.captures(line) {
             let handler = next_python_def_name(&lines, idx + 1);
-            let sub = cap[2].to_string();
-            let raw = if router_prefix.is_empty() {
-                sub
-            } else {
-                join_route_prefix(&router_prefix, &sub)
+            let receiver = &cap[1];
+            let sub = cap[3].to_string();
+            let raw = match router_prefixes.get(receiver) {
+                Some(prefix) if !prefix.is_empty() => join_route_prefix(prefix, &sub),
+                _ => sub,
             };
             out.push(HttpEndpoint {
-                method: parse_method(&cap[1]),
+                method: parse_method(&cap[2]),
                 normalized_path: normalize_route_path(&raw),
                 raw_path: raw,
                 file_path: file_path.to_string(),
@@ -875,13 +969,93 @@ fn next_python_def_name(lines: &[&str], start: usize) -> String {
     "handler".to_string()
 }
 
-fn strip_rust_test_section(source: &str) -> &str {
-    // Avoid extracting Axum/Actix route patterns from inline #[cfg(test)] modules
-    if let Some(pos) = source.find("#[cfg(test)]") {
-        &source[..pos]
-    } else {
-        source
+fn strip_rust_test_section(source: &str) -> String {
+    // Strip only `#[cfg(test)]` modules/items by tracking brace depth, preserving
+    // any production code that appears after a mid-file test block.
+    let mut out = String::with_capacity(source.len());
+    let mut skip_pending = false;
+    let mut skipping = false;
+    let mut brace_depth = 0i32;
+    let mut saw_open_brace = false;
+
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if skipping {
+            for ch in line.chars() {
+                if ch == '{' {
+                    brace_depth += 1;
+                    saw_open_brace = true;
+                } else if ch == '}' {
+                    brace_depth -= 1;
+                }
+            }
+            if saw_open_brace && brace_depth <= 0 {
+                skipping = false;
+                saw_open_brace = false;
+                brace_depth = 0;
+            }
+            out.push('\n');
+            continue;
+        }
+        if skip_pending {
+            if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("#[") {
+                out.push('\n');
+                continue;
+            }
+            skip_pending = false;
+            if trimmed.contains('{') {
+                skipping = true;
+                for ch in line.chars() {
+                    if ch == '{' {
+                        brace_depth += 1;
+                        saw_open_brace = true;
+                    } else if ch == '}' {
+                        brace_depth -= 1;
+                    }
+                }
+                if saw_open_brace && brace_depth <= 0 {
+                    skipping = false;
+                    saw_open_brace = false;
+                    brace_depth = 0;
+                }
+                out.push('\n');
+                continue;
+            }
+            if trimmed.ends_with(';') {
+                out.push('\n');
+                continue;
+            }
+        }
+        if trimmed == "#[cfg(test)]" || trimmed.starts_with("#[cfg(test)] ") {
+            skip_pending = true;
+            if let Some(rest) = trimmed.strip_prefix("#[cfg(test)] ") {
+                if rest.contains('{') {
+                    skip_pending = false;
+                    skipping = true;
+                    for ch in rest.chars() {
+                        if ch == '{' {
+                            brace_depth += 1;
+                            saw_open_brace = true;
+                        } else if ch == '}' {
+                            brace_depth -= 1;
+                        }
+                    }
+                    if saw_open_brace && brace_depth <= 0 {
+                        skipping = false;
+                        saw_open_brace = false;
+                        brace_depth = 0;
+                    }
+                } else if rest.ends_with(';') {
+                    skip_pending = false;
+                }
+            }
+            out.push('\n');
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
     }
+    out
 }
 
 fn extract_rust_routes(source: &str, file_path: &str, out: &mut Vec<HttpEndpoint>) {
@@ -1003,14 +1177,46 @@ fn extract_java_routes(source: &str, file_path: &str, out: &mut Vec<HttpEndpoint
         .get_or_init(|| Regex::new(r#"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\("#).unwrap());
 
     let mut class_prefix = String::new();
+    let mut saw_class = false;
     let lines: Vec<&str> = source.lines().collect();
     for (idx, line) in lines.iter().enumerate() {
         if is_comment_line(line, false) {
             continue;
         }
         let line_no = idx as u32 + 1;
+        let trimmed = line.trim();
+        if trimmed.contains(" class ") || trimmed.starts_with("class ") {
+            saw_class = true;
+        }
         if let Some(cap) = re_req_map.captures(line) {
-            class_prefix = cap[1].trim().to_string();
+            // Only class-level @RequestMapping sets class_prefix; method-level ones must not overwrite it.
+            if !saw_class {
+                class_prefix = cap[1].trim().to_string();
+            } else {
+                let sub = cap[1].trim();
+                let raw = join_route_prefix(&class_prefix, sub);
+                let upper_line = line.to_ascii_uppercase();
+                let method = if upper_line.contains("REQUESTMETHOD.POST") {
+                    RouteMethod::Post
+                } else if upper_line.contains("REQUESTMETHOD.PUT") {
+                    RouteMethod::Put
+                } else if upper_line.contains("REQUESTMETHOD.PATCH") {
+                    RouteMethod::Patch
+                } else if upper_line.contains("REQUESTMETHOD.DELETE") {
+                    RouteMethod::Delete
+                } else {
+                    RouteMethod::Get
+                };
+                out.push(HttpEndpoint {
+                    method,
+                    normalized_path: normalize_route_path(&raw),
+                    raw_path: raw,
+                    file_path: file_path.to_string(),
+                    line: line_no,
+                    handler_name: "handler".to_string(),
+                    framework: "spring".to_string(),
+                });
+            }
             continue;
         }
         if let Some(cap) = re_verb_map.captures(line) {
@@ -1056,6 +1262,18 @@ fn extract_csharp_routes(source: &str, file_path: &str, out: &mut Vec<HttpEndpoi
         Regex::new(r#"\.Map(Get|Post|Put|Patch|Delete)\(\s*"([^"]+)""#).unwrap()
     });
 
+    static RE_CS_CLASS: OnceLock<Regex> = OnceLock::new();
+    let re_cs_class = RE_CS_CLASS
+        .get_or_init(|| Regex::new(r#"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)"#).unwrap());
+    let controller_name = re_cs_class.captures(source).and_then(|c| {
+        let cls = &c[1];
+        let stripped = cls
+            .strip_suffix("Controller")
+            .or_else(|| cls.strip_suffix("controller"))
+            .unwrap_or(cls);
+        (!stripped.is_empty()).then(|| stripped.to_ascii_lowercase())
+    });
+
     let mut ctrl_prefix = String::new();
     for (idx, line) in source.lines().enumerate() {
         if is_comment_line(line, false) {
@@ -1063,7 +1281,20 @@ fn extract_csharp_routes(source: &str, file_path: &str, out: &mut Vec<HttpEndpoi
         }
         let line_no = idx as u32 + 1;
         if let Some(cap) = re_route_attr.captures(line) {
-            ctrl_prefix = cap[1].trim().to_string();
+            let mut prefix = cap[1].trim().to_string();
+            if let Some(ref cname) = controller_name {
+                // Replace case-insensitive `[controller]` token before normalization
+                let lower = prefix.to_ascii_lowercase();
+                if let Some(pos) = lower.find("[controller]") {
+                    prefix = format!(
+                        "{}{}{}",
+                        &prefix[..pos],
+                        cname,
+                        &prefix[pos + "[controller]".len()..]
+                    );
+                }
+            }
+            ctrl_prefix = prefix;
             continue;
         }
         if let Some(cap) = re_http_attr.captures(line) {
@@ -1153,7 +1384,12 @@ pub fn match_async_and_db_edges(files: &[(String, String, bool)]) -> Vec<GraphEd
     let mut db_tables: HashMap<String, Vec<(String, u32)>> = HashMap::new();
 
     for (rel, src, _) in files {
-        let line_of = |offset: usize| src[..offset].bytes().filter(|&b| b == b'\n').count() as u32 + 1;
+        let newlines: Vec<usize> = src
+            .bytes()
+            .enumerate()
+            .filter_map(|(i, b)| (b == b'\n').then_some(i))
+            .collect();
+        let line_of = |offset: usize| newlines.partition_point(|&i| i < offset) as u32 + 1;
         for (re, prefix, is_prod) in [
             (re_qp, "queue", true),
             (re_qc, "queue", false),
@@ -1166,9 +1402,14 @@ pub fn match_async_and_db_edges(files: &[(String, String, bool)]) -> Vec<GraphEd
         ] {
             for cap in re.captures_iter(src) {
                 let Some(m) = cap.get(1) else { continue };
+                let ln = line_of(m.start());
+                let line_text = src.lines().nth(ln as usize - 1).unwrap_or("");
+                if is_comment_line(line_text, rel.ends_with(".py")) {
+                    continue;
+                }
                 let key = format!("{prefix}:{}", m.as_str().to_lowercase());
                 let target = if is_prod { &mut producers } else { &mut consumers };
-                target.entry(key).or_default().push((rel.clone(), line_of(m.start())));
+                target.entry(key).or_default().push((rel.clone(), ln));
             }
         }
         for re in [re_prisma, re_drizzle, re_sqla, re_sql] {
@@ -1208,7 +1449,7 @@ pub fn match_async_and_db_edges(files: &[(String, String, bool)]) -> Vec<GraphEd
     }
 
     // Link controllers/services/repositories to DB schema/migration files they reference
-    // Precompute lowercase needles once per table instead of 4 format!() allocations per (file × table).
+    // Precompute lowercase needles once per table with word-boundary checking and real line numbers.
     if !db_tables.is_empty() {
         let needles: Vec<(&str, &Vec<(String, u32)>, String, String, String, String)> = db_tables
             .iter()
@@ -1223,17 +1464,48 @@ pub fn match_async_and_db_edges(files: &[(String, String, bool)]) -> Vec<GraphEd
                 )
             })
             .collect();
+        let find_word_bounded = |haystack: &str, needle: &str, require_after_boundary: bool| -> Option<usize> {
+            let mut from = 0;
+            while let Some(pos) = haystack[from..].find(needle) {
+                let abs = from + pos;
+                let end = abs + needle.len();
+                let before_ok = abs == 0
+                    || !haystack.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                        && haystack.as_bytes()[abs - 1] != b'_';
+                let after_ok = !require_after_boundary
+                    || end == haystack.len()
+                    || (!haystack.as_bytes()[end].is_ascii_alphanumeric()
+                        && haystack.as_bytes()[end] != b'_');
+                if before_ok && after_ok {
+                    return Some(abs);
+                }
+                from = abs + 1;
+            }
+            None
+        };
         for (rel, src, is_schema) in files {
             if *is_schema {
                 continue;
             }
-            let lower = src.to_lowercase();
+            let is_py = rel.ends_with(".py");
+            let uncommented: String = src
+                .lines()
+                .map(|l| if is_comment_line(l, is_py) { "" } else { l })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let lower = uncommented.to_lowercase();
+            let newlines: Vec<usize> = lower
+                .bytes()
+                .enumerate()
+                .filter_map(|(i, b)| (b == b'\n').then_some(i))
+                .collect();
             for (table, defs, prisma_ref, sql_from, sql_into, sql_update) in &needles {
-                if lower.contains(prisma_ref.as_str())
-                    || lower.contains(sql_from.as_str())
-                    || lower.contains(sql_into.as_str())
-                    || lower.contains(sql_update.as_str())
-                {
+                let matched_offset = find_word_bounded(&lower, prisma_ref.as_str(), false)
+                    .or_else(|| find_word_bounded(&lower, sql_from.as_str(), true))
+                    .or_else(|| find_word_bounded(&lower, sql_into.as_str(), true))
+                    .or_else(|| find_word_bounded(&lower, sql_update.as_str(), true));
+                if let Some(off) = matched_offset {
+                    let src_line = newlines.partition_point(|&i| i < off) as u32 + 1;
                     for (def_path, def_line) in *defs {
                         if def_path != rel {
                             edges.push(GraphEdge {
@@ -1241,7 +1513,7 @@ pub fn match_async_and_db_edges(files: &[(String, String, bool)]) -> Vec<GraphEd
                                 target: def_path.clone(),
                                 kind: EdgeKind::DbAccess,
                                 label: format!("db:{table}"),
-                                line: 1,
+                                line: src_line,
                                 target_line: Some(*def_line),
                                 is_type_only: false,
                                 is_cycle_edge: false,
