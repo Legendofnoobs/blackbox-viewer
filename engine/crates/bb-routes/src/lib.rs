@@ -292,7 +292,7 @@ fn extract_js_ts_client_calls(
     let re_fetch = RE_FETCH
         .get_or_init(|| Regex::new(r#"\bfetch\(\s*['"`]([^'"`]+)['"`]"#).unwrap());
     let re_axios = RE_AXIOS.get_or_init(|| {
-        Regex::new(r#"\b(?:axios|apiClient|http|client)\.(get|post|put|patch|delete)\(\s*['"`]([^'"`]+)['"`]"#).unwrap()
+        Regex::new(r#"\b(?:axios|axiosInstance|apiClient|httpClient|apiService|api|http|client|rest|ky|superagent)\.(get|post|put|patch|delete)\(\s*['"`]([^'"`]+)['"`]"#).unwrap()
     });
     let re_method = RE_METHOD_OPT.get_or_init(|| {
         Regex::new(r#"(?i)method\s*:\s*['"](GET|POST|PUT|PATCH|DELETE)['"]"#).unwrap()
@@ -411,7 +411,7 @@ fn extract_js_ts_client_calls(
         // `apiFetch('/api/users')`, `fetchJson('/api/tasks')`, `fetcher('/api/items')`
         static RE_WRAPPER: OnceLock<Regex> = OnceLock::new();
         let re_wrapper = RE_WRAPPER.get_or_init(|| {
-            Regex::new(r#"\b(?:request|apiFetch|fetchJson|httpRequest|httpFetch|apiCall|apiRequest|fetcher)(?:<[^>\n]+>)?\(\s*['"`]([^'"`]+)['"`]"#).unwrap()
+            Regex::new(r#"(?:\$fetch|useFetch|\b(?:request|apiFetch|fetchJson|httpRequest|httpFetch|apiCall|apiRequest|fetcher))(?:<[^>\n]+>)?\(\s*['"`]([^'"`]+)['"`]"#).unwrap()
         });
         for cap in re_wrapper.captures_iter(line) {
             let raw = cap[1].to_string();
