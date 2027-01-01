@@ -1,0 +1,18 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Run Blackbox Extension (Demo Repo)",
+            "type": "extensionHost",
+            "request": "launch",
+            "args": [
+                "--extensionDevelopmentPath=${workspaceFolder}/extension",
+                // "${workspaceFolder}/fixtures/showcase-app",
+                "D:/7awsaba/private/project-bolt-sb1-uyy84sgq/project"
+            ],
+            "outFiles": [
+                "${workspaceFolder}/extension/dist/**/*.js"
+            ]
+        }
+    ]
+}

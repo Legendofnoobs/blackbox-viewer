@@ -1,0 +1,33 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "build:dev",
+      "dependsOn": [
+        "build:engine:debug",
+        "build:webview",
+        "build:extension"
+      ],
+      "dependsOrder": "sequence",
+      "problemMatcher": []
+    },
+    {
+      "label": "build:engine:debug",
+      "type": "shell",
+      "command": "cargo build --workspace",
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "build:webview",
+      "type": "shell",
+      "command": "pnpm build:webview",
+      "problemMatcher": []
+    },
+    {
+      "label": "build:extension",
+      "type": "shell",
+      "command": "pnpm build:extension",
+      "problemMatcher": []
+    }
+  ]
+}
