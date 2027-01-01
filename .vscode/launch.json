@@ -12,7 +12,8 @@
             ],
             "outFiles": [
                 "${workspaceFolder}/extension/dist/**/*.js"
-            ]
+            ],
+            "preLaunchTask": "build:dev"
         }
     ]
 }
