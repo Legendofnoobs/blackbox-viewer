@@ -2,7 +2,7 @@
   "name": "blackbox-viewer-extension",
   "displayName": "Blackbox Viewer",
   "description": "Rust-powered multi-language code canvas that eliminates the black box in AI-accelerated development.",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "publisher": "AhmedRahsed",
   "license": "MIT",
   "repository": {

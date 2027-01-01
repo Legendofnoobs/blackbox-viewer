@@ -2,6 +2,11 @@
 
 All notable changes to **Blackbox Viewer** will be documented in this file.
 
+## [0.1.2] - 2027-01-01
+
+### Fixed
+- Mongoose/MongoDB schema detection now supports TypeScript type annotations on schema declarations (e.g. `const ConsultationSchema: Schema = new Schema(...)`).
+
 ## [0.1.1] - 2026-12-31
 
 ### Added
