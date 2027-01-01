@@ -23,8 +23,6 @@ jobs:
             vsce_target: linux-x64
           - os: macos-latest
             vsce_target: darwin-arm64
-          - os: macos-13
-            vsce_target: darwin-x64
           - os: windows-latest
             vsce_target: win32-x64
 
