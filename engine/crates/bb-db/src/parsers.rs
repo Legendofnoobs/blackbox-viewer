@@ -1005,7 +1005,7 @@ pub fn parse_mongoose_content(
     }
     static RE_SCHEMA_RE_30: OnceLock<Regex> = OnceLock::new();
     let schema_re = RE_SCHEMA_RE_30.get_or_init(|| {
-        Regex::new(r"(?:export\s+)?(?:const|let|var)\s+(\w+)\s*=\s*(?:new\s+)?(?:mongoose\.)?Schema\s*(?:<[^>]*>)?\s*\(\s*\{")
+        Regex::new(r"(?:export\s+)?(?:const|let|var)\s+(\w+)\s*(?::\s*[^=]+?)?\s*=\s*(?:new\s+)?(?:mongoose\.)?Schema\s*(?:<[^>]*>)?\s*\(\s*\{")
             .unwrap()
     });
     static RE_INLINE_MODEL_SCHEMA: OnceLock<Regex> = OnceLock::new();

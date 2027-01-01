@@ -1257,4 +1257,65 @@ mod tests {
         assert!(schema.relations.iter().any(|r| r.from_table == "Post" && r.to_table == "User"));
         assert!(schema.relations.iter().any(|r| r.from_table == "Team" && r.to_table == "User"));
     }
+
+    #[test]
+    fn parses_mongoose_schema_with_ts_type_annotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        fs::create_dir_all(&models).unwrap();
+        fs::write(
+            models.join("consultation.ts"),
+            r#"
+            import mongoose, { Schema, Document } from 'mongoose';
+
+            export interface IConsultation extends Document {
+              fullName: string;
+              phone: string;
+              email?: string;
+              service: string;
+              message?: string;
+              status: 'new' | 'contacted' | 'resolved';
+              notes?: string;
+              createdAt: Date;
+            }
+
+            const ConsultationSchema: Schema = new Schema(
+              {
+                fullName: { type: String, required: true, trim: true },
+                phone: { type: String, required: true, trim: true },
+                email: { type: String, trim: true, default: '' },
+                service: { type: String, required: true, trim: true },
+                message: { type: String, default: '' },
+                status: {
+                  type: String,
+                  enum: ['new', 'contacted', 'resolved'],
+                  default: 'new',
+                },
+                notes: { type: String, default: '' },
+              },
+              {
+                timestamps: true,
+              }
+            );
+
+            ConsultationSchema.index({ createdAt: -1 });
+            ConsultationSchema.index({ status: 1, createdAt: -1 });
+
+            export const Consultation =
+              mongoose.models.Consultation ||
+              mongoose.model<IConsultation>('Consultation', ConsultationSchema);
+            "#,
+        )
+        .unwrap();
+
+        let schema = scan_db_schema(dir.path());
+        assert_eq!(schema.dialect.as_deref(), Some("mongodb"));
+        let consultation = schema
+            .tables
+            .iter()
+            .find(|t| t.name == "Consultation")
+            .expect("Consultation table not detected");
+        assert!(consultation.columns.iter().any(|c| c.name == "fullName"));
+        assert!(consultation.columns.iter().any(|c| c.name == "status"));
+    }
 }
